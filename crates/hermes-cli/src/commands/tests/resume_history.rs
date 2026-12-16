@@ -14,6 +14,8 @@ async fn slash_resume_replays_only_answered_calls_before_the_next_prompt() {
                 {"id":"x","name":"test","arguments":"{}"},
                 {"id":"y","name":"test","arguments":"{}"}
             ]},
+            {"role":"Tool","tool_call_id":"unrelated","content":"different turn"},
+            {"role":"Tool","content":"no call ID"},
             {"role":"Tool","tool_call_id":"y","content":"complete"},
             {"role":"Assistant","tool_calls":[{"id":"z","name":"test","arguments":"{}"}]}
         ]
@@ -28,6 +30,7 @@ async fn slash_resume_replays_only_answered_calls_before_the_next_prompt() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, "y");
     assert_eq!(app.messages[2].tool_call_id.as_deref(), Some("y"));
+    assert_eq!(app.messages[2].content.as_deref(), Some("complete"));
     assert_eq!(app.messages[3].content.as_deref(), Some("continue"));
 }
 

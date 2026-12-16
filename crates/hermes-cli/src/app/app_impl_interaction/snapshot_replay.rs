@@ -100,14 +100,12 @@ impl SnapshotReplay {
             return;
         };
         let turn = &mut self.messages[index];
-        if let Some(calls) = &mut turn.tool_calls {
-            calls.retain(|call| answered.remove(&call.id).unwrap_or(false));
-            if calls.is_empty() {
-                turn.tool_calls = None;
-                if turn.content.is_none() {
-                    self.messages.pop();
-                }
-            }
+        let mut calls = turn.tool_calls.take().unwrap_or_default();
+        calls.retain(|call| answered.remove(&call.id).unwrap_or(false));
+        if !calls.is_empty() {
+            turn.tool_calls = Some(calls);
+        } else if turn.content.is_none() {
+            self.messages.pop();
         }
     }
 }
@@ -153,4 +151,14 @@ pub(super) fn snapshot_has_messages<'de, D: serde::Deserializer<'de>>(
         }
     }
     de.deserialize_seq(Messages)
+}
+
+#[test]
+fn invalid_message_lists_explain_the_expected_shape() {
+    let err = snapshot_has_messages(serde_json::json!({})).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("expected an array of session messages"),
+        "{err}"
+    );
 }

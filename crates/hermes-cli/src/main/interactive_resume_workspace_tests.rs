@@ -216,11 +216,13 @@ fn resume_drops_unanswered_calls_without_losing_text_or_completed_pairs() {
             {"id":"done","name":"test","arguments":"{}"},
             {"id":"pending","name":"test","arguments":"{}"}
         ]},
+        {"role":"Tool","tool_call_id":"stray","content":"wrong batch"},
         {"role":"Tool","tool_call_id":"done","content":""},
         {"role":"Tool","tool_call_id":"done","content":"duplicate"},
         {"role":"User","content":"next"},
         {"role":"Tool","tool_call_id":"pending","content":"too late"},
         {"role":"Assistant","name":"helper","content":"partial","tool_calls":[{"id":"lost","name":"test","arguments":"{}"}]},
+        {"role":"Tool","tool_call_id":"lost"},
         {"role":"Assistant","tool_calls":[{"id":"last","name":"test","arguments":"{}"}]}
     ]"#,
         30,
