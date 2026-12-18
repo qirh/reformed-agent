@@ -107,10 +107,10 @@ fn tracker_warns_on_third_and_blocks_on_fourth_unchanged_read() {
         ReadLoopVerdict::Block {
             count,
             version,
-            error,
+            notice,
         } => {
             assert_eq!((count, version), (4, 1));
-            assert!(error.contains("BLOCKED"), "{error}");
+            assert!(notice.contains("BLOCKED"), "{notice}");
         }
         other => panic!("expected Block on 4th unchanged read, got {other:?}"),
     }
@@ -208,6 +208,17 @@ fn same_size_external_rewrites_never_trigger_loop_warning_or_block() {
     });
 }
 
+fn read_session(
+    backend: &Arc<dyn hermes_core::TerminalBackend>,
+    path: &str,
+    session: &str,
+) -> Result<String, hermes_core::ToolError> {
+    settled_read(
+        backend.clone(),
+        json!({ "path": path, "_hermes_session": session }),
+    )
+}
+
 #[test]
 fn unchanged_reads_warn_then_block_and_isolate_sessions() {
     let (tmp, file, backend) = fixture_file("loop.txt", "alpha\nbeta\n");
@@ -216,34 +227,35 @@ fn unchanged_reads_warn_then_block_and_isolate_sessions() {
 
     on_local(tmp.path(), || {
         for _ in 0..2 {
-            let out = settled_read(
-                backend.clone(),
-                json!({ "path": path_str, "_hermes_session": session }),
-            )
-            .expect("first two reads clean");
-            assert_eq!(out, "alpha\nbeta\n");
+            assert_eq!(
+                read_session(&backend, path_str, session).expect("clean read"),
+                "alpha\nbeta\n"
+            );
         }
-        let r3 = settled_read(
-            backend.clone(),
-            json!({ "path": path_str, "_hermes_session": session }),
-        )
-        .expect("read 3 warns");
+        let r3 = read_session(&backend, path_str, session).expect("read 3 warns");
         assert!(r3.starts_with("alpha\nbeta\n\n\nWarning:"), "{r3}");
 
-        let r4_err = settled_read(
-            backend.clone(),
-            json!({ "path": path_str, "_hermes_session": session }),
-        )
-        .expect_err("read 4 must block");
-        assert!(r4_err.to_string().contains("BLOCKED"), "{r4_err}");
+        for expected in ["4 times", "5 times"] {
+            let blocked = read_session(&backend, path_str, session)
+                .expect("blocked read returns non-error notice");
+            assert!(
+                blocked.contains("BLOCKED") && blocked.contains(expected),
+                "{blocked}"
+            );
+            assert!(
+                !blocked.contains("alpha") && !blocked.contains("beta"),
+                "{blocked}"
+            );
+        }
 
-        // A different session is isolated and reads cleanly.
-        let other = settled_read(
-            backend.clone(),
-            json!({ "path": path_str, "_hermes_session": "loop-e2e-other" }),
-        )
-        .expect("other session");
+        // A different session is isolated while `session` is actively blocked.
+        let other = read_session(&backend, path_str, "loop-e2e-other").expect("other session");
         assert_eq!(other, "alpha\nbeta\n");
+
+        // Changing the file resets the loop counter and serves fresh contents cleanly.
+        std::fs::write(&file, "fresh\nlines\n").expect("update fixture");
+        let fresh = read_session(&backend, path_str, session).expect("changed file resets loop");
+        assert_eq!(fresh, "fresh\nlines\n");
     });
 }
 

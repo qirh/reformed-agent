@@ -919,30 +919,16 @@ impl ReadFileHandler {
         note_tracked_read_credit(params, tracked, offset, limit, text).await;
     }
 
-    fn handle_read_loop_verdict(
-        verdict: crate::file_state::ReadLoopVerdict,
-        loop_path: &Path,
-    ) -> Result<Option<String>, ToolError> {
+    fn log_read_loop_verdict(verdict: &crate::file_state::ReadLoopVerdict, loop_path: &Path) {
         match verdict {
-            crate::file_state::ReadLoopVerdict::Block {
-                count,
-                version,
-                error,
-            } => {
+            crate::file_state::ReadLoopVerdict::Block { count, version, .. } => {
                 tracing::warn!(count, version, path = %loop_path.display(), "read_file loop blocked");
-                Err(ToolError::ExecutionFailed(error))
             }
-            crate::file_state::ReadLoopVerdict::Warn {
-                count,
-                version,
-                warning,
-            } => {
+            crate::file_state::ReadLoopVerdict::Warn { count, version, .. } => {
                 tracing::warn!(count, version, path = %loop_path.display(), "read_file loop warning");
-                Ok(Some(warning))
             }
             crate::file_state::ReadLoopVerdict::Allow { count, version } => {
                 tracing::debug!(count, version, path = %loop_path.display(), "read_file loop allowed");
-                Ok(None)
             }
         }
     }
@@ -951,7 +937,7 @@ impl ReadFileHandler {
         params: &Value,
         meta: &ReadRequestMeta<'_>,
         prepared: PreparedRead,
-    ) -> Result<String, ToolError> {
+    ) -> String {
         let tracked = crate::file_state::tracked_file(meta.effective_path).await;
         let loop_path = tracked
             .as_deref()
@@ -974,12 +960,17 @@ impl ReadFileHandler {
             &prepared.served,
         )
         .await;
-        let warning = Self::handle_read_loop_verdict(verdict, loop_path)?;
+        Self::log_read_loop_verdict(&verdict, loop_path);
+        let warning = match verdict {
+            crate::file_state::ReadLoopVerdict::Block { notice, .. } => return notice,
+            crate::file_state::ReadLoopVerdict::Warn { warning, .. } => Some(warning),
+            crate::file_state::ReadLoopVerdict::Allow { .. } => None,
+        };
         Self::credit_prepared_read(params, tracked.as_deref(), meta, &prepared).await;
-        Ok(match warning {
+        match warning {
             Some(note) => format!("{}\n\n{note}", prepared.served),
             None => prepared.served,
-        })
+        }
     }
 
     async fn execute_standard_read(
@@ -1006,7 +997,7 @@ impl ReadFileHandler {
         };
         let content = self.fetch_read_content(&meta, document.as_deref()).await?;
         let prepared = Self::prepare_read_output(&meta, document.as_deref(), content).await?;
-        Self::finalize_read_with_guards(params, &meta, prepared).await
+        Ok(Self::finalize_read_with_guards(params, &meta, prepared).await)
     }
 
     async fn execute_with(

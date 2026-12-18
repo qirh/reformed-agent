@@ -76,7 +76,7 @@ pub(crate) enum ReadLoopVerdict {
     Block {
         count: u32,
         version: u64,
-        error: String,
+        notice: String,
     },
 }
 
@@ -213,8 +213,8 @@ fn verdict_for(count: u32, version: u64) -> ReadLoopVerdict {
         return ReadLoopVerdict::Block {
             count,
             version,
-            error: format!(
-                "BLOCKED: You have read this exact unchanged file region {count} times. \
+            notice: format!(
+                "BLOCKED: You have already read this exact unchanged file region {count} times. \
                  No content is returned for this repeated request. \
                  STOP re-reading and proceed with your task."
             ),
