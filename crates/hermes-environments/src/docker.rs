@@ -622,3 +622,9 @@ mod probe_env_tests;
 #[cfg(test)]
 #[path = "docker/quote_tests.rs"]
 mod quote_tests;
+
+#[cfg(test)]
+#[test]
+fn build_run_args_include_terminal_config_env_and_resource_flags() {
+    quote_tests::assert_build_run_args_include_terminal_config_env_and_resource_flags();
+}

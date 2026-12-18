@@ -1,8 +1,7 @@
 use super::mount_guard_tests::SavedEnv;
 use super::*;
 
-#[test]
-fn build_run_args_include_terminal_config_env_and_resource_flags() {
+pub(super) fn assert_build_run_args_include_terminal_config_env_and_resource_flags() {
     let _lock = hermes_config::managed_gateway::test_lock::lock();
     let _env = SavedEnv::set(&[("HERMES_DOCKER_FORWARD_TEST", Some(Path::new("forwarded")))]);
     let backend = DockerBackend::new(
