@@ -13,28 +13,14 @@ impl DiscordAdapter {
         message_id: &str,
         emoji: &str,
     ) -> Result<(), GatewayError> {
-        self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!(
-            "channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me"
-        ));
-
-        let resp = self
-            .client
-            .put(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Length", "0")
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord add_reaction failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord add_reaction API error: {text}"
-            )));
-        }
-
-        Ok(())
+        self.send_reaction_request(
+            reqwest::Method::PUT,
+            channel_id,
+            message_id,
+            emoji,
+            "add_reaction",
+        )
+        .await
     }
 
     /// Remove the bot's own reaction from a message.
@@ -44,28 +30,37 @@ impl DiscordAdapter {
         message_id: &str,
         emoji: &str,
     ) -> Result<(), GatewayError> {
+        self.send_reaction_request(
+            reqwest::Method::DELETE,
+            channel_id,
+            message_id,
+            emoji,
+            "remove_reaction",
+        )
+        .await
+    }
+
+    async fn send_reaction_request(
+        &self,
+        method: reqwest::Method,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+        op: &str,
+    ) -> Result<(), GatewayError> {
         self.ensure_liveness_healthy()?;
         let url = self.api_url(&format!(
             "channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me"
         ));
-
-        let resp = self
+        let needs_empty_content_length = method == reqwest::Method::PUT;
+        let mut request = self
             .client
-            .delete(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::SendFailed(format!("Discord remove_reaction failed: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord remove_reaction API error: {text}"
-            )));
+            .request(method, url)
+            .header("Authorization", self.auth_header());
+        if needs_empty_content_length {
+            request = request.header("Content-Length", "0");
         }
-
+        send_discord_rest_request(request, op, op).await?;
         Ok(())
     }
 
@@ -82,9 +77,7 @@ impl DiscordAdapter {
         auto_archive_duration: Option<u32>,
     ) -> Result<DiscordThread, GatewayError> {
         self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!(
-            "channels/{channel_id}/messages/{message_id}/threads"
-        ));
+        let path = format!("channels/{channel_id}/messages/{message_id}/threads");
 
         let mut body = serde_json::json!({ "name": name });
         if let Some(dur) = auto_archive_duration {
@@ -92,25 +85,16 @@ impl DiscordAdapter {
         }
 
         let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord create_thread failed: {e}")))?;
+            .send_json_request(
+                reqwest::Method::POST,
+                &path,
+                &body,
+                "create_thread",
+                "create_thread",
+            )
+            .await?;
 
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord create_thread API error: {text}"
-            )));
-        }
-
-        let thread: DiscordThread = discord_response_json_limited(resp).await?;
-
-        Ok(thread)
+        discord_response_json_limited(resp).await
     }
 
     /// Rename an existing Discord thread/channel.
@@ -129,25 +113,17 @@ impl DiscordAdapter {
         let title = title.trim();
         let title = if title.is_empty() { "Hermes" } else { title };
         let name = truncate_discord_utf16_with_suffix(title, 100, "...");
-        let url = self.api_url(&format!("channels/{thread_id}"));
+        let path = format!("channels/{thread_id}");
         let body = serde_json::json!({ "name": name });
 
-        let resp = self
-            .client
-            .patch(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord rename_thread failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord rename_thread API error: {text}"
-            )));
-        }
+        self.send_json_request(
+            reqwest::Method::PATCH,
+            &path,
+            &body,
+            "rename_thread",
+            "rename_thread",
+        )
+        .await?;
 
         Ok(())
     }
@@ -164,32 +140,8 @@ impl DiscordAdapter {
         &self,
         commands: &[SlashCommand],
     ) -> Result<(), GatewayError> {
-        let app_id = self.config.application_id.as_deref().ok_or_else(|| {
-            GatewayError::Platform("application_id required for slash commands".into())
-        })?;
-
-        self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!("applications/{app_id}/commands"));
-
-        let resp = self
-            .client
-            .put(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(commands)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::SendFailed(format!("Discord register_commands failed: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord register_commands API error: {text}"
-            )));
-        }
-
+        self.register_commands_at(None, commands, "register_commands")
+            .await?;
         let count = commands.len();
         info!("registered {count} global slash commands");
         Ok(())
@@ -202,34 +154,31 @@ impl DiscordAdapter {
         guild_id: &str,
         commands: &[SlashCommand],
     ) -> Result<(), GatewayError> {
+        self.register_commands_at(Some(guild_id), commands, "register_guild_commands")
+            .await?;
+        let count = commands.len();
+        info!("registered {count} guild slash commands for {guild_id}");
+        Ok(())
+    }
+
+    async fn register_commands_at(
+        &self,
+        guild_id: Option<&str>,
+        commands: &[SlashCommand],
+        op: &str,
+    ) -> Result<(), GatewayError> {
         let app_id = self.config.application_id.as_deref().ok_or_else(|| {
             GatewayError::Platform("application_id required for slash commands".into())
         })?;
 
         self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!("applications/{app_id}/guilds/{guild_id}/commands"));
+        let path = match guild_id {
+            Some(guild_id) => format!("applications/{app_id}/guilds/{guild_id}/commands"),
+            None => format!("applications/{app_id}/commands"),
+        };
 
-        let resp = self
-            .client
-            .put(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(commands)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::SendFailed(format!("Discord register_guild_commands failed: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord register_guild_commands API error: {text}"
-            )));
-        }
-
-        let count = commands.len();
-        info!("registered {count} guild slash commands for {guild_id}");
+        self.send_json_request(reqwest::Method::PUT, &path, commands, op, op)
+            .await?;
         Ok(())
     }
 
@@ -244,36 +193,17 @@ impl DiscordAdapter {
         interaction_token: &str,
         content: &str,
     ) -> Result<(), GatewayError> {
-        self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!(
-            "interactions/{interaction_id}/{interaction_token}/callback"
-        ));
-
         let body = serde_json::json!({
             "type": 4, // CHANNEL_MESSAGE_WITH_SOURCE
             "data": { "content": content }
         });
-
-        let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::SendFailed(format!("Discord interaction response failed: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord interaction response API error: {text}"
-            )));
-        }
-
-        Ok(())
+        self.post_interaction_callback(
+            interaction_id,
+            interaction_token,
+            &body,
+            "interaction response",
+        )
+        .await
     }
 
     /// Send a deferred response (shows "thinking..." indicator).
@@ -282,35 +212,48 @@ impl DiscordAdapter {
         interaction_id: &str,
         interaction_token: &str,
     ) -> Result<(), GatewayError> {
-        self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!(
-            "interactions/{interaction_id}/{interaction_token}/callback"
-        ));
-
         let body = serde_json::json!({
             "type": 5, // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE
         });
+        self.post_interaction_callback(
+            interaction_id,
+            interaction_token,
+            &body,
+            "defer interaction",
+        )
+        .await
+    }
 
-        let resp = self
+    async fn post_interaction_callback(
+        &self,
+        interaction_id: &str,
+        interaction_token: &str,
+        body: &serde_json::Value,
+        op: &str,
+    ) -> Result<(), GatewayError> {
+        self.ensure_liveness_healthy()?;
+        let path = format!("interactions/{interaction_id}/{interaction_token}/callback");
+        self.send_json_request(reqwest::Method::POST, &path, body, op, op)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_json_request<T: Serialize + ?Sized>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &T,
+        transport_op: &str,
+        api_op: &str,
+    ) -> Result<reqwest::Response, GatewayError> {
+        let url = self.api_url(path);
+        let request = self
             .client
-            .post(&url)
+            .request(method, url)
             .header("Authorization", self.auth_header())
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::SendFailed(format!("Discord defer interaction failed: {e}"))
-            })?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord defer interaction API error: {text}"
-            )));
-        }
-
-        Ok(())
+            .json(body);
+        send_discord_rest_request(request, transport_op, api_op).await
     }
 
     // -----------------------------------------------------------------------
@@ -360,6 +303,26 @@ impl DiscordAdapter {
             t: None,
         }
     }
+}
+
+async fn send_discord_rest_request(
+    request: reqwest::RequestBuilder,
+    transport_op: &str,
+    api_op: &str,
+) -> Result<reqwest::Response, GatewayError> {
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| GatewayError::SendFailed(format!("Discord {transport_op} failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let text = discord_response_text_limited(resp).await;
+        return Err(GatewayError::SendFailed(format!(
+            "Discord {api_op} API error: {text}"
+        )));
+    }
+
+    Ok(resp)
 }
 
 async fn run_discord_liveness_probe_loop(

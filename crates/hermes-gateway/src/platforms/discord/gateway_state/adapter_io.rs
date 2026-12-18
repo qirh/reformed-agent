@@ -297,24 +297,17 @@ impl DiscordAdapter {
             ));
         };
         self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!("channels/{forum_channel_id}/threads"));
+        let path = format!("channels/{forum_channel_id}/threads");
         let body = forum_thread_payload(first_chunk, None, auto_archive_duration);
         let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord forum post failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord forum post API error: {text}"
-            )));
-        }
+            .send_json_request(
+                reqwest::Method::POST,
+                &path,
+                &body,
+                "forum post",
+                "forum post",
+            )
+            .await?;
 
         let thread: DiscordForumThread = discord_response_json_limited(resp).await?;
         let message_id = thread
@@ -360,29 +353,15 @@ impl DiscordAdapter {
         content: &str,
     ) -> Result<(), GatewayError> {
         self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!("channels/{channel_id}/messages/{message_id}"));
+        let path = format!("channels/{channel_id}/messages/{message_id}");
 
         let formatted_content = format_discord_outgoing_content(content);
         let body = with_default_allowed_mentions(serde_json::json!({
             "content": truncate_discord_content(&formatted_content, MAX_MESSAGE_LENGTH),
         }));
 
-        let resp = self
-            .client
-            .patch(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord edit failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord edit API error: {text}"
-            )));
-        }
+        self.send_json_request(reqwest::Method::PATCH, &path, &body, "edit", "edit")
+            .await?;
 
         Ok(())
     }
@@ -412,7 +391,7 @@ impl DiscordAdapter {
     ) -> Result<String, GatewayError> {
         let target_channel_id = target_channel_id_for_metadata(channel_id, metadata);
         self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!("channels/{target_channel_id}/messages"));
+        let path = format!("channels/{target_channel_id}/messages");
 
         let mut body = with_default_allowed_mentions(serde_json::json!({ "embeds": embeds }));
         if let Some(text) = content {
@@ -420,29 +399,10 @@ impl DiscordAdapter {
         }
 
         let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord embed send failed: {e}")))?;
+            .send_json_request(reqwest::Method::POST, &path, &body, "embed send", "embed")
+            .await?;
 
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord embed API error: {text}"
-            )));
-        }
-
-        let msg: DiscordMessage = discord_response_json_limited(resp).await?;
-
-        if metadata_marks_non_conversational(metadata) {
-            self.mark_non_conversational_messages([msg.id.as_str()]);
-        }
-
-        Ok(msg.id)
+        self.finalize_sent_message_response(resp, metadata).await
     }
 
     // -----------------------------------------------------------------------
@@ -473,22 +433,21 @@ impl DiscordAdapter {
         let url = self.api_url(&format!("channels/{target_channel_id}/messages"));
         let form = build_upload_multipart_form(file_path, caption).await?;
 
-        let resp = self
+        let request = self
             .client
-            .post(&url)
+            .post(url)
             .header("Authorization", self.auth_header())
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord file upload failed: {e}")))?;
+            .multipart(form);
+        let resp = send_discord_rest_request(request, "file upload", "file upload").await?;
 
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord file upload API error: {text}"
-            )));
-        }
+        self.finalize_sent_message_response(resp, metadata).await
+    }
 
+    async fn finalize_sent_message_response(
+        &self,
+        resp: reqwest::Response,
+        metadata: Option<&DiscordSendMetadata>,
+    ) -> Result<String, GatewayError> {
         let msg: DiscordMessage = discord_response_json_limited(resp).await?;
 
         if metadata_marks_non_conversational(metadata) {
