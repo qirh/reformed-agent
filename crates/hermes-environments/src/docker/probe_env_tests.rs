@@ -15,82 +15,74 @@ use tokio::process::Command as TokioCommand;
 
 const CHILD_FLAG: &str = "HERMES_DOCKER_PROBE_ENV_TEST_CHILD";
 
-const BLOCKED_SECRETS: &[(&str, &str)] = &[
-    ("OPENAI_API_KEY", "test-openai-placeholder"),
-    ("ANTHROPIC_API_KEY", "test-anthropic-placeholder"),
-    ("GH_TOKEN", "test-gh-placeholder"),
-    ("GITHUB_TOKEN", "test-github-placeholder"),
-    ("AWS_ACCESS_KEY_ID", "test-aws-id-placeholder"),
-    ("AWS_SECRET_ACCESS_KEY", "test-aws-secret-placeholder"),
-    ("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/gcp-creds.json"),
-    ("TELEGRAM_BOT_TOKEN", "test-telegram-placeholder"),
-    ("HERMES_DASHBOARD_SESSION_TOKEN", "test-session-placeholder"),
-    ("OP_SERVICE_ACCOUNT_TOKEN", "test-vault-placeholder"),
-    ("DOCKER_AUTH_CONFIG", "test-docker-auth-placeholder"),
-    ("DOCKER_PASSWORD", "test-docker-pass-placeholder"),
-    ("DOCKER_TOKEN", "test-docker-token-placeholder"),
-    (
-        "DOCKER_CONTENT_TRUST_ROOT_PASSPHRASE",
-        "test-dct-root-placeholder",
-    ),
-    (
-        "DOCKER_CONTENT_TRUST_REPOSITORY_PASSPHRASE",
-        "test-dct-repo-placeholder",
-    ),
-    ("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock"),
-    ("HTTPS_PROXY", "http://proxy.invalid:8080"),
-    ("LD_PRELOAD", "/tmp/untrusted.so"),
-    ("PM_PARENT_ONLY", "parent-only-value"),
-];
+const DOCKER_BLOCKED_KEYS: &str = "\
+OPENAI_API_KEY \
+ANTHROPIC_API_KEY \
+GH_TOKEN \
+GITHUB_TOKEN \
+AWS_ACCESS_KEY_ID \
+AWS_SECRET_ACCESS_KEY \
+GOOGLE_APPLICATION_CREDENTIALS \
+TELEGRAM_BOT_TOKEN \
+HERMES_DASHBOARD_SESSION_TOKEN \
+OP_SERVICE_ACCOUNT_TOKEN \
+DOCKER_AUTH_CONFIG \
+DOCKER_PASSWORD \
+DOCKER_TOKEN \
+DOCKER_CONTENT_TRUST_ROOT_PASSPHRASE \
+DOCKER_CONTENT_TRUST_REPOSITORY_PASSPHRASE \
+SSH_AUTH_SOCK \
+HTTPS_PROXY \
+LD_PRELOAD \
+PM_PARENT_ONLY";
 
-const EXPECTED_CHILD_DOCKER_ENV: &[(&str, &str)] = &[
-    ("DOCKER_HOST", "tcp://127.0.0.1:2375"),
-    ("DOCKER_CONFIG", "/tmp/probe-docker-cfg"),
-    ("DOCKER_CONTEXT", "probe-ctx"),
-    ("DOCKER_TLS_VERIFY", "1"),
-    ("DOCKER_CERT_PATH", "/tmp/probe-docker-certs"),
-    ("XDG_RUNTIME_DIR", "/tmp/probe-xdg-run"),
-];
+const CHILD_HOST_RUNTIME_KEYS: &str = "\
+PATH HOME TMPDIR TMP TEMP SYSTEMROOT SYSTEMDRIVE WINDIR \
+USERPROFILE APPDATA LOCALAPPDATA COMSPEC PATHEXT LLVM_PROFILE_FILE";
 
-fn non_unicode_os_key() -> OsString {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        OsString::from_wide(&[0xd800])
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(&[0xff]).to_os_string()
-    }
+fn docker_blocked_entries() -> impl Iterator<Item = (&'static str, String)> {
+    DOCKER_BLOCKED_KEYS
+        .split_whitespace()
+        .map(|key| (key, format!("docker-scrub-sentinel-{key}")))
 }
 
-fn parse_env_output(stdout: &[u8]) -> BTreeMap<String, String> {
-    let text = String::from_utf8_lossy(stdout);
-    let mut map = BTreeMap::new();
-    for line in text.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if let Some((key, value)) = trimmed.split_once('=') {
-            map.insert(key.to_ascii_uppercase(), value.to_string());
-        }
-    }
-    map
+fn expected_docker_child_vars() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([
+        ("DOCKER_HOST", "tcp://127.0.0.1:2375"),
+        ("DOCKER_CONFIG", "/tmp/probe-docker-cfg"),
+        ("DOCKER_CONTEXT", "probe-ctx"),
+        ("DOCKER_TLS_VERIFY", "1"),
+        ("DOCKER_CERT_PATH", "/tmp/probe-docker-certs"),
+        ("XDG_RUNTIME_DIR", "/tmp/probe-xdg-run"),
+    ])
 }
 
-fn make_env_dump_command() -> TokioCommand {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = TokioCommand::new("cmd");
-        c.args(["/C", "set"]);
-        c
+#[cfg(windows)]
+fn invalid_utf8_env_name() -> OsString {
+    <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800])
+}
+
+#[cfg(unix)]
+fn invalid_utf8_env_name() -> OsString {
+    <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&[0xff]).to_os_string()
+}
+
+fn collect_uppercased_env_lines(raw_bytes: &[u8]) -> BTreeMap<String, String> {
+    String::from_utf8_lossy(raw_bytes)
+        .lines()
+        .filter_map(|entry| entry.trim_end_matches('\r').split_once('='))
+        .map(|(name, value)| (name.to_ascii_uppercase(), value.to_owned()))
+        .collect()
+}
+
+fn spawnable_env_printer() -> TokioCommand {
+    let (program, args) = if cfg!(windows) {
+        ("cmd", ["/C", "set"])
+    } else {
+        ("sh", ["-c", "env"])
     };
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut c = TokioCommand::new("sh");
-        c.args(["-c", "env"]);
-        c
-    };
-    cmd.kill_on_drop(true).suppress_windows_console();
+    let mut cmd = TokioCommand::new(program);
+    cmd.args(args).kill_on_drop(true).suppress_windows_console();
     cmd
 }
 
@@ -100,31 +92,16 @@ fn build_isolated_child_command(test_name: &str) -> TokioCommand {
     cmd.env_clear()
         .kill_on_drop(true)
         .suppress_windows_console();
-    for key in [
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "SYSTEMROOT",
-        "SYSTEMDRIVE",
-        "WINDIR",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "COMSPEC",
-        "PATHEXT",
-        "LLVM_PROFILE_FILE",
-    ] {
+    for key in CHILD_HOST_RUNTIME_KEYS.split_whitespace() {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
     }
     cmd.env(CHILD_FLAG, "1").env("Docker_Api_Version", "1.45");
-    for &(key, val) in EXPECTED_CHILD_DOCKER_ENV {
+    for (key, val) in expected_docker_child_vars() {
         cmd.env(key, val);
     }
-    for &(key, val) in BLOCKED_SECRETS {
+    for (key, val) in docker_blocked_entries() {
         cmd.env(key, val);
     }
     cmd.args(["--exact", test_name, "--color", "never"]);
@@ -140,10 +117,10 @@ fn docker_probe_allowlist_preserves_os_and_docker_keys_and_strips_secrets() {
     {
         input.push((OsString::from(key), OsString::from(format!("val-{key}"))));
     }
-    for &(key, val) in BLOCKED_SECRETS {
+    for (key, val) in docker_blocked_entries() {
         input.push((OsString::from(key), OsString::from(val)));
     }
-    input.push((non_unicode_os_key(), OsString::from("bad-key-value")));
+    input.push((invalid_utf8_env_name(), OsString::from("bad-key-value")));
 
     let kept: BTreeMap<OsString, OsString> =
         docker_probe_env_from(input, false).into_iter().collect();
@@ -157,14 +134,14 @@ fn docker_probe_allowlist_preserves_os_and_docker_keys_and_strips_secrets() {
             "expected allowed key {key} to be preserved"
         );
     }
-    for &(key, _) in BLOCKED_SECRETS {
+    for (key, _) in docker_blocked_entries() {
         assert!(
             !kept.contains_key(OsStr::new(key)),
             "secret key {key} must be excluded from Docker probe env"
         );
     }
     assert!(
-        !kept.contains_key(&non_unicode_os_key()),
+        !kept.contains_key(&invalid_utf8_env_name()),
         "non-Unicode env keys must be excluded"
     );
 }
@@ -218,7 +195,7 @@ fn docker_command_builder_applies_allowlisted_probe_env() {
         !configured_keys.is_empty(),
         "docker command must explicitly populate allowlisted env vars"
     );
-    for &(secret, _) in BLOCKED_SECRETS {
+    for (secret, _) in docker_blocked_entries() {
         assert!(
             !configured_keys.iter().any(|k| k == secret),
             "docker command must not pass secret {secret}"
@@ -236,7 +213,7 @@ fn verify_child_builder_envs() {
             )
         })
         .collect();
-    for &(key, val) in EXPECTED_CHILD_DOCKER_ENV {
+    for (key, val) in expected_docker_child_vars() {
         assert_eq!(base.get(key).map(String::as_str), Some(val));
     }
     let expected_mixed = cfg!(windows).then_some("1.45");
@@ -266,13 +243,13 @@ fn verify_child_builder_envs() {
 }
 
 async fn verify_child_spawned_env() {
-    let mut probe = make_env_dump_command();
+    let mut probe = spawnable_env_printer();
     apply_docker_probe_env(&mut probe);
     let output = probe.output().await.expect("spawn env dump child");
     assert!(output.status.success(), "env dump child failed");
-    let child_env = parse_env_output(&output.stdout);
+    let child_env = collect_uppercased_env_lines(&output.stdout);
 
-    for &(key, val) in EXPECTED_CHILD_DOCKER_ENV {
+    for (key, val) in expected_docker_child_vars() {
         assert_eq!(child_env.get(key).map(String::as_str), Some(val));
     }
     assert!(child_env.contains_key("PATH"), "child must receive PATH");
@@ -281,13 +258,13 @@ async fn verify_child_spawned_env() {
         "test-only child marker must be cleared"
     );
     let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    for &(secret_key, secret_val) in BLOCKED_SECRETS {
+    for (secret_key, secret_val) in docker_blocked_entries() {
         assert!(
             !child_env.contains_key(secret_key),
             "spawned probe child leaked secret key {secret_key}"
         );
         assert!(
-            !raw_stdout.contains(secret_val),
+            !raw_stdout.contains(secret_val.as_str()),
             "spawned probe child leaked secret value for {secret_key}"
         );
     }

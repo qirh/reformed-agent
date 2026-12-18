@@ -18,30 +18,33 @@ const STATUS_CHILD_FLAG: &str = "HERMES_CODEX_PROBE_STATUS_TEST_CHILD";
 const SHIM_CHILD_FLAG: &str = "HERMES_CODEX_PROBE_SHIM_TEST_CHILD";
 const FAKE_CODEX_SENTINEL: &str = "codex-probe-clean 9.9.9";
 
-const BLOCKED_SECRETS: &[(&str, &str)] = &[
-    ("OPENAI_API_KEY", "test-openai-placeholder"),
-    ("CODEX_API_KEY", "test-codex-placeholder"),
-    ("ANTHROPIC_API_KEY", "test-anthropic-placeholder"),
-    ("GH_TOKEN", "test-gh-placeholder"),
-    ("GITHUB_TOKEN", "test-github-placeholder"),
-    ("AWS_ACCESS_KEY_ID", "test-aws-id-placeholder"),
-    ("AWS_SECRET_ACCESS_KEY", "test-aws-secret-placeholder"),
-    ("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/gcp-creds.json"),
-    ("TELEGRAM_BOT_TOKEN", "test-telegram-placeholder"),
-    ("HERMES_DASHBOARD_SESSION_TOKEN", "test-session-placeholder"),
-    ("OP_SERVICE_ACCOUNT_TOKEN", "test-vault-placeholder"),
-    ("NODE_OPTIONS", "--require /tmp/untrusted.js"),
-    ("HTTPS_PROXY", "http://proxy.invalid:8080"),
-    ("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock"),
-    ("LD_PRELOAD", "/tmp/untrusted.so"),
-    ("PM_PARENT_ONLY", "parent-only-value"),
-];
+const CODEX_BLOCKED_KEYS: &str = "\
+OPENAI_API_KEY \
+CODEX_API_KEY \
+ANTHROPIC_API_KEY \
+GH_TOKEN \
+GITHUB_TOKEN \
+AWS_ACCESS_KEY_ID \
+AWS_SECRET_ACCESS_KEY \
+GOOGLE_APPLICATION_CREDENTIALS \
+TELEGRAM_BOT_TOKEN \
+HERMES_DASHBOARD_SESSION_TOKEN \
+OP_SERVICE_ACCOUNT_TOKEN \
+NODE_OPTIONS \
+HTTPS_PROXY \
+SSH_AUTH_SOCK \
+LD_PRELOAD \
+PM_PARENT_ONLY";
 
 const EXPECTED_CHILD_ENV: &[(&str, &str)] = &[
     ("LANG", "C.UTF-8"),
     ("XDG_CONFIG_HOME", "/tmp/probe-xdg-cfg"),
     ("XDG_CACHE_HOME", "/tmp/probe-xdg-cache"),
 ];
+
+fn codex_blocked_value(key: &str) -> String {
+    format!("codex-scrub-sentinel-{key}")
+}
 
 fn non_unicode_os_key() -> OsString {
     #[cfg(windows)]
@@ -116,11 +119,22 @@ fn build_child_test_command(test_name: &str, flag: &str, override_path: Option<&
     for &(key, val) in EXPECTED_CHILD_ENV {
         cmd.env(key, val);
     }
-    for &(key, val) in BLOCKED_SECRETS {
-        cmd.env(key, val);
+    for key in CODEX_BLOCKED_KEYS.split_whitespace() {
+        cmd.env(key, codex_blocked_value(key));
     }
     cmd.args(["--exact", test_name, "--color", "never"]);
     cmd
+}
+
+fn assert_isolated_child_passes(mut cmd: Command, context: &str) {
+    let output = cmd.output().expect(context);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{context} exited {}:\n{stdout}\n{stderr}",
+        output.status
+    );
 }
 
 #[test]
@@ -129,8 +143,11 @@ fn codex_probe_allowlist_preserves_os_and_xdg_keys_and_strips_secrets() {
     for &key in CODEX_PROBE_BASE_ENV_KEYS {
         input.push((OsString::from(key), OsString::from(format!("val-{key}"))));
     }
-    for &(key, val) in BLOCKED_SECRETS {
-        input.push((OsString::from(key), OsString::from(val)));
+    for key in CODEX_BLOCKED_KEYS.split_whitespace() {
+        input.push((
+            OsString::from(key),
+            OsString::from(codex_blocked_value(key)),
+        ));
     }
     input.push((non_unicode_os_key(), OsString::from("bad-key-value")));
 
@@ -144,7 +161,7 @@ fn codex_probe_allowlist_preserves_os_and_xdg_keys_and_strips_secrets() {
             "expected allowed key {key} to be preserved"
         );
     }
-    for &(key, _) in BLOCKED_SECRETS {
+    for key in CODEX_BLOCKED_KEYS.split_whitespace() {
         assert!(
             !kept.contains_key(OsStr::new(key)),
             "secret key {key} must be excluded from Codex probe env"
@@ -245,7 +262,7 @@ fn codex_version_probe_command_configures_expected_args_and_scrubbed_env() {
         !configured_keys.is_empty(),
         "codex version probe must explicitly populate allowlisted env vars"
     );
-    for &(secret, _) in BLOCKED_SECRETS {
+    for secret in CODEX_BLOCKED_KEYS.split_whitespace() {
         assert!(
             !configured_keys.iter().any(|k| k == secret),
             "codex version probe must not pass secret {secret}"
@@ -298,13 +315,14 @@ fn verify_child_spawned_env() {
     assert!(child_env.contains_key("PATH"), "child must receive PATH");
     assert!(!child_env.contains_key(ENV_CHILD_FLAG));
     let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    for &(secret_key, secret_val) in BLOCKED_SECRETS {
+    for secret_key in CODEX_BLOCKED_KEYS.split_whitespace() {
+        let secret_val = codex_blocked_value(secret_key);
         assert!(
             !child_env.contains_key(secret_key),
             "spawned probe child leaked secret key {secret_key}"
         );
         assert!(
-            !raw_stdout.contains(secret_val),
+            !raw_stdout.contains(secret_val.as_str()),
             "spawned probe child leaked secret value for {secret_key}"
         );
     }
@@ -321,16 +339,8 @@ fn spawned_codex_probe_subprocess_strips_parent_secrets_and_keeps_base_env() {
     let test_name = format!(
         "{test_module}::spawned_codex_probe_subprocess_strips_parent_secrets_and_keeps_base_env"
     );
-    let output = build_child_test_command(&test_name, ENV_CHILD_FLAG, None)
-        .output()
-        .expect("run isolated child test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated Codex probe test exited {}:\n{stdout}\n{stderr}",
-        output.status
-    );
+    let cmd = build_child_test_command(&test_name, ENV_CHILD_FLAG, None);
+    assert_isolated_child_passes(cmd, "isolated Codex probe test");
 }
 
 #[test]
@@ -351,14 +361,7 @@ fn check_codex_binary_status_runs_with_scrubbed_probe_environment() {
         Some(empty_dir.path().as_os_str()),
     );
     cmd.env("HERMES_HOME", empty_dir.path());
-    let output = cmd.output().expect("run isolated status test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated Codex status test exited {}:\n{stdout}\n{stderr}",
-        output.status
-    );
+    assert_isolated_child_passes(cmd, "isolated Codex status test");
 }
 
 #[test]
@@ -385,12 +388,5 @@ fn check_codex_binary_status_scrubs_secrets_when_invoking_codex_shim() {
     let mut cmd =
         build_child_test_command(&test_name, SHIM_CHILD_FLAG, Some(shim_path.as_os_str()));
     cmd.env("HERMES_HOME", dir.path());
-    let output = cmd.output().expect("run isolated shim status test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated Codex shim test exited {}:\n{stdout}\n{stderr}",
-        output.status
-    );
+    assert_isolated_child_passes(cmd, "isolated Codex shim test");
 }
