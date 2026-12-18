@@ -28,7 +28,7 @@ fn create_probe_script(
         let _ = windows_body;
         let script = dir.path().join(name);
         std::fs::write(&script, format!("#!/bin/sh\n{unix_body}\n")).expect("write unix script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
             .expect("chmod script");
         script
     };
