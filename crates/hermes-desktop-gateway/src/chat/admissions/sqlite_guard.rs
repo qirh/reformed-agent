@@ -89,16 +89,44 @@ pub(super) fn validate_unix_owner(file_uid: u32, current_euid: u32) -> Result<()
     Ok(())
 }
 
-#[cfg(unix)]
-fn effective_uid() -> u32 {
-    // SAFETY: `libc::geteuid` takes no pointers and has no preconditions.
-    unsafe { libc::geteuid() }
+#[cfg(target_os = "linux")]
+fn effective_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/self").map(|meta| meta.uid())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn effective_uid() -> io::Result<u32> {
+    let output = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "failed to determine effective uid: /usr/bin/id exited with {}",
+                output.status
+            ),
+        ));
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|err| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid /usr/bin/id output: {err}"),
+        )
+    })?;
+    text.trim().parse().map_err(|err| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid effective uid from /usr/bin/id: {err}"),
+        )
+    })
 }
 
 #[cfg(unix)]
 fn enforce_unix_file_security(path: &Path, file: &File, meta: &Metadata) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    validate_unix_owner(meta.uid(), effective_uid()).map_err(|msg| {
+    validate_unix_owner(meta.uid(), effective_uid()?).map_err(|msg| {
         io::Error::new(
             ErrorKind::PermissionDenied,
             format!("{}: {msg}", path.display()),
@@ -167,7 +195,7 @@ fn verify_parent_metadata(parent: &Path, meta: &Metadata) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        validate_unix_owner(meta.uid(), effective_uid())
+        validate_unix_owner(meta.uid(), effective_uid()?)
             .and_then(|()| validate_unix_parent_mode(meta.mode()))
             .map_err(|msg| {
                 io::Error::new(
