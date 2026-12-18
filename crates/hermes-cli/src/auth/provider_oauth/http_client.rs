@@ -114,6 +114,17 @@ fn build_oauth_http_client(
     builder.build().map_err(oauth_client_build_error)
 }
 
+fn wrap_oauth_error(operation: &str, err: AgentError) -> AgentError {
+    match err {
+        AgentError::AuthFailed(detail) => AgentError::AuthFailed(format!("{operation}: {detail}")),
+        other => AgentError::AuthFailed(format!("{operation}: {other}")),
+    }
+}
+
+fn validate_oauth_endpoint_url_for(raw: &str, operation: &str) -> Result<reqwest::Url, AgentError> {
+    validate_oauth_endpoint_url(raw).map_err(|err| wrap_oauth_error(operation, err))
+}
+
 fn prepare_oauth_http_client(
     raw_url: &str,
     timeout_secs: f64,
@@ -121,6 +132,14 @@ fn prepare_oauth_http_client(
     let url = validate_oauth_endpoint_url(raw_url)?;
     let client = build_oauth_http_client(&url, timeout_secs)?;
     Ok((url, client))
+}
+
+fn prepare_oauth_http_client_for(
+    raw_url: &str,
+    timeout_secs: f64,
+    operation: &str,
+) -> Result<(reqwest::Url, reqwest::Client), AgentError> {
+    prepare_oauth_http_client(raw_url, timeout_secs).map_err(|err| wrap_oauth_error(operation, err))
 }
 
 async fn read_oauth_response_text(

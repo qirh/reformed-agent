@@ -111,7 +111,11 @@ where
     let (code_verifier, code_challenge) = build_oauth_pkce_pair();
     let auth_url =
         build_anthropic_authorize_url(&authorize_url, &client_id, &code_challenge, &code_verifier)?;
-    let (token_endpoint, client) = prepare_oauth_http_client(&token_url, timeout)?;
+    let (token_endpoint, client) = prepare_oauth_http_client_for(
+        &token_url,
+        timeout,
+        "Anthropic OAuth token exchange failed",
+    )?;
 
     println!("\nAuthorize Hermes with Claude Pro/Max.\nOpen this URL:\n  {auth_url}");
     maybe_open_browser(&auth_url, options.open_browser);
@@ -422,12 +426,15 @@ pub async fn login_nous_device_code(
     options: NousDeviceCodeOptions,
 ) -> Result<NousAuthState, AgentError> {
     let cfg = resolve_nous_device_options(options);
-    let (device_url, client) = prepare_oauth_http_client(
+    let (device_url, client) = prepare_oauth_http_client_for(
         &format!("{}/api/oauth/device/code", cfg.portal_base_url),
         cfg.timeout_secs,
+        "Nous device code request failed",
     )?;
-    let token_url =
-        validate_oauth_endpoint_url(&format!("{}/api/oauth/token", cfg.portal_base_url))?;
+    let token_url = validate_oauth_endpoint_url_for(
+        &format!("{}/api/oauth/token", cfg.portal_base_url),
+        "Nous token exchange failed",
+    )?;
 
     println!("Starting Hermes login via Nous Portal...");
     println!("Portal: {}", cfg.portal_base_url);
@@ -471,8 +478,9 @@ async fn login_codex_device_code_for_urls(
     options: CodexDeviceCodeOptions,
 ) -> Result<CodexAuthState, AgentError> {
     let timeout_secs = default_http_timeout_seconds(options.timeout_seconds, 15.0);
-    let (issuer_url, client) = prepare_oauth_http_client(issuer, timeout_secs)?;
-    let token_endpoint = validate_oauth_endpoint_url(token_url)?;
+    let (issuer_url, client) =
+        prepare_oauth_http_client_for(issuer, timeout_secs, "failed to request codex device code")?;
+    let token_endpoint = validate_oauth_endpoint_url_for(token_url, "codex token exchange failed")?;
     let issuer_base = issuer_url.as_str().trim_end_matches('/');
     login_codex_device_code_with_client(
         &client,

@@ -461,8 +461,7 @@ async fn post_gemini_oauth_form(
     error_prefix: &str,
     read_label: &str,
 ) -> Result<String, AgentError> {
-    let (endpoint, client) = prepare_oauth_http_client(token_url, timeout)
-        .map_err(|e| AgentError::AuthFailed(format!("{error_prefix}: {e}")))?;
+    let (endpoint, client) = prepare_oauth_http_client_for(token_url, timeout, error_prefix)?;
     let response = client
         .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json")

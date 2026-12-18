@@ -173,7 +173,12 @@ fn oauth_timeout_clamping_and_config_errors() {
         .user_agent("\r\n")
         .build()
         .expect_err("ua");
-    assert!(matches!(oauth_client_build_error(b), AgentError::Io(_)));
+    let io_err = oauth_client_build_error(b);
+    assert!(matches!(io_err, AgentError::Io(_)));
+    err_has(
+        Err::<(), _>(wrap_oauth_error("OAuth setup failed", io_err)),
+        "OAuth setup failed: I/O error: build OAuth HTTP client:",
+    );
     let g = build_gemini_authorize_url("not-a-url", "c", "http://127.0.0.1/cb", "s", "ch");
     assert!(matches!(g, Err(AgentError::Config(_))));
     assert!(build_anthropic_authorize_url("not-a-url", "c", "ch", "v").is_err());
@@ -275,6 +280,45 @@ async fn oauth_providers_block_redirects_remote_http_and_oversized_bodies() {
     let tpl = ResponseTemplate::new(200).set_body_string(huge);
     Mock::given(any()).respond_with(tpl).mount(&big).await;
     assert_providers_fail(&big.uri(), "exceeds").await;
+}
+
+#[tokio::test]
+async fn oauth_invalid_endpoint_urls_preserve_provider_error_prefixes() {
+    let _lock = crate::test_env_lock::lock_async().await;
+    let _env = crate::test_env_lock::EnvGuard::capture(&[ENV_A_AUTH, ENV_A_TOK, ENV_G_TOK]);
+    let bad_exchange = "http://127.0.0.1:invalid/exchange";
+    std::env::set_var(ENV_A_AUTH, "https://claude.ai/a");
+    std::env::set_var(ENV_A_TOK, bad_exchange);
+    err_has(
+        login_anthropic_oauth(a_opts()).await,
+        "Anthropic OAuth token exchange failed: invalid OAuth endpoint URL",
+    );
+    err_has(
+        login_nous_device_code(n_opts("http://127.0.0.1:invalid")).await,
+        "Nous device code request failed: invalid OAuth endpoint URL",
+    );
+    err_has(
+        login_codex_device_code_for_urls(
+            "http://127.0.0.1:invalid",
+            CODEX_OAUTH_TOKEN_URL,
+            c_opts(),
+        )
+        .await,
+        "failed to request codex device code: invalid OAuth endpoint URL",
+    );
+    err_has(
+        login_codex_device_code_for_urls(DEFAULT_CODEX_ISSUER, bad_exchange, c_opts()).await,
+        "codex token exchange failed: invalid OAuth endpoint URL",
+    );
+    let cfg = GeminiOAuthClientConfig {
+        token_url: bad_exchange.into(),
+        client_id: "c".into(),
+        client_secret: "s".into(),
+    };
+    err_has(
+        exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await,
+        "Google OAuth token exchange failed: invalid OAuth endpoint URL",
+    );
 }
 
 #[tokio::test]
