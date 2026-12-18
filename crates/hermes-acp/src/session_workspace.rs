@@ -228,37 +228,52 @@ fn path_as_checked_str(path: &Path, windows: bool) -> Result<&str, WorkspaceBoun
 }
 
 fn validate_path_components(raw: &str, windows: bool) -> Result<(), WorkspaceBoundaryError> {
-    if has_drive_relative_prefix(raw, windows) {
-        return Err(invalid_path(raw, PathRejection::InvalidPlatformForm));
+    if windows {
+        return validate_windows_path_components(raw);
     }
     for component in Path::new(raw).components() {
-        match component {
-            Component::ParentDir => {
-                return Err(invalid_path(raw, PathRejection::ParentTraversal));
-            }
-            Component::Normal(seg)
-                if windows && seg.to_str().is_some_and(|text| text.contains(':')) =>
-            {
-                return Err(invalid_path(raw, PathRejection::InvalidPlatformForm));
-            }
-            Component::Prefix(_)
-            | Component::RootDir
-            | Component::CurDir
-            | Component::Normal(_) => {}
+        if matches!(component, Component::ParentDir) {
+            return Err(invalid_path(raw, PathRejection::ParentTraversal));
         }
     }
     Ok(())
 }
 
-fn has_drive_relative_prefix(raw: &str, windows: bool) -> bool {
-    if !windows {
-        return false;
+fn validate_windows_path_components(raw: &str) -> Result<(), WorkspaceBoundaryError> {
+    if has_drive_relative_prefix(raw) {
+        return Err(invalid_path(raw, PathRejection::InvalidPlatformForm));
     }
+    let slash = raw.replace('/', "\\");
+    let rest = strip_windows_verbatim_prefix(&slash);
+    let body = if is_drive_rooted(rest) {
+        &rest[2..]
+    } else {
+        rest
+    };
+    for segment in body.split('\\') {
+        if segment == ".." {
+            return Err(invalid_path(raw, PathRejection::ParentTraversal));
+        }
+        if segment.contains(':') {
+            return Err(invalid_path(raw, PathRejection::InvalidPlatformForm));
+        }
+    }
+    Ok(())
+}
+
+fn has_drive_relative_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && !matches!(bytes.get(2), Some(b'\\' | b'/'))
+}
+
+fn strip_windows_verbatim_prefix(slash: &str) -> &str {
+    match slash.strip_prefix("\\\\?\\") {
+        Some(rest) if is_drive_rooted(rest) => rest,
+        _ => slash,
+    }
 }
 
 pub(crate) fn is_unsafe_namespace_for(raw: &str, windows: bool) -> bool {
@@ -459,18 +474,18 @@ pub(crate) fn path_is_within_root_for(candidate: &Path, root: &Path, windows: bo
     if !windows {
         return candidate.starts_with(root);
     }
-    let norm_cand = normalize_windows_compare_key(candidate);
-    let norm_root = normalize_windows_compare_key(root);
-    Path::new(&norm_cand).starts_with(Path::new(&norm_root))
+    let cand_parts = windows_compare_components(candidate);
+    let root_parts = windows_compare_components(root);
+    !root_parts.is_empty() && cand_parts.starts_with(&root_parts)
 }
 
-fn normalize_windows_compare_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    let stripped = match raw.strip_prefix("\\\\?\\") {
-        Some(rest) if is_drive_rooted(rest) => rest,
-        _ => raw.as_str(),
-    };
-    stripped.to_ascii_lowercase()
+fn windows_compare_components(path: &Path) -> Vec<String> {
+    let slash = path.to_string_lossy().replace('/', "\\");
+    strip_windows_verbatim_prefix(&slash)
+        .split('\\')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 #[cfg(test)]

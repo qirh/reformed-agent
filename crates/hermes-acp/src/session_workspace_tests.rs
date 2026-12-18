@@ -162,6 +162,49 @@ fn raw_path_and_windows_namespace_guards_reject_unsafe_forms() {
 }
 
 #[test]
+fn windows_path_validation_and_root_containment_are_os_independent() {
+    for ok in [
+        r"C:\workspace\ok.txt",
+        "C:/workspace/ok.txt",
+        r"\\?\C:\workspace\ok.txt",
+    ] {
+        assert!(validate_raw_path_str(ok, true).is_ok(), "expected ok: {ok}");
+    }
+    assert_eq!(
+        validate_raw_path_str(r"C:\workspace\file.txt:ads", true),
+        Err(invalid_path(
+            r"C:\workspace\file.txt:ads",
+            PathRejection::InvalidPlatformForm
+        ))
+    );
+    for (bad, windows) in [
+        (r"C:\workspace\..\outside.txt", true),
+        ("../outside.txt", false),
+    ] {
+        assert_eq!(
+            validate_raw_path_str(bad, windows),
+            Err(invalid_path(bad, PathRejection::ParentTraversal))
+        );
+    }
+
+    assert!(path_is_within_root_for(
+        Path::new(r"C:\Work\.\Repo\src\lib.rs"),
+        Path::new("\\\\?\\c:\\work\\repo\\"),
+        true
+    ));
+    for (cand, root) in [
+        (r"C:\Work\Repo2\src\lib.rs", r"\\?\C:\Work\Repo"),
+        (r"D:\Work\Repo\src\lib.rs", r"C:\Work\Repo"),
+        (r"C:\Work\Repo\src\lib.rs", ""),
+    ] {
+        assert!(
+            !path_is_within_root_for(Path::new(cand), Path::new(root), true),
+            "expected outside: {cand} vs {root}"
+        );
+    }
+}
+
+#[test]
 fn windows_compare_and_probe_error_helpers_cover_edge_branches() {
     assert!(path_is_within_root_for(
         Path::new(r"C:\Work\Repo\src\lib.rs"),
