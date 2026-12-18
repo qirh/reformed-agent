@@ -10,26 +10,27 @@ use super::{
 
 static GCLOUD_TEST_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-struct ScopedEnvVar {
-    key: &'static str,
-    previous: Option<OsString>,
-}
+struct VertexGcloudEnvGuard<const N: usize>([(&'static str, Option<OsString>); N]);
 
-impl ScopedEnvVar {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-}
-
-impl Drop for ScopedEnvVar {
+impl<const N: usize> Drop for VertexGcloudEnvGuard<N> {
     fn drop(&mut self) {
-        match &self.previous {
-            Some(prev) => std::env::set_var(self.key, prev),
-            None => std::env::remove_var(self.key),
+        for (var, saved) in self.0.iter().rev() {
+            match saved {
+                Some(original) => std::env::set_var(var, original),
+                None => std::env::remove_var(var),
+            }
         }
     }
+}
+
+fn install_vertex_env_overrides<const N: usize>(
+    overrides: [(&'static str, &str); N],
+) -> VertexGcloudEnvGuard<N> {
+    VertexGcloudEnvGuard(overrides.map(|(var, next)| {
+        let saved = std::env::var_os(var);
+        std::env::set_var(var, next);
+        (var, saved)
+    }))
 }
 
 #[cfg(windows)]
@@ -194,9 +195,11 @@ async fn gcloud_cmd_scrubs_synthetic_provider_secrets_and_keeps_google_vars() {
 #[tokio::test]
 async fn gcloud_config_project_with_scrubs_parent_env_end_to_end() {
     let _lock = GCLOUD_TEST_ENV_LOCK.lock().await;
-    let _outer = ScopedEnvVar::set("HERMES_VERTEX_TEST_SECRET_9817", "outer-9817");
-    let _secret = ScopedEnvVar::set("HERMES_VERTEX_TEST_SECRET_9817", "must-not-leak-9817");
-    let _cloudsdk = ScopedEnvVar::set("CLOUDSDK_HERMES_TEST_9817", "keep-cloudsdk-9817");
+    let _env_guard = install_vertex_env_overrides([
+        ("HERMES_VERTEX_TEST_SECRET_9817", "outer-9817"),
+        ("HERMES_VERTEX_TEST_SECRET_9817", "must-not-leak-9817"),
+        ("CLOUDSDK_HERMES_TEST_9817", "keep-cloudsdk-9817"),
+    ]);
 
     let (prog, owned_args) = build_env_probe(
         &["HERMES_VERTEX_TEST_SECRET_9817"],
