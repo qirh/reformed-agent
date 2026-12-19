@@ -49,6 +49,7 @@ fn prepare(path: &Path) -> (ChatState, String, Recovery) {
         session_id: "original".into(),
         replay_epoch: "new".into(),
         message_count: 0,
+        tool_activity_omitted: false,
         messages: vec![],
         pending: vec![pending("ours", "unknown")],
         last_sequence: 0,
@@ -255,6 +256,7 @@ fn recovery_reports_missing_history_without_replaying_it() {
         let path = tmp.path().join("pending");
         let (mut chat, request, mut recovery) = shared_receipt(&path, "completed");
         recovery.snapshot.message_count = stored;
+        recovery.snapshot.tool_activity_omitted = stored == 1;
         recovery.snapshot.messages = (0..sent)
             .map(|i| Message {
                 role: "assistant".into(),
@@ -267,10 +269,9 @@ fn recovery_reports_missing_history_without_replaying_it() {
             (sent - 1).to_string()
         );
         assert_eq!(chat.last_seq(), 14);
-        assert_eq!(
-            chat.last_error(),
-            incomplete.then_some("Some earlier messages are missing from this view.")
-        );
+        assert_eq!(chat.snapshot().history_incomplete, incomplete);
+        assert_eq!(chat.snapshot().tool_activity_omitted, stored == 1);
+        assert_eq!(chat.last_error(), None);
     }
 }
 
@@ -286,6 +287,7 @@ fn an_unsaved_reply_is_shown_if_retained_and_always_warns() {
         receipt.unsaved_reply = answer.map(str::to_owned);
         recovery.apply(&mut chat, 1, "new", &request).unwrap();
         assert!(matches!(chat.submit_state(), SubmitState::Idle));
+        assert_eq!(chat.snapshot().unsaved_reply.is_some(), answer.is_some());
         assert_eq!(
             chat.transcript()
                 .iter()
@@ -316,6 +318,7 @@ fn only_a_matching_terminal_receipt_can_retire_a_detached_turn() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("pending");
         let (mut chat, request, mut recovery) = shared_receipt(&path, outcome);
+        recovery.snapshot.message_count = 20;
         let receipt = recovery.snapshot.submission.as_mut().unwrap();
         match outcome {
             "incomplete" => receipt.status = "started".into(),
@@ -344,6 +347,9 @@ fn only_a_matching_terminal_receipt_can_retire_a_detached_turn() {
             )),
         }
         let settled = matches!(outcome, "completed" | "failed");
+        if !matches!(outcome, "wrong-input" | "wrong-session") {
+            assert!(state.chat.snapshot().history_incomplete, "{outcome}");
+        }
         assert_eq!(state.chat.can_submit(), settled);
         assert_eq!(path.exists(), !settled);
         if settled {

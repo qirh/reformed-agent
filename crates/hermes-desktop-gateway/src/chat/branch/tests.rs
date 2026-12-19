@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
-    chat::{Chat, Conn},
+    chat::{Chat, Conn, SESSION_BUSY},
     rpc_authorize::{RpcAuthGate, RpcCallerPolicy},
     rpc_scope::RpcScope,
 };
 use hermes_core::{Message, MessageRole};
 use std::sync::Arc;
 
+mod boundaries;
 mod paging;
 
 const PARENT: &str = "notebook";

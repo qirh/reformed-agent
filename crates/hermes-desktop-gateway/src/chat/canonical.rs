@@ -26,7 +26,9 @@ use serde_json::{json, Map, Value};
 
 use super::admissions::{self, Row};
 use super::session::ResumeStatus;
-use super::{ready, Chat, Conn, Handler, LiveSession, RpcError, Taken, CREATE_RECORDS};
+use super::{
+    ready, Chat, Conn, Handler, LiveSession, RpcError, SavedHistory, Taken, CREATE_RECORDS,
+};
 use crate::CANONICAL_PROTOCOL;
 
 #[path = "canonical_recovery.rs"]
@@ -34,8 +36,6 @@ mod canonical_recovery;
 
 /// Upstream's code for every canonical refusal (its `data.reason` names the cause).
 const REFUSED: i64 = 4001;
-// Leave room for the desktop's JSON-RPC envelope.
-const DESKTOP_RESUME_BYTES: usize = crate::MAX_MESSAGE_BYTES - 1024;
 /// Upstream's code when the sessions database cannot be read, or a prompt cannot be recorded.
 pub(super) const STORAGE_UNAVAILABLE: i64 = 5001;
 /// This process owns its sessions from the start, so their authority epoch never moves.
@@ -240,11 +240,11 @@ impl Chat {
         drop(created);
         session.subscribe(conn.id, &conn.outbox);
         // A repeated create answers with what the session holds by now.
-        let rows = match repeat.then(|| self.history(&id)).flatten() {
-            Some(Ok(rows)) => rows,
-            _ => Vec::new(),
+        let history = match repeat.then(|| self.saved_history(&id)).flatten() {
+            Some(Ok(history)) => history,
+            _ => SavedHistory::default(),
         };
-        Ok(self.snapshot(&id, &session, rows, false, None))
+        Ok(self.snapshot(&id, &session, history, false, None))
     }
 
     /// Attaches `conn` to a live session, or to one saved earlier (a restarted gateway's).
@@ -270,12 +270,12 @@ impl Chat {
         // A turn publishes its transcript, receipt and final event in that
         // order. Reading between them would replay an already saved answer.
         let _publication = session.publication.lock().await;
-        let rows = self.resume_history(id)?;
+        let history = self.resume_history(id)?;
         let omit = params.get("omit_messages") == Some(&Value::Bool(true));
         self.verify_saved_instance(id, params, input.is_some(), omit)?;
         let row = self.recorded(id, input)?;
-        let count = rows.len();
-        let mut visible_rows = if omit { Vec::new() } else { rows };
+        let count = history.messages.len();
+        let mut visible_rows = if omit { Vec::new() } else { history.messages };
         let row_lens: Vec<usize> = visible_rows.iter().map(crate::json_len).collect();
         let receipt = row.map(|row| self.resume_receipt(&session, row, omit));
         let instance = params.get("session_instance").cloned();
@@ -292,34 +292,32 @@ impl Chat {
             count,
             omit,
             row_lens: &row_lens,
+            tool_activity_omitted: history.tool_activity_omitted,
             input,
             instance: instance.as_ref(),
+            picker: instance.is_some() || expected.is_some(),
             receipt: receipt.as_ref(),
         };
-        let (mut snapshot, keep) =
-            session.resume_and_subscribe(conn, id, input.filter(|_| !omit), |state| {
+        let (mut snapshot, keep) = session.resume_and_subscribe(
+            conn,
+            id,
+            input.filter(|_| !omit),
+            args.picker,
+            |state| {
                 // Validate the picker cursor under the same lock as the subscription.
-                // An ordinary resume must still attach to a running turn.
-                if instance.is_some() || expected.is_some() {
-                    if expected.is_some_and(|seq| seq != state.last_sequence) {
-                        return Err((REFUSED, "saved_chat_changed".into()));
-                    }
-                    if state.running || !state.pending.is_empty() {
-                        return Err((
-                            super::SESSION_BUSY,
-                            "Wait for the current turn to finish.".into(),
-                        ));
-                    }
+                if expected.is_some_and(|seq| seq != state.last_sequence) {
+                    return Err((REFUSED, "saved_chat_changed".into()));
                 }
                 self.build_resume_snapshot(&args, state)
-            })?;
+            },
+        )?;
         visible_rows.drain(..visible_rows.len() - keep);
         snapshot["messages"] = Value::Array(visible_rows);
         Ok(snapshot)
     }
 
-    fn resume_history(&self, id: &str) -> Result<Vec<Value>, RpcError> {
-        match self.history(id) {
+    fn resume_history(&self, id: &str) -> Result<SavedHistory, RpcError> {
+        match self.saved_history(id) {
             None => Err((REFUSED, "session_not_found".to_string())),
             Some(Err(e)) => Err((STORAGE_UNAVAILABLE, format!("storage_unavailable: {e}"))),
             Some(Ok(rows)) => Ok(rows),
@@ -330,7 +328,7 @@ impl Chat {
         if let Some(session) = self.lock_sessions().get(id).cloned() {
             return Ok(session);
         }
-        if self.resume_history(id)?.is_empty() {
+        if self.resume_history(id)?.messages.is_empty() {
             return Err((REFUSED, "session_not_found".to_string()));
         }
         Ok(Arc::clone(
@@ -363,29 +361,65 @@ impl Chat {
         super::branch::verify_instance(&db, id, key)
     }
 
+    /// A new branch has no events or pending turns. Use the same sizing path
+    /// as the subsequent open, before publishing the child or its receipt.
+    pub(super) fn check_branch_frame(
+        &self,
+        id: &str,
+        instance: &str,
+        row_lens: &[usize],
+        tool_activity_omitted: bool,
+    ) -> Result<(), RpcError> {
+        let instance = Value::from(instance);
+        let args = canonical_recovery::ResumeSnapshotArgs {
+            id,
+            count: row_lens.len(),
+            omit: false,
+            row_lens,
+            tool_activity_omitted,
+            instance: Some(&instance),
+            picker: true,
+            input: None,
+            receipt: None,
+        };
+        let idle = ResumeStatus {
+            running: false,
+            last_sequence: 0,
+            generation: 0,
+            pending: Vec::new(),
+        };
+        self.build_resume_snapshot(&args, idle).map(|_| ())
+    }
+
     fn build_resume_snapshot(
         &self,
         args: &canonical_recovery::ResumeSnapshotArgs<'_>,
         state: ResumeStatus,
     ) -> Result<(Value, usize), RpcError> {
-        let mut snapshot =
-            self.snapshot_with_status(args.id, state, Vec::new(), args.count, args.omit);
+        let mut snapshot = self.snapshot_with_status(
+            args.id,
+            state,
+            Vec::new(),
+            args.count,
+            args.omit,
+            args.tool_activity_omitted,
+        );
         if let Some(instance) = args.instance {
             snapshot["session_instance"] = instance.clone();
         }
         if let Some(receipt) = args.receipt {
             snapshot["submission"] = receipt.clone();
         }
+        let limit = crate::resume_result_limit();
         let keep = if let Some(input_id) = args.input {
             canonical_recovery::bound_recovery_history(
                 &mut snapshot,
                 args.row_lens,
-                DESKTOP_RESUME_BYTES,
+                limit,
                 input_id,
             )?
-        } else if args.instance.is_some()
-            && canonical_recovery::total_frame_bytes(&snapshot, args.row_lens)
-                > DESKTOP_RESUME_BYTES
+        } else if args.picker
+            && canonical_recovery::total_frame_bytes(&snapshot, args.row_lens) > limit
         {
             return Err((REFUSED, "saved_chat_too_large".into()));
         } else {
@@ -530,7 +564,7 @@ impl Chat {
         &self,
         id: &str,
         session: &LiveSession,
-        rows: Vec<Value>,
+        history: SavedHistory,
         omit: bool,
         input_id: Option<&str>,
     ) -> Value {
@@ -543,9 +577,16 @@ impl Chat {
             generation,
             pending,
         };
-        let count = rows.len();
-        let messages = if omit { Vec::new() } else { rows };
-        self.snapshot_with_status(id, state, messages, count, omit)
+        let count = history.messages.len();
+        let messages = if omit { Vec::new() } else { history.messages };
+        self.snapshot_with_status(
+            id,
+            state,
+            messages,
+            count,
+            omit,
+            history.tool_activity_omitted,
+        )
     }
 
     fn snapshot_with_status(
@@ -555,6 +596,7 @@ impl Chat {
         messages: Vec<Value>,
         count: usize,
         omit: bool,
+        tool_activity_omitted: bool,
     ) -> Value {
         let mut info = self.session_info();
         info["desktop_protocol"] = CANONICAL_PROTOCOL.into();
@@ -576,6 +618,8 @@ impl Chat {
         });
         if omit {
             snapshot["messages_omitted"] = true.into();
+        } else if tool_activity_omitted {
+            snapshot["tool_activity_omitted"] = true.into();
         }
         snapshot
     }

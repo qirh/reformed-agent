@@ -282,6 +282,11 @@ async fn a_saved_chat_larger_than_the_reply_frame_is_refused() {
             .unwrap_err(),
         (4001, "saved_chat_too_large".into())
     );
+    let cursor_only = json!({"session_id":row["id"], "expected_seq":0});
+    assert_eq!(
+        chat.call(&conn, "session.resume", cursor_only).await.err(),
+        Some((4001, "saved_chat_too_large".into()))
+    );
     let session = Arc::clone(&chat.lock_sessions()["large"]);
     assert_eq!(session.publish(json!({"type":"test"}), None), 0);
     assert!(events.try_recv().is_err());

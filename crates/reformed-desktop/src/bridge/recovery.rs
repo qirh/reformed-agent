@@ -173,6 +173,8 @@ struct Snapshot {
     replay_epoch: String,
     #[serde(default)]
     message_count: usize,
+    #[serde(default)]
+    tool_activity_omitted: bool,
     messages: Vec<Message>,
     pending: Vec<Admission>,
     #[serde(default)]
@@ -347,7 +349,11 @@ impl Snapshot {
         }
         // Even an uncertain outcome has a cursor. Replaying its history
         // on reconnect would duplicate messages already restored here.
-        chat.finish_history_restore(self.last_sequence, message_count);
+        chat.finish_history_restore(
+            self.last_sequence,
+            message_count,
+            self.tool_activity_omitted,
+        );
         let same_gateway = saved.gateway_epoch.as_deref() == Some(&self.replay_epoch);
         if same_gateway
             && admission.is_none()
