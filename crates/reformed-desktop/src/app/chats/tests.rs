@@ -1,6 +1,98 @@
 use super::*;
 use crate::bridge::Bridge;
 
+fn branch() -> UiAction {
+    UiAction::BranchChat {
+        id: "parent".into(),
+        through: 2,
+        number: 1,
+        digest: "a".repeat(64),
+    }
+}
+
+#[test]
+fn unavailable_randomness_does_not_create_an_action_or_a_retry() {
+    let sample = request_id().unwrap();
+    assert_eq!(sample.len(), 32);
+    assert!(sample.bytes().all(|b| b.is_ascii_hexdigit()));
+    for action in [UiAction::NewChat, branch()] {
+        let mut app = browsing();
+        app.request_chat_with_id(action, || None);
+        assert_eq!(
+            app.state.chats.error,
+            Some("Could not create a request ID. Try again.")
+        );
+        assert!(app.chat_request.is_none());
+        assert!(!app.state.chats.busy);
+        assert!(app.state.chats.new_chat.is_none());
+        assert!(app.state.chats.retries.is_empty());
+    }
+}
+
+#[test]
+fn only_a_definitive_size_refusal_frees_the_branch_choice() {
+    let mut app = browsing();
+    app.state
+        .chats
+        .retries
+        .insert("parent".into(), (branch(), "stable".into()));
+    app.chat_reply_error(&branch(), crate::client::Error::Closed);
+    assert_eq!(app.state.chats.retries["parent"].1, "stable");
+    let refused = crate::client::Error::Rpc {
+        code: 4001,
+        message: "saved_chat_too_large".into(),
+    };
+    assert_eq!(
+        app.chat_reply_error(&branch(), refused),
+        "That branch is too large. Choose an earlier reply."
+    );
+    assert!(app.state.chats.retries.is_empty());
+}
+
+#[test]
+fn a_confirmed_branch_survives_navigation_failure_without_repeating_the_write() {
+    let mut app = browsing();
+    let (client, _events) = crate::client::Client::new(|| {});
+    let pending = Pending {
+        action: branch(),
+        phase: Phase::Action,
+        instance: None,
+        message_query: None,
+        source: SessionLifecycle::Disconnected,
+        last_seq: 0,
+        started: Instant::now(),
+        reply: client.request("test", Value::Null),
+    };
+    app.state
+        .chats
+        .retries
+        .insert("parent".into(), (branch(), "stable".into()));
+    let result = app.apply_chat_reply(
+        pending,
+        json!({"branched_session_id":"child","session_instance":"original"}),
+    );
+    assert_eq!(result, Err("Reconnect to open the saved chat."));
+    assert!(app.state.chats.retries.is_empty());
+    assert_eq!(app.state.chats.saved_branches["child"].instance, "original");
+    let open = UiAction::OpenChat("child".into());
+    app.request_chat_with_id(open.clone(), || {
+        panic!("opening a saved copy needs no new key")
+    });
+    assert_eq!(
+        app.state.chats.error,
+        Some("The engine disconnected. Reconnect and try again.")
+    );
+    let error = crate::client::Error::Rpc {
+        code: 4001,
+        message: "saved_chat_too_large".into(),
+    };
+    assert_eq!(
+        app.chat_reply_error(&open, error),
+        "The branch was saved but is too large to open here."
+    );
+    assert!(app.state.chats.saved_branches.is_empty());
+}
+
 /// A window on the chat browser whose engine has stopped, though its last
 /// snapshot still shows a ready chat.
 fn browsing() -> DesktopApp {

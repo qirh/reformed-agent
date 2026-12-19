@@ -513,6 +513,10 @@ impl LiveSession {
         self.hub().streamed.clone()
     }
 
+    pub(super) fn require_idle(&self) -> Result<(), super::RpcError> {
+        self.hub().require_idle()
+    }
+
     pub(super) fn resume_status(
         &self,
         session_id: &str,
@@ -533,9 +537,13 @@ impl LiveSession {
         conn: &super::Conn,
         session_id: &str,
         input_id: Option<&str>,
+        require_idle: bool,
         build: impl FnOnce(ResumeStatus) -> Result<T, super::RpcError>,
     ) -> Result<T, super::RpcError> {
         let mut hub = self.hub();
+        if require_idle {
+            hub.require_idle()?;
+        }
         let running = hub.busy && !hub.between_turns;
         let pending = hub.pending(session_id, running, input_id);
         let state = ResumeStatus {
@@ -737,6 +745,18 @@ fn fits(staged: &[StagedImage], bytes: usize) -> bool {
 }
 
 impl Hub {
+    fn require_idle(&self) -> Result<(), super::RpcError> {
+        // A queued legacy prompt has no admission row and might be waiting for a slot.
+        if (self.busy && !self.between_turns) || !self.queue.is_empty() || !self.unknown.is_empty()
+        {
+            return Err((
+                super::SESSION_BUSY,
+                "Wait for the current turn to finish.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Drops the whole log, so a replay from before now reports `truncated`.
     fn clear_log(&mut self, budget: &Budget) {
         release(&budget.log, self.log_bytes);
@@ -809,7 +829,7 @@ mod tests {
         let live = session();
         let (conn, mut events) = crate::chat::admissions_tests::canonical(1);
         let refused = (4001, "saved_chat_too_large".to_owned());
-        let result = live.resume_and_subscribe(&conn, "large", None, |_| {
+        let result = live.resume_and_subscribe(&conn, "large", None, false, |_| {
             // Publishing must take this same lock. A single-threaded task
             // racing a synchronous snapshot would never get a turn here.
             assert!(matches!(
@@ -1017,6 +1037,66 @@ mod tests {
             receipt: String::new(),
             turn_config: Box::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_legacy_prompt_blocks_branch_and_picker_but_not_recovery() {
+        use crate::chat::admissions_tests::{canonical, create, unclaimed_gateway, CLOSED};
+        let home = tempfile::tempdir().unwrap();
+        let chat = unclaimed_gateway(home.path(), CLOSED);
+        let (writer, _events) = canonical(1);
+        let (reader, mut refused) = canonical(2);
+        let id = create(&chat, &writer).await;
+        let live = Arc::clone(&chat.lock_sessions()[&id]);
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = || Arc::clone(&slots).try_acquire_owned().ok();
+        assert!(matches!(
+            live.admit(slot, prompt("first"), ok),
+            Ok(Admitted::Start { .. })
+        ));
+        assert!(matches!(
+            live.admit(|| None, prompt("waiting"), ok),
+            Ok(Admitted::Queued { .. })
+        ));
+        assert!(matches!(live.next(&mut None), Next::Wait));
+        // A legacy prompt has no canonical admission to include in pending.
+        let ((running, seq, _), pending) = live.status(&id);
+        assert!(!running && pending.is_empty());
+        let branch = chat
+            .call(
+                &reader,
+                "session.branch",
+                json!({
+                    "session_id":id, "through_message_id":1,
+                    "prefix_sha256":"a".repeat(64), "request_id":"b".repeat(32)
+                }),
+            )
+            .await;
+        let open = chat
+            .call(
+                &reader,
+                "session.resume",
+                json!({"session_id":id, "expected_seq":seq}),
+            )
+            .await;
+        assert_eq!((branch.unwrap_err().0, open.unwrap_err().0), (4009, 4009));
+        assert_eq!(live.publish(json!({"type":"test"}), None), 1);
+        assert!(refused.try_recv().is_err());
+        let (recovery, _replayed) = canonical(3);
+        assert!(chat
+            .call(&recovery, "session.resume", json!({"session_id":id}))
+            .await
+            .is_ok());
+        assert!(matches!(live.next(&mut slot()), Next::Run(..)));
+        assert!(matches!(live.next(&mut None), Next::Idle));
+        assert!(chat
+            .call(
+                &reader,
+                "session.resume",
+                json!({"session_id":id,"expected_seq":seq+1})
+            )
+            .await
+            .is_ok());
     }
 
     #[test]

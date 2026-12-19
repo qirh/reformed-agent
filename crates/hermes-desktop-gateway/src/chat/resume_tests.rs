@@ -40,6 +40,64 @@ async fn a_cold_resume_checks_the_input_before_restoring_the_session() {
 }
 
 #[tokio::test]
+async fn resume_reports_only_evidenced_tool_activity_without_exposing_it() {
+    let id = "20261127_080000_a1b2c3";
+    let call =
+        serde_json::from_value(json!({"id":"hidden-call","name":"example","arguments":"{}"}))
+            .unwrap();
+    let called = Message::assistant_with_tool_calls(None, vec![call]);
+    for (extra, omitted) in [
+        (Message::assistant(""), false),
+        (Message::assistant_with_tool_calls(None, vec![]), false),
+        (called, true),
+        (Message::tool_result("hidden-call", "hidden output"), true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let input = [
+            Message::user("Question"),
+            extra,
+            Message::assistant("Answer"),
+        ];
+        let store = SessionPersistence::new(home.path());
+        store
+            .persist_session(id, &input, Some("m"), Some("desktop"), None, None)
+            .unwrap();
+        let saved = serde_json::to_value(store.load_session(id).unwrap()).unwrap();
+        for pass in 1..=2 {
+            let chat = gateway(home.path(), CLOSED);
+            let (conn, _events) = canonical(pass);
+            let resume = |omit| {
+                chat.call(
+                    &conn,
+                    "session.resume",
+                    json!({"session_id": id, "omit_messages": omit}),
+                )
+            };
+            let view = resume(false).await.unwrap();
+            assert_eq!(
+                view.get("tool_activity_omitted"),
+                omitted.then_some(&Value::Bool(true))
+            );
+            assert_eq!(
+                view["message_count"],
+                view["messages"].as_array().unwrap().len()
+            );
+            assert!(!view.to_string().contains("hidden"));
+            assert!(view["pending"].as_array().unwrap().is_empty());
+            let metadata = resume(true).await.unwrap();
+            assert!(metadata.get("tool_activity_omitted").is_none());
+            assert_eq!(metadata["messages"], json!([]));
+            assert_eq!(metadata["message_count"], view["message_count"]);
+            assert_eq!(
+                serde_json::to_value(store.load_session(id).unwrap()).unwrap(),
+                saved
+            );
+            assert!(rows(home.path()).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_unreadable_history_is_not_an_empty_or_unknown_turn() {
     let home = tempfile::tempdir().unwrap();
     let chat = gateway(home.path(), CLOSED);

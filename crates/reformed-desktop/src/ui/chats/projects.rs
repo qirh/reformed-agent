@@ -212,7 +212,12 @@ pub(super) fn edit(ui: &mut Ui, state: &mut AppState) {
             });
         }
         let name = edit.name.split_whitespace().collect::<Vec<_>>().join(" ");
-        let changed = !name.is_empty() && name != edit.previous;
+        let valid =
+            name.chars().count() <= 64 && hermes_core::chat_text::visible_words(&name) == name;
+        if !valid {
+            ui.label("Use up to 64 characters and remove hidden characters from the project name.");
+        }
+        let changed = valid && !name.is_empty() && name != edit.previous;
         ui.horizontal_wrapped(|ui| {
             let save = ui
                 .add_enabled(changed, styled_button("Save project"))

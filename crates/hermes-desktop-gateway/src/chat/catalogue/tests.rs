@@ -5,6 +5,7 @@ use hermes_core::Message;
 use std::sync::Arc;
 
 mod messages;
+mod metadata;
 mod organisation;
 
 fn client(edit: impl FnOnce(&mut RpcCallerPolicy)) -> Conn {
@@ -344,25 +345,6 @@ async fn retrying_a_branch_does_not_move_it_when_its_parent_changed_projects() {
     assert_eq!(drafts["sessions"][0]["id"], child["branched_session_id"]);
     assert!(drafts["next_offset"].is_null());
     assert_eq!(drafts["projects"], json!(["Done", "Drafts"]));
-}
-
-#[tokio::test]
-async fn a_damaged_row_does_not_hide_a_valid_chat_or_expose_a_bad_project() {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionPersistence::new(home.path());
-    save(&store, "good", "Still readable");
-    save(&store, "bad", "No date");
-    let db = connection(&store).unwrap();
-    db.execute_batch(
-        "UPDATE sessions SET desktop_project=' bad ' WHERE id='good';
-         UPDATE sessions SET updated_at='invalid', desktop_project=x'ff' WHERE id='bad';",
-    )
-    .unwrap();
-    let page = catalogue(&gateway(home.path()), &client(|_| {}), json!({}), 0).await;
-    assert_eq!(page["projects"], json!([]));
-    assert_eq!(page["sessions"][0]["id"], "good");
-    assert_eq!(page["sessions"][0]["project"], "");
-    assert!(page["next_offset"].is_null());
 }
 
 #[tokio::test]

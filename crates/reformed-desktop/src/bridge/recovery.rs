@@ -60,16 +60,23 @@ impl Interrupted {
         let Ok(saved) = serde_json::from_str::<Self>(&file.content) else {
             return Err(Some(file));
         };
-        for id in [&saved.session_id, &saved.input_id]
-            .into_iter()
-            .chain(saved.gateway_epoch.as_ref())
+        // Saved sessions can have timestamp IDs with underscores. Operation
+        // IDs and gateway epochs keep their narrower alphabet.
+        let valid = |id: &str, punctuation: &[u8]| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+        };
+        if !valid(&saved.session_id, b"-_")
+            || !valid(&saved.input_id, b"-")
+            || saved
+                .gateway_epoch
+                .as_deref()
+                .is_some_and(|id| !valid(id, b"-"))
         {
-            if id.is_empty()
-                || id.len() > 128
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return Err(Some(file));
-            }
+            return Err(Some(file));
         }
         Ok(Some((saved, file)))
     }
@@ -166,6 +173,8 @@ struct Snapshot {
     replay_epoch: String,
     #[serde(default)]
     message_count: usize,
+    #[serde(default)]
+    tool_activity_omitted: bool,
     messages: Vec<Message>,
     pending: Vec<Admission>,
     #[serde(default)]
@@ -340,7 +349,11 @@ impl Snapshot {
         }
         // Even an uncertain outcome has a cursor. Replaying its history
         // on reconnect would duplicate messages already restored here.
-        chat.finish_history_restore(self.last_sequence, message_count);
+        chat.finish_history_restore(
+            self.last_sequence,
+            message_count,
+            self.tool_activity_omitted,
+        );
         let same_gateway = saved.gateway_epoch.as_deref() == Some(&self.replay_epoch);
         if same_gateway
             && admission.is_none()
