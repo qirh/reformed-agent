@@ -50,10 +50,10 @@ mod store_guard;
 
 use super::store::{blocking, webapp_only, Served, StoreLock};
 use crate::webapp::api::{ApiError, ApiResult, Ctx};
-pub(crate) use ssrf::{checked_addresses, judge_address, judged, normalize_url};
-use ssrf::{own_address, stored_url};
-pub(crate) use store_guard::read_doc;
-use store_guard::{unreadable, write_doc};
+use ssrf::{checked_addresses, normalize_url, own_address, stored_url};
+#[cfg(test)]
+use ssrf::{judge_address, judged};
+use store_guard::{read_doc, unreadable, write_doc};
 
 /// Each handler gets `served` from the route, not from the request; no request value builds a
 /// path.
