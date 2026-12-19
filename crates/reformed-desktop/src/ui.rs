@@ -34,6 +34,7 @@ pub enum Screen {
 pub enum UiAction {
     Submit(String),
     ResolveUncertainty,
+    DismissUnsavedReply(String),
     Reconnect,
     RestartEngine,
     VerifyProvider(ProviderVerificationInput),
@@ -245,6 +246,22 @@ fn chat_status_banner(ui: &mut Ui, state: &mut AppState) {
     if let Some(note) = lifecycle_note {
         ui.label(note);
     }
+    if chat.history_incomplete {
+        ui.label("Some earlier messages are missing from this view.");
+    }
+    if chat.tool_activity_omitted {
+        ui.label("This view omits earlier tool activity.");
+    }
+    if let Some(id) = &chat.unsaved_reply {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::chat::UNSAVED_REPLY);
+            if button(ui, "Dismiss warning").clicked() {
+                state
+                    .actions
+                    .push(UiAction::DismissUnsavedReply(id.clone()));
+            }
+        });
+    }
     match &chat.submit {
         SubmitState::Uncertain { reason, .. } => {
             ui.horizontal_wrapped(|ui| {
@@ -260,7 +277,11 @@ fn chat_status_banner(ui: &mut Ui, state: &mut AppState) {
             ui.label(format!("Submission failed: {reason}"));
         }
         _ => {
-            if let Some(err) = &chat.last_error {
+            if let Some(err) = chat
+                .last_error
+                .as_deref()
+                .filter(|s| *s != crate::chat::UNSAVED_REPLY)
+            {
                 ui.label(format!("Error: {err}"));
             }
         }

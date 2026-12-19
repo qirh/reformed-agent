@@ -4,6 +4,7 @@ use egui_kittest::{
     Harness,
 };
 use serde_json::{json, Value};
+mod feedback;
 
 fn row(id: &str, name: &str) -> Value {
     json!({"id":id,"title":name,"source":"desktop","updated_at":0,"preview":"", "session_instance":"a".repeat(32)})
@@ -241,29 +242,6 @@ fn an_empty_list_from_an_older_engine_explains_how_chats_are_saved() {
 }
 
 #[test]
-fn only_unconfirmed_branches_offer_a_retry() {
-    let mut state = AppState {
-        screen: Screen::Chats,
-        ..Default::default()
-    };
-    let branch = UiAction::BranchChat {
-        id: "b".into(),
-        through: 2,
-        digest: "f".repeat(64),
-        number: 1,
-    };
-    let retries = &mut state.chats.retries;
-    retries.insert("a".into(), (UiAction::NewChat, "key".into()));
-    retries.insert("b".into(), (branch, "key".into()));
-    let mut h = Harness::builder()
-        .allow_missing_glyphs()
-        .build_ui_state(show, state);
-    h.run();
-    h.get_by_label("Dismiss retry for b");
-    assert!(h.query_by_label("Dismiss retry for a").is_none());
-}
-
-#[test]
 fn without_loaded_replies_only_the_way_back_is_offered() {
     let mut h = Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, state| replies::show_replies(ui, state, true),
@@ -460,6 +438,9 @@ fn in_view_load_guards_and_show_banner_and_clear_button_kill_residual_mutants() 
         transcript: Vec::new(),
         last_seq: 0,
         last_error: None,
+        history_incomplete: false,
+        tool_activity_omitted: false,
+        unsaved_reply: None,
         confirmed_seq: 0,
         confirmed_prompt: None,
         defaults: Default::default(),

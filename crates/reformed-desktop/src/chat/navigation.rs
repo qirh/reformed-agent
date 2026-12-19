@@ -15,6 +15,8 @@ pub(crate) struct SavedChat {
     running: bool,
     pending: Vec<serde::de::IgnoredAny>,
     message_count: usize,
+    #[serde(default)]
+    tool_activity_omitted: bool,
     messages: Vec<SavedMessage>,
 }
 
@@ -42,6 +44,33 @@ impl SavedChat {
 }
 
 impl ChatState {
+    /// A peer's question precedes its reply, even if message.start already
+    /// created a bubble. It must never confirm or clear the local composer.
+    pub(super) fn observe_prompt(&mut self, reply_id: &str, text: &str) {
+        let id = format!("peer-{reply_id}");
+        if self.transcript.iter().any(|m| m.id == id) {
+            return;
+        }
+        let at = self
+            .transcript
+            .iter()
+            .position(|m| m.role == Role::Assistant && m.id == reply_id)
+            .unwrap_or(self.transcript.len());
+        self.transcript.insert(
+            at,
+            ChatMessage {
+                id,
+                role: Role::User,
+                content: bound_text(text, self.max_message_bytes),
+                status: MessageStatus::Complete,
+                tools: Vec::new(),
+            },
+        );
+        if self.transcript.len() > self.max_messages {
+            self.transcript.pop_front();
+        }
+    }
+
     pub(crate) fn open_chat(
         &mut self,
         source: &SessionLifecycle,
@@ -81,13 +110,14 @@ impl ChatState {
         self.composer.clear();
         // Tool-only assistant rows carry history on the engine. They have no
         // text to render and must not displace a visible message at the limit.
-        let latest: Vec<_> = target
+        let mut visible = target
             .messages
             .iter()
             .rev()
-            .filter(|m| !matches!(m.role, Speaker::Assistant) || !m.content.trim().is_empty())
-            .take(self.max_messages)
-            .collect();
+            .filter(|m| !matches!(m.role, Speaker::Assistant) || !m.content.trim().is_empty());
+        let latest: Vec<_> = visible.by_ref().take(self.max_messages).collect();
+        self.history_incomplete = visible.next().is_some();
+        self.tool_activity_omitted = target.tool_activity_omitted;
         self.known_session = Some((target.session_id.clone(), epoch.clone()));
         self.last_seq = target.last_sequence;
         for message in latest.into_iter().rev() {
@@ -104,10 +134,8 @@ impl ChatState {
             });
         }
         // Catch events between the server's snapshot and our switch, then load defaults.
-        self.lifecycle = SessionLifecycle::Disconnected;
-        Ok(self
-            .on_connected(*run, epoch.clone())
-            .expect("a ready run resumes its saved chat"))
+        self.last_error = None;
+        Ok(self.begin_replay(*run, target.session_id.clone(), epoch.clone()))
     }
 }
 
@@ -160,6 +188,8 @@ mod tests {
         assert_eq!(state.transcript().len(), 2);
         assert_eq!(state.transcript()[0].content, "old");
         assert_eq!(state.transcript()[1].content, "done");
+        assert!(!state.snapshot().history_incomplete);
+        assert!(!state.snapshot().tool_activity_omitted);
     }
 
     #[test]
@@ -174,7 +204,24 @@ mod tests {
         assert_eq!(state.transcript().len(), 2);
         assert_eq!(state.transcript()[0].content, "abc");
         assert_eq!(state.transcript()[1].role, Role::Assistant);
+        assert!(state.snapshot().history_incomplete);
         assert!(!state.can_submit());
+    }
+
+    #[test]
+    fn only_an_accepted_snapshot_can_change_the_tool_notice() {
+        let mut state = ready();
+        let source = state.lifecycle().clone();
+        let mut flagged = saved();
+        flagged["tool_activity_omitted"] = json!(true);
+        let target = serde_json::from_value(flagged).unwrap();
+        assert!(state.open_chat(&source, 1, &target).is_err());
+        assert!(!state.snapshot().tool_activity_omitted);
+        state.open_chat(&source, 0, &target).unwrap();
+        assert!(state.snapshot().tool_activity_omitted);
+        assert!(state.snapshot().history_incomplete);
+        state.invalidate_for_new_epoch();
+        assert!(!state.snapshot().tool_activity_omitted);
     }
 
     #[test]
