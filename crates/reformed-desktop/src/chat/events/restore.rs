@@ -6,11 +6,28 @@ use super::{bound_text, push_bounded};
 
 impl ChatState {
     pub(crate) fn warn_unsaved_reply(&mut self, visible: bool) {
-        self.last_error = Some(if visible {
-            "The turn finished but the reply was not saved. Copy it before closing this window."
+        let warning = if visible {
+            self.unsaved_reply = Some(self.alloc_id("unsaved"));
+            crate::chat::UNSAVED_REPLY
         } else {
             "The turn finished but its reply could not be recovered. A tool may already have run."
-        }.into());
+        };
+        self.last_error.get_or_insert_with(|| warning.into());
+    }
+
+    pub(crate) fn has_unsaved_reply(&self) -> bool {
+        self.unsaved_reply.is_some()
+    }
+
+    pub(crate) fn dismiss_unsaved_reply(&mut self, id: &str) -> bool {
+        if self.unsaved_reply.as_deref() != Some(id) {
+            return false;
+        }
+        self.unsaved_reply = None;
+        if self.last_error() == Some(crate::chat::UNSAVED_REPLY) {
+            self.last_error = None;
+        }
+        true
     }
 
     pub(crate) fn restore_message(&mut self, role: Role, content: String) {

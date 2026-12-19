@@ -120,7 +120,10 @@ fn stale_session_responses_and_foreign_session_events_are_discarded() {
 #[test]
 fn unsaved_reply_warning_reflects_the_text_still_on_screen() {
     for (streamed, warning) in [
-        ("Keep me", "Copy it before closing"),
+        (
+            "Keep me",
+            "Copy it before you switch chats or close this window.",
+        ),
         ("", "could not be recovered"),
     ] {
         let (mut chat, sid) = ready_chat();
@@ -150,6 +153,10 @@ fn unsaved_reply_warning_reflects_the_text_still_on_screen() {
         ));
         assert_eq!(chat.transcript().back().unwrap().content, streamed);
         assert!(chat.last_error().unwrap().contains(warning));
+        assert_eq!(
+            chat.snapshot().unsaved_reply.is_some(),
+            !streamed.is_empty()
+        );
     }
 }
 

@@ -8,6 +8,7 @@ use super::{button, focus_once, go, styled_button, AppState, Screen, SessionLife
 mod matched;
 mod projects;
 mod replies;
+pub(crate) use replies::SavedBranch;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -105,6 +106,7 @@ pub(crate) struct Chats {
     pub page: Page,
     pub replies: Option<Replies>,
     pub retries: BTreeMap<String, (UiAction, String)>,
+    pub saved_branches: BTreeMap<String, SavedBranch>,
     labels: HashMap<String, String>,
     pub new_chat: Option<String>,
     pub busy: bool,
@@ -313,9 +315,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
     if let Some(error) = state.chats.error {
         ui.label(error);
     }
-    if !state.chats.busy {
-        replies::show_retries(ui, state, switch);
-    }
+    replies::show_retries(ui, state, switch);
     if state.chats.replies.is_some() {
         replies::show_replies(ui, state, switch);
         return;

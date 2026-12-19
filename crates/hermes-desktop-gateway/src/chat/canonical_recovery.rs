@@ -11,8 +11,10 @@ pub(super) struct ResumeSnapshotArgs<'a> {
     pub(super) count: usize,
     pub(super) omit: bool,
     pub(super) row_lens: &'a [usize],
+    pub(super) tool_activity_omitted: bool,
     pub(super) input: Option<&'a str>,
     pub(super) instance: Option<&'a Value>,
+    pub(super) picker: bool,
     pub(super) receipt: Option<&'a Value>,
 }
 
@@ -93,6 +95,53 @@ mod tests {
             bound_recovery_history(&mut json!({}), &[], 1024, "pending"),
             Err((REFUSED, "invalid_recovery_history".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn recovery_counts_the_exact_response_envelope_including_escaped_ids() {
+        let chat = crate::chat::Chat::new(hermes_config::GatewayConfig::default());
+        let receipt = json!({"status":"terminal","outcome":"completed"});
+        let build = |rows: &[usize]| {
+            let args = ResumeSnapshotArgs {
+                id: "chat",
+                count: 1,
+                omit: false,
+                row_lens: rows,
+                tool_activity_omitted: true,
+                input: Some("input"),
+                instance: None,
+                picker: false,
+                receipt: Some(&receipt),
+            };
+            let state = crate::chat::session::ResumeStatus {
+                running: false,
+                last_sequence: 0,
+                generation: 0,
+                pending: vec![],
+            };
+            chat.build_resume_snapshot(&args, state)
+                .map(|(snapshot, _)| snapshot)
+        };
+        let empty = build(&[]).unwrap();
+        for id in [
+            json!(1),
+            json!(u64::MAX),
+            json!("\\\"\n".repeat(1024)),
+            Value::Null,
+        ] {
+            let frame = json!({"jsonrpc":"2.0","method":"session.resume","id":id});
+            let envelope = json!({"jsonrpc":"2.0","id":id,"result":empty});
+            let exact = crate::MAX_MESSAGE_BYTES - crate::json_len(&envelope);
+            for extra in [0, 1] {
+                let run = |_: &str, _: Value| crate::chat::ready(build(&[exact + extra]));
+                let reply = crate::reply_to_one(frame.clone(), &run).await.unwrap();
+                if extra == 0 {
+                    assert_eq!(reply, envelope);
+                } else {
+                    assert_eq!(reply["error"]["message"], "recovery_reply_too_large");
+                }
+            }
+        }
     }
 
     #[test]
@@ -228,16 +277,15 @@ mod tests {
             count: 1,
             omit: false,
             row_lens: &[],
+            tool_activity_omitted: false,
             input: None,
             instance: Some(&instance),
+            picker: true,
             receipt: None,
         };
         let (base_snap, _) = chat.build_resume_snapshot(&probe, make_state()).unwrap();
-        assert_eq!(
-            crate::chat::canonical::DESKTOP_RESUME_BYTES,
-            crate::MAX_MESSAGE_BYTES - 1024
-        );
-        let exact_row = crate::chat::canonical::DESKTOP_RESUME_BYTES - crate::json_len(&base_snap);
+        let envelope = json!({"jsonrpc":"2.0","id":u64::MAX,"result":base_snap});
+        let exact_row = crate::MAX_MESSAGE_BYTES - crate::json_len(&envelope);
 
         let at_limit = ResumeSnapshotArgs {
             row_lens: &[exact_row],
@@ -250,6 +298,14 @@ mod tests {
             1
         );
 
+        let with_tools = ResumeSnapshotArgs {
+            tool_activity_omitted: true,
+            ..at_limit
+        };
+        assert_eq!(
+            chat.build_resume_snapshot(&with_tools, make_state()),
+            Err((REFUSED, "saved_chat_too_large".into()))
+        );
         let over_limit = ResumeSnapshotArgs {
             row_lens: &[exact_row + 1],
             ..probe
@@ -264,9 +320,11 @@ mod tests {
             id: "s-1",
             count: 1,
             omit: false,
-            row_lens: &[crate::chat::canonical::DESKTOP_RESUME_BYTES + 1],
+            row_lens: &[crate::MAX_MESSAGE_BYTES],
+            tool_activity_omitted: false,
             input: Some("in-1"),
             instance: Some(&instance),
+            picker: true,
             receipt: Some(&receipt),
         };
         assert_eq!(
