@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     history::{visible_words, MAX_TITLE_CHARS},
-    valid_session_id, Handler, Request, RpcError, INVALID_PARAMS, SESSION_BUSY,
+    valid_session_id, Handler, Request, RpcError, INVALID_PARAMS,
 };
 
 pub(super) const METHODS: &[(&str, Handler)] = &[
@@ -172,10 +172,7 @@ async fn branch(req: Request) -> Result<Value, RpcError> {
         }
         let live = chat.lock_sessions().get(parent).cloned();
         if let Some(session) = live {
-            let ((running, _, _), pending) = session.status(parent);
-            if running || !pending.is_empty() {
-                return Err((SESSION_BUSY, "Wait for the current turn to finish.".into()));
-            }
+            session.require_idle()?;
         }
         let point = points(&tx, parent, through).map_err(unavailable)?
             .pop_back().filter(|p| p.through_message_id == through && p.prefix_sha256 == input.prefix_sha256)
@@ -202,10 +199,40 @@ async fn branch(req: Request) -> Result<Value, RpcError> {
             "UPDATE sessions SET message_count=?1, model_config=?2 WHERE id=?3 RETURNING desktop_instance",
             params![count as i64, lineage, child], |row| row.get(0)
         ).map_err(unavailable)?;
+        let (lengths, has_tools) = copied_row_lengths(&tx, &child).map_err(unavailable)?;
+        chat.check_branch_frame(&child, &instance, &lengths, has_tools)?;
         tx.execute("INSERT INTO state_meta (key,value) VALUES (?1,?2)", params![key, json!([selection, child, instance]).to_string()]).map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
         Ok(json!({"branched_session_id": child, "session_instance": instance}))
     }).await.map_err(unavailable)?
+}
+
+/// Read the uncommitted child through the writer's connection. Tool rows
+/// affect the position in history even though they are not sent to the UI.
+fn copied_row_lengths(db: &Connection, child: &str) -> rusqlite::Result<(Vec<usize>, bool)> {
+    let mut stmt = db.prepare(
+        "SELECT role, content FROM messages WHERE session_id=?1 AND active=1 ORDER BY id",
+    )?;
+    let mut rows = stmt.query([child])?;
+    let mut lengths = Vec::new();
+    let mut has_tools = false;
+    let mut position = 0;
+    while let Some(row) = rows.next()? {
+        position += 1;
+        let role: String = row.get(0)?;
+        // A branch point requires a result for every copied tool call.
+        has_tools |= role == "tool";
+        if matches!(role.as_str(), "user" | "assistant") {
+            let text: Option<String> = row.get(1)?;
+            lengths.push(crate::json_len(&super::history_row(
+                child,
+                position,
+                &role,
+                text.as_deref().unwrap_or_default(),
+            )));
+        }
+    }
+    Ok((lengths, has_tools))
 }
 
 fn preview(text: &str) -> String {
@@ -262,6 +289,9 @@ fn points(db: &Connection, parent: &str, through: i64) -> rusqlite::Result<VecDe
             // not present the later answer as a complete prefix in that case.
             "user" if question.is_none() => question = Some(preview(text)),
             "assistant" => {
+                if row.get_ref(4)?.as_str().ok() == Some(hermes_core::Message::PARTIAL_REPLY_NAME) {
+                    break;
+                }
                 if let Some(raw) = calls {
                     let Ok(calls) = serde_json::from_str::<Vec<ToolCall>>(&raw) else {
                         break;

@@ -1,7 +1,7 @@
 //! Projects are profile-local labels on saved conversations. They never select
 //! an execution directory, alter tools or grant access to another conversation.
 use hermes_agent::{session_persistence::PREVIEW_CHARS, SessionListing};
-use rusqlite::{params, Connection};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -66,6 +66,16 @@ fn cursor_timestamp_within_limit(at: &str) -> bool {
 
 fn valid_name(text: &str) -> bool {
     text.chars().count() <= 64 && visible_words(text) == text
+}
+
+// Imported rows can contain a non-text or noncanonical value. Treat it as
+// unassigned wherever the project is displayed, filtered or compared for editing.
+fn saved_project(value: ValueRef<'_>) -> &str {
+    value
+        .as_str()
+        .ok()
+        .filter(|s| valid_name(s))
+        .unwrap_or_default()
 }
 
 // Apply the same visibility rules before selecting names, counting matches or
@@ -244,23 +254,27 @@ fn matches(
 ) -> rusqlite::Result<Matches> {
     let mut stmt = db.prepare(&format!(
         "SELECT s.id, s.title, s.platform, s.created_at, s.updated_at, s.message_count,
-                (SELECT substr(ltrim(m.content, ' ' || char(9,10,13)),1,?3)
-                   FROM messages m WHERE m.session_id=s.id AND m.active=1 AND m.role='user'
-                   ORDER BY m.id LIMIT 1), s.desktop_project, s.desktop_instance,
+                NULL, s.desktop_project, s.desktop_instance,
                 s.desktop_pinned, s.desktop_archived, s.desktop_revision
-         {VISIBLE} AND (?4 IS NULL OR COALESCE(s.desktop_project,'') = ?4)
-         AND (?5 IS NULL OR (s.created_at,s.id) < (?5,?6))
-         AND (?7 IS NULL OR (?7='active' AND s.desktop_archived=0)
-              OR (?7='pinned' AND s.desktop_archived=0 AND s.desktop_pinned=1)
-              OR (?7='archived' AND s.desktop_archived=1))
+         {VISIBLE} AND (?3 IS NULL OR s.desktop_project = ?3)
+         AND (?4 IS NULL OR (s.created_at,s.id) < (?4,?5))
+         AND (?6 IS NULL OR (?6='active' AND s.desktop_archived=0)
+              OR (?6='pinned' AND s.desktop_archived=0 AND s.desktop_pinned=1)
+              OR (?6='archived' AND s.desktop_archived=1))
          ORDER BY s.created_at DESC, s.id DESC"
     ))?;
+    // A correlated preview in the ordered SELECT may read every chat before
+    // yielding a single row. Fetch it only for candidates consumed by this page.
+    let mut previews = db.prepare(
+        "SELECT substr(ltrim(content, ' ' || char(9,10,13)),1,?2)
+         FROM messages WHERE session_id=?1 AND active=1 AND role='user'
+         ORDER BY id LIMIT 1",
+    )?;
     let query = browse.query.trim().to_lowercase();
     let args = params![
         allowed,
         MAX_SESSION_ID as i64,
-        PREVIEW_CHARS,
-        browse.project,
+        browse.project.as_deref().filter(|name| !name.is_empty()),
         browse.before.as_ref().map(|v| &v.0),
         browse.before.as_ref().map(|v| &v.1),
         view
@@ -273,23 +287,57 @@ fn matches(
         .then(|| db.prepare(SEARCH_TEXT))
         .transpose()?;
     while let Some(row) = rows.next()? {
-        let Some(mut item) = SessionListing::try_from(row).ok().and_then(entry) else {
+        let project = saved_project(row.get_ref(7)?);
+        if browse.project.as_deref() == Some("") && !project.is_empty() {
+            continue;
+        }
+        let Ok(mut session) = SessionListing::try_from(row) else {
             continue;
         };
-        let project: Option<String> = row.get(7)?;
-        item["project"] = json!(project.filter(|name| valid_name(name)).unwrap_or_default());
-        item["session_instance"] = row.get::<_, String>(8)?.into();
+        let Ok(instance) = row.get::<_, String>(8) else {
+            continue;
+        };
+        if instance.is_empty() {
+            continue;
+        }
+        let organisation = if view.is_some() {
+            let (Ok(pinned @ (0 | 1)), Ok(archived @ (0 | 1)), Ok(revision)) = (
+                row.get::<_, i64>(9),
+                row.get::<_, i64>(10),
+                row.get::<_, i64>(11),
+            ) else {
+                continue;
+            };
+            if !(0..i64::MAX).contains(&revision) {
+                continue;
+            }
+            Some(json!({"pinned":pinned == 1, "archived":archived == 1, "revision":revision}))
+        } else {
+            None
+        };
+        let title_match = !query.is_empty()
+            && session
+                .title
+                .as_deref()
+                .is_some_and(|title| visible_words(title).to_lowercase().contains(&query));
+        session.preview = previews.query_row(params![session.id, PREVIEW_CHARS], |r| {
+            Ok(r.get::<_, String>(0).unwrap_or_default())
+        })?;
+        let Some(mut item) = entry(session) else {
+            continue;
+        };
+        item["project"] = json!(project);
+        item["session_instance"] = instance.into();
         let cursor = || -> rusqlite::Result<Cursor> { Ok((row.get(3)?, row.get(0)?)) };
         // Compare the visible preview. Use Unicode lowercase and literal
         // punctuation, including SQL wildcard characters such as % and _.
         if !query.is_empty()
-            && !["title", "preview", "id", "source", "project"]
-                .iter()
-                .any(|key| {
-                    item[*key]
-                        .as_str()
-                        .is_some_and(|text| text.to_lowercase().contains(&query))
-                })
+            && !title_match
+            && !["preview", "id", "source", "project"].iter().any(|key| {
+                item[*key]
+                    .as_str()
+                    .is_some_and(|text| text.to_lowercase().contains(&query))
+            })
         {
             let Some(scan) = messages.as_mut() else {
                 continue;
@@ -317,12 +365,8 @@ fn matches(
         if page.sessions.len() == limit {
             return Ok(page);
         }
-        if view.is_some() {
-            item["organisation"] = json!({
-                "pinned":row.get::<_, bool>(9)?,
-                "archived":row.get::<_, bool>(10)?,
-                "revision":row.get::<_, i64>(11)?,
-            });
+        if let Some(flags) = organisation {
+            item["organisation"] = flags;
         }
         page.sessions.push(item);
         if messages.is_some() || page.sessions.len() == limit {
@@ -350,27 +394,37 @@ async fn assign(req: Request) -> Result<Value, RpcError> {
     tokio::task::yield_now().await;
     req.chat
         .write_store(move |store| {
-            let db = connection(&store)?;
-            let count = db
-                .execute(
-                    &format!(
-                        "UPDATE sessions SET desktop_project=NULLIF(?3,'')
-             {EDITABLE} AND COALESCE(desktop_project,'') IN (?4,?3)"
-                    ),
-                    params![
-                        input.session_id,
-                        input.session_instance,
-                        input.project,
-                        input.previous
-                    ],
-                )
+            let mut db = connection(&store)?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(failed)?;
-            if count != 1 {
+            let matches = tx
+                .query_row(
+                    &format!("SELECT desktop_project FROM sessions {EDITABLE}"),
+                    params![input.session_id, input.session_instance],
+                    |row| {
+                        let current = saved_project(row.get_ref(0)?);
+                        Ok(current == input.previous || current == input.project)
+                    },
+                )
+                .optional()
+                .map_err(failed)?
+                .unwrap_or(false);
+            if !matches
+                || tx
+                    .execute(
+                        &format!("UPDATE sessions SET desktop_project=NULLIF(?3,'') {EDITABLE}"),
+                        params![input.session_id, input.session_instance, input.project],
+                    )
+                    .map_err(failed)?
+                    != 1
+            {
                 return Err((
                     4091,
                     "The chat or project changed. Refresh and try again.".into(),
                 ));
             }
+            tx.commit().map_err(failed)?;
             Ok(json!({"session_id":input.session_id, "project":input.project}))
         })
         .await

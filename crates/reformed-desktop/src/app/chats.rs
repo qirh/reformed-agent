@@ -8,10 +8,10 @@ use crate::chat::{SavedChat, SessionLifecycle};
 use crate::client::Reply;
 use crate::ui::Screen;
 
-fn request_id() -> String {
+fn request_id() -> Option<String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS random source is available");
-    format!("{:032x}", u128::from_be_bytes(bytes))
+    getrandom::fill(&mut bytes).ok()?;
+    Some(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 pub(super) struct Pending {
@@ -21,7 +21,7 @@ pub(super) struct Pending {
     message_query: Option<String>,
     source: SessionLifecycle,
     last_seq: u64,
-    started: Instant,
+    pub(super) started: Instant,
     reply: Reply<Value>,
 }
 
@@ -42,6 +42,11 @@ fn cursor(id: &str) -> (&'static str, Value) {
 
 impl DesktopApp {
     pub(super) fn request_chat(&mut self, action: UiAction) {
+        self.request_chat_with_id(action, request_id);
+    }
+
+    fn request_chat_with_id(&mut self, action: UiAction, new_id: impl FnOnce() -> Option<String>) {
+        const NO_ID: &str = "Could not create a request ID. Try again.";
         if self.chat_request.is_some() || self.state.screen != Screen::Chats {
             return;
         }
@@ -76,6 +81,9 @@ impl DesktopApp {
         }
         let mut message_query = None;
         let instance = match &action {
+            UiAction::OpenChat(id) if browser.saved_branches.contains_key(id) => {
+                Some(browser.saved_branches[id].instance.clone())
+            }
             UiAction::OpenChat(id)
             | UiAction::ListReplies { id, .. }
             | UiAction::OrganizeChat { id, .. }
@@ -126,7 +134,10 @@ impl DesktopApp {
             ),
             UiAction::OpenChat(id) => cursor(id),
             UiAction::NewChat => {
-                let id = browser.new_chat.clone().unwrap_or_else(request_id);
+                let Some(id) = browser.new_chat.clone().or_else(new_id) else {
+                    browser.error = Some(NO_ID);
+                    return;
+                };
                 browser.new_chat = Some(id.clone());
                 ("session.create", json!({"request_id": id, "source": "gui"}))
             }
@@ -149,7 +160,10 @@ impl DesktopApp {
                         return;
                     }
                     None => {
-                        let key = request_id();
+                        let Some(key) = new_id() else {
+                            browser.error = Some(NO_ID);
+                            return;
+                        };
                         browser
                             .retries
                             .insert(id.clone(), (action.clone(), key.clone()));
@@ -228,7 +242,18 @@ impl DesktopApp {
                     code: 4001,
                     message,
                 },
-            ) if message == "saved_chat_too_large" => "This saved chat is too large to open here.",
+            ) if message == "saved_chat_too_large" => {
+                if let UiAction::BranchChat { id, .. } = action {
+                    self.state.chats.retries.remove(id);
+                    return "That branch is too large. Choose an earlier reply.";
+                }
+                if let UiAction::OpenChat(id) = action {
+                    if self.state.chats.saved_branches.remove(id).is_some() {
+                        return "The branch was saved but is too large to open here.";
+                    }
+                }
+                "This saved chat is too large to open here."
+            }
             (
                 _,
                 Rpc {
@@ -302,18 +327,27 @@ impl DesktopApp {
             return self.state.chats.load_replies(&id, before, page);
         }
         let next = match (&request.action, &request.phase) {
-            (UiAction::BranchChat { id, .. }, Phase::Action) => {
+            (UiAction::BranchChat { id, number, .. }, Phase::Action) => {
                 let child = value["branched_session_id"]
                     .as_str()
                     .filter(|child| !child.is_empty() && *child != id)
                     .ok_or("The engine did not confirm the new chat. Check All chats.")?;
-                request.instance = Some(
-                    value["session_instance"]
-                        .as_str()
-                        .filter(|key| !key.is_empty())
-                        .ok_or("The engine could not verify this branch. Check All chats.")?
-                        .to_owned(),
+                let instance = value["session_instance"]
+                    .as_str()
+                    .filter(|key| !key.is_empty())
+                    .ok_or("The engine could not verify this branch. Check All chats.")?
+                    .to_owned();
+                self.state.chats.retries.remove(id);
+                self.state.chats.saved_branches.insert(
+                    child.to_owned(),
+                    crate::ui::chats::SavedBranch {
+                        parent: id.clone(),
+                        number: *number,
+                        instance: instance.clone(),
+                    },
                 );
+                request.action = UiAction::OpenChat(child.to_owned());
+                request.instance = Some(instance);
                 Some((Phase::Cursor(child.to_owned()), cursor(child)))
             }
             (_, Phase::Cursor(id)) => {
@@ -390,6 +424,9 @@ fn clear_completed_action(chats: &mut crate::ui::chats::Chats, action: UiAction)
             chats.retries.remove(&id);
         }
         UiAction::NewChat => chats.new_chat = None,
+        UiAction::OpenChat(id) => {
+            chats.saved_branches.remove(&id);
+        }
         _ => {}
     }
 }

@@ -216,6 +216,16 @@ impl ChatState {
 
     fn apply_event_kind(&mut self, kind: GatewayEventKind, seq: Option<u64>) {
         let (admission, turn) = match &kind {
+            GatewayEventKind::ObservedPrompt { reply_id, text } => {
+                if !self.reply_finished(reply_id)
+                    && matches!(self.submit, SubmitState::Idle | SubmitState::Failed { .. })
+                {
+                    self.observe_prompt(reply_id, text);
+                    self.ensure_assistant_message(reply_id);
+                    self.active_assistant_id = Some(reply_id.clone());
+                }
+                return;
+            }
             GatewayEventKind::MessageStart {
                 admission_id,
                 turn_id,
@@ -313,7 +323,7 @@ impl ChatState {
                 name,
                 result,
             } => self.record_tool(admission_id, tool_id, &name, "", tools::outcome(result)),
-            GatewayEventKind::Other => {}
+            GatewayEventKind::Other | GatewayEventKind::ObservedPrompt { .. } => {}
         }
     }
 
@@ -324,13 +334,14 @@ impl ChatState {
             message.content = bound_text(text, limit);
         }
         message.status = MessageStatus::Complete;
+        let visible = !message.content.is_empty();
         if settles_active {
-            let visible = !message.content.is_empty();
             self.submit = SubmitState::Idle;
             self.last_error = None;
-            if error == Some("reply_not_saved") {
-                self.warn_unsaved_reply(visible);
-            }
+        }
+        // A replayed answer from another window can also be the only visible copy.
+        if error == Some("reply_not_saved") {
+            self.warn_unsaved_reply(visible);
         }
     }
 

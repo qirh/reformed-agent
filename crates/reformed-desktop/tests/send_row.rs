@@ -72,6 +72,9 @@ fn window(
         transcript,
         last_seq: 0,
         last_error: None,
+        history_incomplete: false,
+        tool_activity_omitted: false,
+        unsaved_reply: None,
         confirmed_seq: 0,
         confirmed_prompt: None,
         defaults: if busy_toolbar {
