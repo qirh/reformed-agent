@@ -83,6 +83,11 @@ fn plan_middle_layout<T>(
     }
 }
 
+/// Height of one button row: the label plus top and bottom padding.
+fn button_height(text_height: f32, padding_y: f32) -> f32 {
+    text_height + 2.0 * padding_y
+}
+
 fn min_transcript_height(chat: Option<&ChatSnapshot>, row_height: f32, button_height: f32) -> f32 {
     let finished = chat
         .and_then(|c| c.transcript.last())
@@ -105,8 +110,10 @@ pub(super) fn show_middle_pane(
 ) {
     let spacing_y = ui.spacing().item_spacing.y;
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
-    let button_height =
-        ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+    let button_height = button_height(
+        ui.text_style_height(&egui::TextStyle::Button),
+        ui.spacing().button_padding.y,
+    );
     let min_transcript = min_transcript_height(chat, row_height, button_height);
     let notices = chat.and_then(StatusNotices::from_chat);
     let middle = ui.available_height() - reserved_composer_height;
@@ -209,7 +216,13 @@ fn show_notices(ui: &mut Ui, notices: &StatusNotices<'_>, actions: &mut Vec<UiAc
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_middle_layout, MiddleLayout};
+    use super::{button_height, plan_middle_layout, MiddleLayout};
+
+    #[test]
+    fn button_height_adds_padding_above_and_below() {
+        assert_eq!(button_height(16.0, 8.0), 32.0);
+        assert_eq!(button_height(16.0, 0.0), 16.0);
+    }
 
     #[test]
     fn plan_middle_layout_covers_all_boundaries() {
