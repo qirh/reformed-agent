@@ -281,31 +281,23 @@ impl WebhookAdapter {
                 shutdown_rx,
                 || listener.accept(),
                 |stream, peer| {
-                    for (stream, permit) in try_acquire_conn_permit(&conn_semaphore, stream) {
-                        let config = config.clone();
-                        let outbound_queue = outbound_queue.clone();
-                        let inbound_tx = inbound_tx.clone();
-                        let seen_deliveries = seen_deliveries.clone();
-                        let rate_windows = rate_windows.clone();
-                        let replay_store = replay_store.clone();
-                        let clock = clock.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let res = handle_webhook_request(
-                                stream,
-                                peer,
-                                config,
-                                outbound_queue,
-                                inbound_tx,
-                                seen_deliveries,
-                                rate_windows,
-                                replay_store,
-                                clock,
-                            )
-                            .await;
-                            log_webhook_connection_result(peer, res);
+                    let _ =
+                        try_acquire_conn_permit(&conn_semaphore, stream).map(|(stream, permit)| {
+                            let state = WebhookRequestState {
+                                config: config.clone(),
+                                outbound_queue: outbound_queue.clone(),
+                                inbound_tx: inbound_tx.clone(),
+                                seen_deliveries: seen_deliveries.clone(),
+                                rate_windows: rate_windows.clone(),
+                                replay_store: replay_store.clone(),
+                                clock: clock.clone(),
+                            };
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let res = handle_webhook_request(stream, peer, state).await;
+                                log_webhook_connection_result(peer, res);
+                            });
                         });
-                    }
                 },
                 log_webhook_accept_error,
             )
@@ -990,6 +982,18 @@ mod tests {
         }
     }
 
+    fn request_state(adapter: &WebhookAdapter) -> WebhookRequestState {
+        WebhookRequestState {
+            config: adapter.config.clone(),
+            outbound_queue: adapter.outbound_queue.clone(),
+            inbound_tx: adapter.inbound_tx.clone(),
+            seen_deliveries: adapter.seen_deliveries.clone(),
+            rate_windows: adapter.rate_windows.clone(),
+            replay_store: adapter.replay_store.clone(),
+            clock: adapter.clock.clone(),
+        }
+    }
+
     /// What `handle_webhook_request` replies to a raw `request`.
     async fn request_reply(adapter: &WebhookAdapter, request: &str) -> String {
         use tokio::io::AsyncReadExt;
@@ -1000,19 +1004,9 @@ mod tests {
         let (server, peer) = listener.accept().await.unwrap();
         client.write_all(request.as_bytes()).await.unwrap();
         client.shutdown().await.unwrap();
-        handle_webhook_request(
-            server,
-            peer,
-            adapter.config.clone(),
-            adapter.outbound_queue.clone(),
-            adapter.inbound_tx.clone(),
-            adapter.seen_deliveries.clone(),
-            adapter.rate_windows.clone(),
-            adapter.replay_store.clone(),
-            adapter.clock.clone(),
-        )
-        .await
-        .unwrap();
+        handle_webhook_request(server, peer, request_state(adapter))
+            .await
+            .unwrap();
         let mut reply = String::new();
         client.read_to_string(&mut reply).await.unwrap();
         reply
@@ -1575,13 +1569,7 @@ mod tests {
         let server_task = tokio::spawn(handle_webhook_request(
             server,
             peer,
-            adapter.config.clone(),
-            adapter.outbound_queue.clone(),
-            adapter.inbound_tx.clone(),
-            adapter.seen_deliveries.clone(),
-            adapter.rate_windows.clone(),
-            adapter.replay_store.clone(),
-            adapter.clock.clone(),
+            request_state(&adapter),
         ));
 
         client.write_all(part1.as_bytes()).await.unwrap();

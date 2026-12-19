@@ -74,34 +74,22 @@ pub(super) struct WebhookRequestState {
     pub(super) clock: WebhookClock,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_webhook_request(
     stream: tokio::net::TcpStream,
     _peer: SocketAddr,
-    config: WebhookConfig,
-    outbound_queue: Arc<RwLock<VecDeque<OutboundMessage>>>,
-    inbound_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<WebhookPayload>>>>,
-    seen_deliveries: Arc<RwLock<HashMap<String, Instant>>>,
-    rate_windows: Arc<RwLock<HashMap<String, RateWindow>>>,
-    replay_store: Result<Arc<WebhookReplayStore>, String>,
-    clock: WebhookClock,
+    state: WebhookRequestState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut reader, mut writer) = stream.into_split();
     let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
-    let Some((method, path, headers, body_bytes)) =
-        read_request_head_and_body(&mut reader, &mut writer, deadline, config.max_body_bytes)
-            .await?
+    let Some((method, path, headers, body_bytes)) = read_request_head_and_body(
+        &mut reader,
+        &mut writer,
+        deadline,
+        state.config.max_body_bytes,
+    )
+    .await?
     else {
         return Ok(());
-    };
-    let state = WebhookRequestState {
-        config,
-        outbound_queue,
-        inbound_tx,
-        seen_deliveries,
-        rate_windows,
-        replay_store,
-        clock,
     };
     dispatch_request(&mut writer, &method, &path, &headers, &body_bytes, state).await
 }
