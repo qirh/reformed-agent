@@ -14,7 +14,7 @@ use reqwest::{Client, ClientBuilder, Response, Url};
 use serde_json::json;
 use url::Host;
 
-use crate::tools::delegation::{ChildRole, DelegationBackend, DelegationRoutePersona};
+use crate::tools::delegation::{ChildRole, DelegateRequest, DelegationBackend};
 use hermes_core::ToolError;
 
 const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -203,20 +203,7 @@ impl Default for SignalDelegationBackend {
     }
 }
 
-struct DelegateCall<'a> {
-    task: &'a str,
-    context: Option<&'a str>,
-    toolset: Option<&'a str>,
-    model: Option<&'a str>,
-    child_depth: Option<u32>,
-    max_depth: Option<u32>,
-    parent_budget_remaining_usd: Option<f64>,
-    background: Option<bool>,
-    route_persona: Option<&'a DelegationRoutePersona>,
-    child_role: ChildRole,
-}
-
-fn attach_route_fields(payload: &mut serde_json::Value, call: &DelegateCall<'_>) {
+fn attach_route_fields(payload: &mut serde_json::Value, call: &DelegateRequest<'_>) {
     let Some((persona, obj)) = call.route_persona.zip(payload.as_object_mut()) else {
         return;
     };
@@ -244,7 +231,7 @@ macro_rules! impl_delegation_backend {
                 parent_budget_remaining_usd: Option<f64>,
                 background: Option<bool>,
             ) -> Result<String, ToolError> {
-                self.$handler(&DelegateCall {
+                self.$handler(&DelegateRequest {
                     task,
                     context,
                     toolset,
@@ -261,30 +248,9 @@ macro_rules! impl_delegation_backend {
 
             async fn delegate_with_route(
                 &self,
-                task: &str,
-                context: Option<&str>,
-                toolset: Option<&str>,
-                model: Option<&str>,
-                child_depth: Option<u32>,
-                max_depth: Option<u32>,
-                parent_budget_remaining_usd: Option<f64>,
-                background: Option<bool>,
-                route_persona: Option<&DelegationRoutePersona>,
-                child_role: ChildRole,
+                req: &DelegateRequest<'_>,
             ) -> Result<String, ToolError> {
-                self.$handler(&DelegateCall {
-                    task,
-                    context,
-                    toolset,
-                    model,
-                    child_depth,
-                    max_depth,
-                    parent_budget_remaining_usd,
-                    background,
-                    route_persona,
-                    child_role,
-                })
-                .await
+                self.$handler(req).await
             }
         }
     };
@@ -293,11 +259,11 @@ macro_rules! impl_delegation_backend {
 impl_delegation_backend!(SignalDelegationBackend, build_envelope_async);
 
 impl SignalDelegationBackend {
-    async fn build_envelope_async(&self, call: &DelegateCall<'_>) -> Result<String, ToolError> {
+    async fn build_envelope_async(&self, call: &DelegateRequest<'_>) -> Result<String, ToolError> {
         self.build_envelope(call)
     }
 
-    fn build_envelope(&self, call: &DelegateCall<'_>) -> Result<String, ToolError> {
+    fn build_envelope(&self, call: &DelegateRequest<'_>) -> Result<String, ToolError> {
         let effective_child_depth = call.child_depth.unwrap_or(self.current_depth + 1);
         let effective_max_depth = call.max_depth.unwrap_or(self.max_depth);
         if effective_child_depth > effective_max_depth {
@@ -398,7 +364,7 @@ impl RpcDelegationBackend {
 }
 
 impl RpcDelegationBackend {
-    async fn send_request(&self, call: &DelegateCall<'_>) -> Result<String, ToolError> {
+    async fn send_request(&self, call: &DelegateRequest<'_>) -> Result<String, ToolError> {
         let (client, endpoint) = self
             .transport
             .as_ref()

@@ -225,6 +225,21 @@ where
 // DelegationBackend trait
 // ---------------------------------------------------------------------------
 
+/// Parameter bundle for routed task delegation (`DelegationBackend::delegate_with_route`).
+#[derive(Debug, Clone, Copy)]
+pub struct DelegateRequest<'a> {
+    pub task: &'a str,
+    pub context: Option<&'a str>,
+    pub toolset: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub child_depth: Option<u32>,
+    pub max_depth: Option<u32>,
+    pub parent_budget_remaining_usd: Option<f64>,
+    pub background: Option<bool>,
+    pub route_persona: Option<&'a DelegationRoutePersona>,
+    pub child_role: ChildRole,
+}
+
 /// Backend for task delegation operations.
 #[async_trait]
 pub trait DelegationBackend: Send + Sync {
@@ -245,32 +260,7 @@ pub trait DelegationBackend: Send + Sync {
     ) -> Result<String, ToolError>;
 
     /// Delegate a task with an optional validated route persona and resolved child role.
-    #[allow(clippy::too_many_arguments)]
-    async fn delegate_with_route(
-        &self,
-        task: &str,
-        context: Option<&str>,
-        toolset: Option<&str>,
-        model: Option<&str>,
-        child_depth: Option<u32>,
-        max_depth: Option<u32>,
-        parent_budget_remaining_usd: Option<f64>,
-        background: Option<bool>,
-        _route_persona: Option<&DelegationRoutePersona>,
-        _child_role: ChildRole,
-    ) -> Result<String, ToolError> {
-        self.delegate(
-            task,
-            context,
-            toolset,
-            model,
-            child_depth,
-            max_depth,
-            parent_budget_remaining_usd,
-            background,
-        )
-        .await
-    }
+    async fn delegate_with_route(&self, req: &DelegateRequest<'_>) -> Result<String, ToolError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -351,18 +341,18 @@ impl ToolHandler for DelegateTaskHandler {
             );
             return self
                 .backend
-                .delegate_with_route(
-                    parsed.task,
-                    parsed.context,
-                    parsed.toolset,
-                    parsed.model,
-                    parsed.child_depth,
-                    parsed.max_depth,
-                    parsed.parent_budget_remaining_usd,
-                    parsed.background,
-                    Some(persona),
+                .delegate_with_route(&DelegateRequest {
+                    task: parsed.task,
+                    context: parsed.context,
+                    toolset: parsed.toolset,
+                    model: parsed.model,
+                    child_depth: parsed.child_depth,
+                    max_depth: parsed.max_depth,
+                    parent_budget_remaining_usd: parsed.parent_budget_remaining_usd,
+                    background: parsed.background,
+                    route_persona: Some(persona),
                     child_role,
-                )
+                })
                 .await;
         }
         self.backend

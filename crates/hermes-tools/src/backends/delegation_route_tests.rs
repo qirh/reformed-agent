@@ -1,36 +1,16 @@
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::*;
 use crate::tools::delegation::{
     evaluate_route_cap, is_inherited_mcp_toolset, resolve_child_role, validate_route_persona,
-    ChildRole, DelegateTaskHandler, DelegationBackend, DelegationRoutePersona,
+    ChildRole, DelegateRequest, DelegateTaskHandler, DelegationBackend, DelegationRoutePersona,
     MAX_ROUTE_INSTRUCTIONS_BYTES, MAX_ROUTE_TOOLSETS, MAX_ROUTE_TOOLSET_NAME_LEN,
 };
 use hermes_core::ToolHandler;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-struct LegacyOnlyBackend;
-
-#[async_trait]
-impl DelegationBackend for LegacyOnlyBackend {
-    async fn delegate(
-        &self,
-        task: &str,
-        _context: Option<&str>,
-        _toolset: Option<&str>,
-        _model: Option<&str>,
-        _child_depth: Option<u32>,
-        _max_depth: Option<u32>,
-        _parent_budget_remaining_usd: Option<f64>,
-        _background: Option<bool>,
-    ) -> Result<String, ToolError> {
-        Ok(format!("legacy:{task}"))
-    }
-}
 
 #[test]
 fn resolve_child_role_enforces_delegation_cap_and_depth() {
@@ -193,35 +173,10 @@ async fn delegate_task_handler_forwards_route_persona_and_keeps_schema_clean() {
     assert!(matches!(bad, Err(ToolError::InvalidParams(_))));
 }
 
-#[tokio::test]
-async fn backends_support_default_and_rpc_route_envelopes() {
-    let persona = DelegationRoutePersona {
-        instructions: Some("Follow checklist".into()),
-        toolsets: Some(vec!["file".into()]),
-    };
-
-    // Default trait method delegates to legacy `delegate`.
-    let legacy = LegacyOnlyBackend
-        .delegate_with_route(
-            "hi",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&persona),
-            ChildRole::Leaf,
-        )
-        .await
-        .expect("legacy default forward");
-    assert_eq!(legacy, "legacy:hi");
-
-    // RpcDelegationBackend includes route fields in POST body.
+async fn spawn_ok_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    let server_task = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("accept timeout")
@@ -244,20 +199,30 @@ async fn backends_support_default_and_rpc_route_envelopes() {
         let _ = sock.shutdown().await;
         String::from_utf8_lossy(&req).into_owned()
     });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn rpc_backend_sends_route_envelopes() {
+    let persona = DelegationRoutePersona {
+        instructions: Some("Follow checklist".into()),
+        toolsets: Some(vec!["file".into()]),
+    };
+    let (addr, server_task) = spawn_ok_server().await;
     let backend = RpcDelegationBackend::new(format!("http://{addr}/delegate"));
     let res = backend
-        .delegate_with_route(
-            "remote",
-            None,
-            None,
-            None,
-            Some(1),
-            Some(4),
-            None,
-            Some(false),
-            Some(&persona),
-            ChildRole::Leaf,
-        )
+        .delegate_with_route(&DelegateRequest {
+            task: "remote",
+            context: None,
+            toolset: None,
+            model: None,
+            child_depth: Some(1),
+            max_depth: Some(4),
+            parent_budget_remaining_usd: None,
+            background: Some(false),
+            route_persona: Some(&persona),
+            child_role: ChildRole::Leaf,
+        })
         .await
         .expect("rpc routed delegate");
     assert_eq!(res, "ok");
