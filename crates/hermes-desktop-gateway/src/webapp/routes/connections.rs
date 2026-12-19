@@ -493,7 +493,7 @@ fn resolve_saved_token(
             "Remote gateway session token is required."
         }));
     };
-    if HeaderValue::from_str(&token_plain).is_err() {
+    if parse_token_header(&token_plain).is_none() {
         return Err(refused(
             "Remote gateway session token holds characters a header cannot carry.",
         ));
@@ -952,13 +952,20 @@ pub(crate) enum DialError {
     Store(StoreError),
 }
 
+fn parse_token_header(raw: &str) -> Option<HeaderValue> {
+    if !raw.is_ascii() || raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    HeaderValue::from_str(raw).ok()
+}
+
 fn parse_saved_token(entry: &Map<String, Value>, label: &str) -> Result<HeaderValue, DialError> {
     let raw = plain(entry.get("token")).ok_or_else(|| {
         DialError::NotRelayable(format!(
             "{label} has no saved credential. Edit it in Settings → Gateways."
         ))
     })?;
-    HeaderValue::from_str(raw).map_err(|_| {
+    parse_token_header(raw).ok_or_else(|| {
         DialError::NotRelayable(format!(
             "{label} has a saved credential this gateway cannot send. Edit it in Settings → Gateways."
         ))
