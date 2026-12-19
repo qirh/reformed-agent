@@ -379,6 +379,11 @@ impl DesktopApp {
                         let _ = bridge.submit_prompt(&text);
                     }
                 }
+                UiAction::DismissUnsavedReply(id) => {
+                    if let Some(bridge) = &self.bridge {
+                        bridge.dismiss_unsaved_reply(&id);
+                    }
+                }
                 UiAction::ResolveUncertainty => {
                     if let Some(bridge) = &self.bridge {
                         bridge.resolve_uncertainty();
@@ -701,6 +706,12 @@ impl eframe::App for DesktopApp {
         self.sync_from_bridge(closing);
         ui::show(ui, &mut self.state);
         self.dispatch_actions();
+        if let Some(request) = &self.chat_request {
+            ui.ctx().request_repaint_after(
+                self.verify_timeout
+                    .saturating_sub(request.started.elapsed()),
+            );
+        }
         if closing {
             self.close_blocked = self
                 .bridge
