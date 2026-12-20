@@ -154,9 +154,10 @@ fn the_dashboard_finds_a_live_gateway_by_its_pid_file() {
         running_gateway_pid(home.path()).unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
-    // A shell that stays a shell (the `:` after `sleep`) with a gateway's command line.
+    // Block in a shell builtin until wait closes stdin, leaving no child process.
     let mut gateway = std::process::Command::new("sh")
-        .args(["-c", "sleep 30; :", "reformed gateway"])
+        .args(["-c", "read -r line || :", "reformed gateway"])
+        .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     std::fs::write(
@@ -164,12 +165,9 @@ fn the_dashboard_finds_a_live_gateway_by_its_pid_file() {
         format!("{}\n", gateway.id()),
     )
     .unwrap();
-    assert_eq!(
-        running_gateway_pid(home.path()).unwrap(),
-        Some(gateway.id())
-    );
-    gateway.kill().unwrap();
-    gateway.wait().unwrap();
+    let live_pid = running_gateway_pid(home.path());
+    assert!(gateway.wait().unwrap().success());
+    assert_eq!(live_pid.unwrap(), Some(gateway.id()));
     assert_eq!(
         running_gateway_pid(home.path()).unwrap(),
         None,
