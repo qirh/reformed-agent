@@ -215,24 +215,7 @@ impl ToolHandler for SkillViewHandler {
 }
 
 fn default_skill_roots() -> Vec<PathBuf> {
-    super::skill_commands::skill_roots(
-        hermes_config::skills_dir(),
-        hermes_config::paths::attached_hermes_home(),
-        user_home_dir(),
-    )
-}
-
-fn user_home_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(PathBuf::from)
-        })
+    super::skill_commands::default_skill_roots()
 }
 
 fn has_traversal_component(path: &str) -> bool {

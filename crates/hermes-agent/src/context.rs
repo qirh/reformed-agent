@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use hermes_core::{BudgetConfig, Message, MessageRole};
 
 pub mod cache_keep_alive;
+pub mod refill_watch;
 pub mod tool_result_prune;
 
 /// Number of recent messages to preserve during compression.
@@ -1094,7 +1095,7 @@ fn read_attached_memory_file(base: &Path, file: &str) -> Option<String> {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
     let directory = common.union(OFlags::DIRECTORY);
-    let base_fd = openat(CWD, base, directory, Mode::empty()).ok()?;
+    let base_fd = openat(CWD, base.components().as_path(), directory, Mode::empty()).ok()?;
     let mem_fd = openat(&base_fd, "memories", directory, Mode::empty()).ok()?;
     let fd = openat(&mem_fd, file, common | OFlags::NONBLOCK, Mode::empty()).ok()?;
     let mut handle = std::fs::File::from(fd);
@@ -1109,9 +1110,9 @@ use read_attached_memory_file_portable as read_attached_memory_file;
 
 #[cfg(any(not(unix), test))]
 fn read_attached_memory_file_portable(base: &Path, file: &str) -> Option<String> {
-    std::fs::symlink_metadata(base)
-        .ok()
-        .filter(|m| m.is_dir())?;
+    if !hermes_config::paths::is_attachment_dir(base) {
+        return None;
+    }
     let base_canon = std::fs::canonicalize(base).ok()?;
     let mut cur = base_canon.clone();
     for seg in ["memories", file] {
@@ -1123,6 +1124,9 @@ fn read_attached_memory_file_portable(base: &Path, file: &str) -> Option<String>
     std::fs::canonicalize(&cur)
         .ok()
         .filter(|canon| canon.starts_with(&base_canon))?;
+    if !std::fs::symlink_metadata(&cur).ok()?.is_file() {
+        return None;
+    }
     let mut handle = std::fs::File::open(&cur).ok()?;
     handle.metadata().ok().filter(|m| m.is_file())?;
     let mut raw = String::new();

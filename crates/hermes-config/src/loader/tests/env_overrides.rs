@@ -55,6 +55,7 @@ fn attached_dotenv_is_never_read_or_sanitised() {
     assert_eq!(std::fs::read_to_string(&upstream_env).unwrap(), raw);
 
     assert!(paths::ensure_outside_attached_home(&active).is_ok());
+    assert!(paths::ensure_outside_attached_home(&root).is_err());
     assert!(paths::ensure_outside_attached_home(Path::new(".")).is_err());
     assert!(paths::ensure_outside_attached_home(&attached.join("profiles/new")).is_err());
     std::env::set_current_dir(&root).unwrap();
@@ -64,6 +65,17 @@ fn attached_dotenv_is_never_read_or_sanitised() {
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&attached, &alias).unwrap();
         assert!(paths::ensure_outside_attached_home(&alias.join("new")).is_err());
+        let mut target = active.clone();
+        // Exceed the shared 256-hop profile budget.
+        for index in 0..257 {
+            let link = root.join(format!("hop-{index}"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            target = link;
+        }
+        assert_eq!(
+            paths::ensure_outside_attached_home(&target).unwrap_err(),
+            "Could not verify separation from the attached Hermes home."
+        );
         std::os::unix::fs::symlink(&upstream_env, root.join(".env")).unwrap();
         assert!(!dotenv_values_in(&active).contains_key("ATTACHED_FIXTURE"));
         assert!(root.join(".env").is_symlink());
@@ -431,6 +443,57 @@ fn apply_env_overrides_supports_direct_provider_env_vars() {
 }
 
 #[test]
+fn apply_env_overrides_bridges_catalogue_plugin_provider_env_vars() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let vars = [
+        ("COREWEAVE_API_KEY", "coreweave-token"),
+        ("TOGETHER_API_KEY", "together-token"),
+        ("TOGETHER_BASE_URL", "https://together.example/v1"),
+        ("REKA_API_KEY", "reka-token"),
+        ("REKA_BASE_URL", "https://reka.example/v1"),
+        ("BF16_API_KEY", "  bf16-token  "),
+        ("BF16_BASE_URL", "  https://bf16.example/v1  "),
+    ];
+    unsafe {
+        for (name, value) in vars {
+            std::env::set_var(name, value);
+        }
+    }
+
+    let mut cfg = GatewayConfig::default();
+    apply_env_overrides(&mut cfg);
+
+    unsafe {
+        for (name, _) in vars {
+            std::env::remove_var(name);
+        }
+    }
+    let provider = |id: &str| cfg.llm_providers.get(id).expect(id);
+    assert_eq!(
+        provider("coreweave").api_key.as_deref(),
+        Some("coreweave-token")
+    );
+    assert_eq!(
+        provider("together").api_key.as_deref(),
+        Some("together-token")
+    );
+    assert_eq!(
+        provider("together").base_url.as_deref(),
+        Some("https://together.example/v1")
+    );
+    assert_eq!(provider("reka").api_key.as_deref(), Some("reka-token"));
+    assert_eq!(
+        provider("reka").base_url.as_deref(),
+        Some("https://reka.example/v1")
+    );
+    assert_eq!(provider("bf16").api_key.as_deref(), Some("bf16-token"));
+    assert_eq!(
+        provider("bf16").base_url.as_deref(),
+        Some("https://bf16.example/v1")
+    );
+}
+
+#[test]
 fn apply_env_overrides_ignores_generic_github_tokens_for_copilot() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -495,15 +558,10 @@ fn apply_env_overrides_slack_env_token_respects_explicit_disable_marker() {
         std::env::set_var("SLACK_BOT_TOKEN", "[REDACTED_SLACK_TOKEN]");
     }
 
-    let mut cfg = GatewayConfig::default();
-    let slack = cfg
-        .platforms
-        .entry("slack".to_string())
-        .or_insert_with(crate::platform::PlatformConfig::default);
-    slack.enabled = false;
-    slack
-        .extra
-        .insert("_enabled_explicit".to_string(), serde_json::json!(true));
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.yaml");
+    std::fs::write(&path, "platforms: {slack: {enabled: false}}\n").unwrap();
+    let mut cfg = load_user_config_file(&path).unwrap();
 
     apply_env_overrides(&mut cfg);
 

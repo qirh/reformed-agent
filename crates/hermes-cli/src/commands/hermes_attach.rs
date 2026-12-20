@@ -15,9 +15,9 @@ const MAX_CONFIG_BYTES: u64 = 16_777_216;
 
 /// Lines for stderr saying what the attached `home` provides and what it does not.
 pub fn attach_notices(home: &Path) -> Vec<String> {
-    if !home.is_dir() {
+    if !hermes_config::paths::is_attachment_dir(home) {
         return vec![format!(
-            "Attached Hermes home {} is not a folder, so nothing is attached.",
+            "Attached Hermes home {} is not a folder or is a link, so nothing is attached.",
             home.display()
         )];
     }
@@ -33,7 +33,7 @@ pub fn attach_notices(home: &Path) -> Vec<String> {
         ));
     }
     let state_db = home.join("state.db");
-    if let Err(reason) = hermes_tools::backends::attached_home::open_attached_state_db(&state_db) {
+    if let Err(reason) = hermes_tools::backends::attached_home::check_attached_state_db(&state_db) {
         lines.push(format!(
             "Its sessions are not searched: state.db: {reason}."
         ));

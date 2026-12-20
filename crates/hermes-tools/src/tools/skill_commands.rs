@@ -154,9 +154,10 @@ pub fn default_skill_roots() -> Vec<PathBuf> {
     skill_roots(
         hermes_config::skills_dir(),
         hermes_config::paths::attached_hermes_home(),
-        std::env::var("HOME")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|path| !path.trim().is_empty())
             .map(PathBuf::from),
     )
 }
@@ -169,10 +170,11 @@ pub(crate) fn skill_roots(
     user_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut roots = vec![own];
-    let homes = attached_home
-        .into_iter()
-        .chain(user_home.map(|home| home.join(".hermes")));
-    for root in homes.map(|home| home.join("skills")) {
+    let attached = attached_home
+        .as_deref()
+        .and_then(hermes_config::paths::attached_skills_dir);
+    let legacy = user_home.map(|home| home.join(".hermes").join("skills"));
+    for root in attached.into_iter().chain(legacy) {
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -581,6 +583,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let active = temp.path().join("active");
         let attached = temp.path().join("attached");
+        fs::create_dir_all(attached.join("skills")).unwrap();
         let user = temp.path().join("user");
         crate::test_env::with_env(
             &[
@@ -602,12 +605,33 @@ mod tests {
     }
 
     #[test]
-    fn this_homes_skill_root_comes_first_and_each_root_once() {
-        let (own, up, user) = (
-            std::path::Path::new("own/skills"),
-            std::path::Path::new("up"),
-            std::path::Path::new("user"),
+    fn a_missing_home_uses_userprofile_for_legacy_skills() {
+        let temp = tempdir().unwrap();
+        let active = temp.path().join("active");
+        let user = temp.path().join("user");
+        crate::test_env::with_env(
+            &[
+                ("HERMES_HOME", Some(&active)),
+                (hermes_config::paths::ATTACH_HOME_VAR, None),
+                ("HOME", None),
+                ("USERPROFILE", Some(&user)),
+            ],
+            || {
+                assert_eq!(
+                    default_skill_roots(),
+                    [active.join("skills"), user.join(".hermes/skills")]
+                );
+            },
         );
+    }
+
+    #[test]
+    fn this_homes_skill_root_comes_first_and_each_root_once() {
+        let temp = tempdir().unwrap();
+        let own = std::path::Path::new("own/skills");
+        let up = temp.path();
+        fs::create_dir(up.join("skills")).unwrap();
+        let user = std::path::Path::new("user");
         assert_eq!(
             skill_roots(own.into(), Some(up.into()), Some(user.into())),
             [

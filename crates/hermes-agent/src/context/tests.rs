@@ -832,9 +832,21 @@ mod tests {
         assert_eq!(read_attached_memory_file(home.path(), "USER.md"), None);
         std::fs::create_dir(memories.join("directory")).unwrap();
         assert_eq!(read_attached_memory_file(home.path(), "directory"), None);
+        assert_eq!(
+            read_attached_memory_file_portable(home.path(), "directory"),
+            None
+        );
+        assert_eq!(
+            read_attached_memory_file_portable(home.path(), "USER.md"),
+            None
+        );
         let linked_home = sibling.path().join("home");
         std::os::unix::fs::symlink(home.path(), &linked_home).unwrap();
         assert_eq!(read_attached_memory_file(&linked_home, "MEMORY.md"), None);
+        assert_eq!(
+            read_attached_memory_file(&linked_home.join(""), "MEMORY.md"),
+            None
+        );
         assert_eq!(
             read_attached_memory_file_portable(&linked_home, "MEMORY.md"),
             None

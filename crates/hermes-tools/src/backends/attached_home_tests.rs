@@ -82,6 +82,102 @@ fn ids(payload: &Value) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+#[tokio::test]
+async fn unversioned_database_reports_the_reason_on_first_search() {
+    let root = home(None, 0);
+    let own = json!({"results": [{"session_id": "mine"}], "count": 1});
+    let result = search(own, root.path(), Some("croft"), 5).await;
+    assert_eq!(result["results"][0]["session_id"], "mine");
+    assert!(result["attached_home_error"]
+        .as_str()
+        .unwrap()
+        .starts_with("state.db: no Hermes schema"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_home_does_not_supply_sessions_or_skills() {
+    let upstream = home(Some(35), 0);
+    fs::create_dir(upstream.path().join("skills")).unwrap();
+    let outer = tempfile::tempdir().unwrap();
+    let alias = outer.path().join("linked");
+    std::os::unix::fs::symlink(upstream.path(), &alias).unwrap();
+    for path in [&alias, &alias.join("")] {
+        assert!(check_attached_state_db(&path.join("state.db")).is_err());
+        assert!(hermes_config::paths::attached_skills_dir(path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn temporary_journal_failure_allows_a_later_search() {
+    let home = home(Some(35), 0);
+    let wal = home.path().join("state.db-wal");
+    fs::write(&wal, b"pending").unwrap();
+    let own = json!({"results":[{"session_id":"mine"}],"count":1});
+    let backend = with_attached_sessions(Arc::new(Own(own)), Some(home.path().into()));
+    let find = || backend.search(Some("croft"), None, 5, None);
+    let first = payload(&find().await.unwrap()).unwrap();
+    assert_eq!(first["results"][0]["session_id"], "mine");
+    assert!(first["attached_home_error"]
+        .as_str()
+        .unwrap()
+        .contains("state.db-wal"));
+
+    fs::remove_file(&wal).unwrap();
+    let (left, right) = tokio::join!(find(), find());
+    for text in [left, right] {
+        let recovered = payload(&text.unwrap()).unwrap();
+        assert_eq!(recovered["count"], 3, "{recovered}");
+        assert!(recovered.get("attached_home_error").is_none());
+    }
+    fs::write(&wal, b"pending").unwrap();
+    assert_eq!(payload(&find().await.unwrap()).unwrap()["count"], 3);
+}
+
+#[tokio::test]
+async fn invalid_session_payloads_report_an_error_instead_of_panicking() {
+    let home = home(Some(35), 0);
+    for bad in [json!("text"), json!({"results": [false]})] {
+        let backend = with_attached_sessions(Arc::new(Own(bad)), Some(home.path().into()));
+        assert!(backend.search(Some("croft"), None, 5, None).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn encoded_scalars_remain_searchable_as_json_text() {
+    let home = home(Some(35), 0);
+    let db = Connection::open(home.path().join("state.db")).unwrap();
+    for word in ["true", "false", "null", "unquoted"] {
+        db.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp)
+             VALUES ('up_one', 'user', ?1, 1794220203)",
+            [format!("\u{0}json:{word}")],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let backend = with_attached_sessions(
+        Arc::new(Own(json!({"results":[]}))),
+        Some(home.path().into()),
+    );
+    for word in ["true", "false", "null", "unquoted"] {
+        let text = backend.search(Some(word), None, 5, None).await.unwrap();
+        assert_eq!(
+            payload(&text).unwrap()["results"][0]["session_id"],
+            "up_one",
+            "{word}: {text}"
+        );
+    }
+}
+
+#[test]
+fn windows_forward_slashes_use_the_same_database_path() {
+    assert_eq!(
+        windows_uri_path("C:/work/home/state.db").unwrap(),
+        "/C:/work/home/state.db"
+    );
+}
+
 #[test]
 fn sidecars_are_checked_before_an_immutable_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,6 +267,22 @@ fn windows_sqlite_paths_require_an_absolute_local_drive() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_attached_copy_of_the_current_session_is_excluded() {
+    let root = home(Some(35), 0);
+    let own = Own(json!({"success": true, "results": []}));
+    let backend = with_attached_sessions(Arc::new(own), Some(root.path().to_path_buf()));
+    let text = backend
+        .search(Some("croft"), None, 5, Some("up_one"))
+        .await
+        .unwrap();
+    let merged: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        ids(&merged),
+        [("up_two".to_string(), Some("attached".to_string()))]
+    );
 }
 
 #[tokio::test]
@@ -316,7 +428,7 @@ async fn an_attached_search_that_fails_is_reported() {
     let failing = AttachedSessionSearch {
         own: Arc::new(Own(json!({"success": true, "results": []}))),
         state_db: PathBuf::new(),
-        attached: OnceLock::from(Ok(
+        attached: OnceCell::new_with(Some(
             Box::new(OwnText("not json")) as Box<dyn SessionSearchBackend>
         )),
     };
@@ -324,6 +436,33 @@ async fn an_attached_search_that_fails_is_reported() {
     let merged: Value = serde_json::from_str(&text).unwrap();
     let error = merged["attached_home_error"].as_str().unwrap();
     assert!(error.starts_with("state.db: "), "{error}");
+}
+
+#[test]
+fn an_unreadable_sidecar_is_not_reported_as_absent() {
+    // A NUL is invalid on every supported platform. A child of a file
+    // reports NotFound on Windows, which is a valid absent sidecar.
+    assert!(check_sidecars(Path::new("bad\0name/state.db")).is_err());
+}
+
+#[test]
+fn session_copy_refuses_a_temporary_folder_inside_the_attachment() {
+    let source = home(None, 0);
+    let db = source.path().join("state.db");
+    let temp = source.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    assert!(copy_state_db_in(&db, &temp, None).is_err());
+    assert!(copy_state_db_in(&db, source.path(), None).is_err());
+    let outside = tempfile::tempdir().unwrap();
+    assert!(copy_state_db_in(&db, outside.path(), Some(&temp)).is_err());
+    assert!(copy_state_db_in(&db, outside.path(), Some(outside.path())).is_ok());
+    #[cfg(unix)]
+    {
+        let alias = outside.path().join("alias");
+        std::os::unix::fs::symlink(&temp, &alias).unwrap();
+        assert!(copy_state_db_in(&db, &alias, None).is_err());
+        assert!(copy_state_db_in(&db, outside.path(), Some(&alias)).is_err());
+    }
 }
 
 #[cfg(unix)]
@@ -446,6 +585,45 @@ fn skill_homes() -> (tempfile::TempDir, tempfile::TempDir, Arc<dyn SkillProvider
     let provider =
         with_attached_skills(skills(own_home.path()), Some(upstream.path().to_path_buf()));
     (own_home, upstream, provider)
+}
+
+#[tokio::test]
+async fn registered_tools_see_attached_skills_and_sessions() {
+    if crate::test_env::run_isolated_test(
+        module_path!(),
+        "registered_tools_see_attached_skills_and_sessions",
+    ) {
+        return;
+    }
+    let active = tempfile::tempdir().unwrap();
+    let attached = home(Some(35), 0);
+    write_skill(active.path(), "notes", "Local notes.");
+    write_skill(attached.path(), "ledger", "Attached ledger.");
+    std::env::set_var("HERMES_HOME", active.path());
+    std::env::set_var(hermes_config::paths::ATTACH_HOME_VAR, attached.path());
+    let registry = crate::ToolRegistry::new();
+    crate::register_builtins::register_builtin_tools_with_data_dir(
+        &registry,
+        Arc::new(crate::register_builtins::tests::MockTerminalBackend),
+        skills(active.path()),
+        active.path().to_owned(),
+        crate::SharedBrowser::lazy(crate::backends::browser::browser_backend_from_env),
+        true,
+    );
+    let listed = registry.dispatch_async("skills_list", json!({})).await;
+    let list: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(list["names"], json!(["ledger", "notes"]), "{listed}");
+    let found = registry
+        .dispatch_async("session_search", json!({"query":"croft"}))
+        .await;
+    let sessions: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(sessions["count"], 2, "{found}");
+    assert!(
+        ids(&sessions)
+            .iter()
+            .all(|(_, home)| home.as_deref() == Some("attached")),
+        "{found}"
+    );
 }
 
 #[tokio::test]

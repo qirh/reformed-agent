@@ -523,8 +523,9 @@ impl AgentLoop {
         }
         let skills_dir =
             crate::context::resolve_hermes_home(self.config.hermes_home.as_deref()).join("skills");
-        let attached_dir =
-            hermes_config::paths::attached_hermes_home().map(|home| home.join("skills"));
+        let attached_dir = hermes_config::paths::attached_hermes_home()
+            .as_deref()
+            .and_then(hermes_config::paths::attached_skills_dir);
         let commands = crate::skill_orchestrator::scan_skill_commands_with(
             &skills_dir,
             attached_dir.as_deref(),

@@ -9,7 +9,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 use async_trait::async_trait;
 use hermes_core::{AgentError, Skill, SkillMeta, SkillProvider, ToolError};
@@ -38,12 +39,13 @@ enum Sidecar {
     Other,
 }
 
-fn sidecar_state(path: &Path) -> Sidecar {
+fn sidecar_state(path: &Path) -> Result<Sidecar, String> {
     match fs::symlink_metadata(path) {
-        Err(_) => Sidecar::Absent,
-        Ok(meta) if !meta.is_file() => Sidecar::Other,
-        Ok(meta) if meta.len() == 0 => Sidecar::Empty,
-        Ok(_) => Sidecar::Full,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Sidecar::Absent),
+        Err(_) => Err("a state.db sidecar could not be checked".into()),
+        Ok(meta) if !meta.is_file() => Ok(Sidecar::Other),
+        Ok(meta) if meta.len() == 0 => Ok(Sidecar::Empty),
+        Ok(_) => Ok(Sidecar::Full),
     }
 }
 
@@ -57,9 +59,9 @@ pub fn open_state_db(path: &Path) -> Result<Connection, String> {
 fn check_sidecars(path: &Path) -> Result<(), String> {
     const RERUN: &str = "start and stop Hermes once, then run this again";
     let (journal, wal, shm) = (
-        sidecar_state(&sidecar(path, "-journal")),
-        sidecar_state(&sidecar(path, "-wal")),
-        sidecar_state(&sidecar(path, "-shm")),
+        sidecar_state(&sidecar(path, "-journal"))?,
+        sidecar_state(&sidecar(path, "-wal"))?,
+        sidecar_state(&sidecar(path, "-shm"))?,
     );
     if [&journal, &wal, &shm]
         .iter()
@@ -119,14 +121,24 @@ fn immutable_uri(path: &Path) -> Result<String, String> {
 fn windows_uri_path(text: &str) -> Result<String, String> {
     let text = text.strip_prefix(r"\\?\").unwrap_or(text);
     match text.as_bytes() {
-        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..] => Ok(format!("/{}", text.replace('\\', "/"))),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\' | b'/', ..] => {
+            Ok(format!("/{}", text.replace('\\', "/")))
+        }
         _ => Err("it is not on a local drive; copy the Hermes home to one first".into()),
     }
 }
 
-/// Copies `path` from an `O_NOFOLLOW`-verified regular file handle into a private temporary
-/// directory so SQLite never opens or attaches the untrusted attached-home path directly.
-fn copy_nofollow_state_db(path: &Path) -> Result<tempfile::TempDir, String> {
+/// Startup checks availability without copying the database. Search checks the schema.
+pub fn check_attached_state_db(path: &Path) -> Result<(), String> {
+    attached_state_file(path).map(drop)
+}
+
+fn attached_state_file(path: &Path) -> Result<fs::File, String> {
+    if let Some(home) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !hermes_config::paths::is_attachment_dir(home) {
+            return Err("the attached home is not a regular directory".into());
+        }
+    }
     check_sidecars(path)?;
     #[cfg(not(unix))]
     fs::symlink_metadata(path)
@@ -140,13 +152,49 @@ fn copy_nofollow_state_db(path: &Path) -> Result<tempfile::TempDir, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut src = opts
+    let src = opts
         .open(path)
         .map_err(|_| "not in the attached home".to_string())?;
     src.metadata()
         .ok()
         .filter(|m| m.is_file())
         .ok_or_else(|| "not in the attached home".to_string())?;
+    Ok(src)
+}
+
+/// Only let SQLite open a private copy of the checked regular file.
+fn copy_nofollow_state_db(path: &Path) -> Result<tempfile::TempDir, String> {
+    // SQLite may put its temporary search index elsewhere than the private copy.
+    let sqlite_temp = std::env::var_os("SQLITE_TMPDIR").filter(|dir| !dir.is_empty());
+    copy_state_db_in(
+        path,
+        &std::env::temp_dir(),
+        sqlite_temp.as_deref().map(Path::new),
+    )
+}
+
+fn copy_state_db_in(
+    path: &Path,
+    temp: &Path,
+    sqlite_temp: Option<&Path>,
+) -> Result<tempfile::TempDir, String> {
+    let mut src = attached_state_file(path)?;
+    let home = path
+        .parent()
+        .ok_or("missing attached home")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let outside_home = |dir: &Path| {
+        let real = dir.canonicalize().map_err(|e| e.to_string())?;
+        if real.starts_with(&home) {
+            return Err("The temporary folder is inside the attached home.".to_string());
+        }
+        Ok(real)
+    };
+    let temp = outside_home(temp)?;
+    if let Some(dir) = sqlite_temp {
+        outside_home(dir)?;
+    }
     // Restrict both at creation, before any session data reaches disk.
     let mut output = fs::OpenOptions::new();
     output.write(true).create_new(true);
@@ -156,10 +204,10 @@ fn copy_nofollow_state_db(path: &Path) -> Result<tempfile::TempDir, String> {
         output.mode(0o600);
         tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(&temp)
     };
     #[cfg(not(unix))]
-    let dir = tempfile::tempdir();
+    let dir = tempfile::tempdir_in(&temp);
     let dir = dir.map_err(|e| e.to_string())?;
     let mut dst = output
         .open(dir.path().join("state.db"))
@@ -220,7 +268,9 @@ FROM upstream.sessions s;
 INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, created_at, active)
 SELECT m.session_id, m.role,
        CASE WHEN substr(CAST(m.content AS BLOB), 1, 6) = x'006a736f6e3a'
-            THEN (SELECT CASE WHEN json_valid(j) THEN json_extract(j, '$') ELSE j END
+            THEN (SELECT CASE WHEN NOT json_valid(j) THEN j
+                               WHEN json_type(j) = 'text' THEN json_extract(j, '$')
+                               ELSE j END
                   FROM (SELECT CAST(substr(CAST(m.content AS BLOB), 7) AS TEXT) AS j))
             ELSE m.content END,
        m.tool_call_id, m.tool_calls,
@@ -247,7 +297,7 @@ fn search_copy(state_db: &Path) -> Result<Box<dyn SessionSearchBackend>, String>
 pub struct AttachedSessionSearch {
     own: Arc<dyn SessionSearchBackend>,
     state_db: PathBuf,
-    attached: OnceLock<Result<Box<dyn SessionSearchBackend>, String>>,
+    attached: OnceCell<Box<dyn SessionSearchBackend>>,
 }
 
 /// `own` with the attached home's sessions added, when a home is attached.
@@ -259,14 +309,27 @@ pub fn with_attached_sessions(
         Some(home) => Arc::new(AttachedSessionSearch {
             own,
             state_db: home.join("state.db"),
-            attached: OnceLock::new(),
+            attached: OnceCell::new(),
         }),
         None => own,
     }
 }
 
 fn payload(text: &str) -> Result<Value, ToolError> {
-    serde_json::from_str(text).map_err(|e| ToolError::ExecutionFailed(e.to_string()))
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+    if !value.is_object()
+        || value.get("results").is_some_and(|rows| {
+            !rows
+                .as_array()
+                .is_some_and(|list| list.iter().all(Value::is_object))
+        })
+    {
+        return Err(ToolError::ExecutionFailed(
+            "Invalid session search results".into(),
+        ));
+    }
+    Ok(value)
 }
 
 fn results(payload: &Value) -> Vec<Value> {
@@ -329,14 +392,23 @@ impl SessionSearchBackend for AttachedSessionSearch {
         let mut merged = payload(&own)?;
         let own_results = results(&merged);
         let attached_limit = effective_limit.saturating_add(own_results.len());
-        // shortcut: built once, on the async thread, at the first search.
-        let attached = match self.attached.get_or_init(|| search_copy(&self.state_db)) {
+        // Share a successful index. A temporary journal or read error can clear.
+        let index = self
+            .attached
+            .get_or_try_init(|| async {
+                let state_db = self.state_db.clone();
+                tokio::task::spawn_blocking(move || search_copy(&state_db))
+                    .await
+                    .map_err(|e| e.to_string())?
+            })
+            .await;
+        let attached = match index {
             Ok(backend) => backend
-                .search(query, role_filter, attached_limit, None)
+                .search(query, role_filter, attached_limit, current_session_id)
                 .await
                 .and_then(|text| payload(&text))
                 .map_err(|error| error.to_string()),
-            Err(reason) => Err(reason.clone()),
+            Err(reason) => Err(reason),
         };
         let attached = match attached {
             Ok(attached) => attached,
@@ -351,7 +423,7 @@ impl SessionSearchBackend for AttachedSessionSearch {
         merged["results"] = Value::Array(results);
         if let Some(searched) = attached["sessions_searched"].as_u64() {
             let own = merged["sessions_searched"].as_u64().unwrap_or(0);
-            merged["sessions_searched"] = json!(own + searched);
+            merged["sessions_searched"] = json!(own.saturating_add(searched));
         }
         Ok(merged.to_string())
     }
@@ -369,10 +441,7 @@ pub fn with_attached_skills(
     own: Arc<dyn SkillProvider>,
     home: Option<PathBuf>,
 ) -> Arc<dyn SkillProvider> {
-    match home
-        .map(|home| home.join("skills"))
-        .filter(|dir| dir.is_dir())
-    {
+    match home.and_then(|home| hermes_config::paths::attached_skills_dir(&home)) {
         Some(dir) => Arc::new(AttachedSkills {
             own,
             attached: hermes_skills::SkillManager::new(Arc::new(

@@ -97,13 +97,13 @@ async fn a_session_with_an_attached_home_changes_nothing_in_it() {
 }
 
 #[test]
-fn notices_name_a_missing_home_a_newer_config_and_an_unread_state_db() {
+fn notices_check_the_home_config_and_database_files_before_search() {
     let root = tempfile::tempdir().unwrap();
     let missing = root.path().join("missing");
     assert_eq!(
         attach_notices(&missing),
         [format!(
-            "Attached Hermes home {} is not a folder, so nothing is attached.",
+            "Attached Hermes home {} is not a folder or is a link, so nothing is attached.",
             missing.display()
         )]
     );
@@ -131,9 +131,10 @@ fn notices_name_a_missing_home_a_newer_config_and_an_unread_state_db() {
     );
 
     state_db(&home.join("state.db"));
+    // Startup inspects the file without opening SQLite. The first search checks the schema.
     let unversioned = attach_notices(&home);
-    assert!(
-        unversioned[2].starts_with("Its sessions are not searched: state.db: no Hermes schema"),
-        "{unversioned:?}"
-    );
+    assert_eq!(unversioned.len(), 2, "{unversioned:?}");
+    fs::write(home.join("state.db-wal"), b"pending").unwrap();
+    let busy = attach_notices(&home);
+    assert!(busy[2].contains("unapplied changes"), "{busy:?}");
 }
