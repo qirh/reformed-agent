@@ -125,7 +125,7 @@ pub struct ParsedModelSpec {
 }
 
 /// One resolved fallback candidate ready for policy evaluation and dispatch.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackCandidate {
     /// Original trimmed candidate spelling preserved for logs and dedup reporting.
     pub raw: String,
@@ -193,36 +193,33 @@ pub struct DefaultCapabilityLookup;
 
 impl ModelCapabilityLookup for DefaultCapabilityLookup {
     fn lookup(&self, provider: &str, model: &str) -> Option<ModelCapabilityProfile> {
-        let canonical_provider = normalize_runtime_provider_name(provider);
-        let base_model = strip_terminal_free_suffix(model);
-        if let Some(profile) = lookup_in_models_dev(
+        lookup_with_client(
             hermes_intelligence::models_dev::default_client(),
-            &canonical_provider,
-            base_model,
-        ) {
-            return Some(profile);
-        }
-        if !canonical_provider.is_empty()
-            && (canonical_provider == "custom" || !is_registry_provider(&canonical_provider))
-        {
-            return None;
-        }
-        lookup_core_capabilities(base_model)
-            .or_else(|| lookup_builtin_degrade_capabilities(base_model))
+            provider,
+            model,
+        )
     }
 }
 
-pub(crate) fn lookup_in_models_dev(
+pub(super) fn lookup_with_client(
     client: &hermes_intelligence::models_dev::ModelsDevClient,
-    canonical_provider: &str,
-    base_model: &str,
+    provider: &str,
+    model: &str,
 ) -> Option<ModelCapabilityProfile> {
-    client
-        .capabilities(canonical_provider, base_model)
-        .map(|caps| ModelCapabilityProfile {
+    let canonical_provider = normalize_runtime_provider_name(provider);
+    let base_model = strip_terminal_free_suffix(model);
+    if let Some(caps) = client.capabilities(&canonical_provider, base_model) {
+        return Some(ModelCapabilityProfile {
             supports_tools: caps.supports_tools,
             supports_vision: caps.supports_vision,
-        })
+        });
+    }
+    if !canonical_provider.is_empty()
+        && (canonical_provider == "custom" || !is_registry_provider(&canonical_provider))
+    {
+        return None;
+    }
+    lookup_core_capabilities(base_model).or_else(|| lookup_builtin_degrade_capabilities(base_model))
 }
 
 /// Deterministic in-memory capability map for callers and tests.

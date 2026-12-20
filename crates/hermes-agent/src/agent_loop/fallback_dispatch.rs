@@ -159,8 +159,7 @@ impl AgentLoop {
         reqs: &crate::fallback::FallbackRequestRequirements,
     ) -> Vec<crate::fallback::FallbackCandidate> {
         let active_spec = self.parse_model_spec_for_loop(active_provider, active_model);
-        let active_key =
-            crate::fallback::model_dedup_key(active_provider, &active_spec.model);
+        let active_key = crate::fallback::model_dedup_key(active_provider, &active_spec.model);
         let active_spec_key =
             crate::fallback::model_dedup_key(&active_spec.provider, &active_spec.model);
         let mut raw = self.collect_configured_fallback_candidates(active_provider);
@@ -194,8 +193,7 @@ impl AgentLoop {
         reqs: &crate::fallback::FallbackRequestRequirements,
     ) -> bool {
         let active_spec = self.parse_model_spec_for_loop(active_provider, active_model);
-        let active_key =
-            crate::fallback::model_dedup_key(active_provider, &active_spec.model);
+        let active_key = crate::fallback::model_dedup_key(active_provider, &active_spec.model);
         let configured = self.collect_configured_fallback_candidates(active_provider);
         let (accepted, _) = crate::fallback::filter_fallback_candidates(
             configured,
@@ -207,14 +205,12 @@ impl AgentLoop {
         !accepted.is_empty()
     }
 
-    fn build_routed_same_provider_fallback(
+    fn route_matches_candidate(
         &self,
-        candidate: &crate::fallback::FallbackCandidate,
         rt: &TurnRuntimeRoute,
-        default_provider: &str,
-        cand_identity: &str,
-        wire_model: &str,
-    ) -> Option<Result<AttemptRuntime, AgentError>> {
+        candidate: &crate::fallback::FallbackCandidate,
+    ) -> bool {
+        let default_provider = self.config.provider.as_deref().unwrap_or("openai");
         let route_provider = rt
             .provider
             .as_deref()
@@ -225,29 +221,34 @@ impl AgentLoop {
                 self.parse_model_spec_for_loop(default_provider, rt.model.as_str())
                     .provider
             });
-        if crate::fallback::runtime_provider_identity(&route_provider) != cand_identity {
-            return None;
-        }
+        crate::fallback::runtime_provider_identity(&route_provider)
+            == crate::fallback::runtime_provider_identity(&candidate.provider)
+    }
+
+    fn build_routed_same_provider_fallback(
+        &self,
+        candidate: &crate::fallback::FallbackCandidate,
+        rt: &TurnRuntimeRoute,
+        wire_model: &str,
+    ) -> Result<AttemptRuntime, AgentError> {
         let dispatch_provider = candidate.provider.trim().to_ascii_lowercase();
         let mode = rt.api_mode.as_ref().unwrap_or(&self.config.api_mode);
-        let built = self
-            .build_runtime_provider(
-                &dispatch_provider,
-                &candidate.model,
-                rt.base_url.as_deref(),
-                rt.api_key_env.as_deref(),
-                None,
-                Some(mode),
-                self.credential_pool_for_route(rt),
-            )
-            .map(|provider| AttemptRuntime {
-                provider_name: dispatch_provider,
-                provider,
-                wire_model: wire_model.to_string(),
-                extra_body: self.extra_body_for_api_mode(mode),
-                primary_fallback: false,
-            });
-        Some(built)
+        self.build_runtime_provider(
+            &dispatch_provider,
+            &candidate.model,
+            rt.base_url.as_deref(),
+            rt.api_key_env.as_deref(),
+            None,
+            Some(mode),
+            self.credential_pool_for_route(rt),
+        )
+        .map(|provider| AttemptRuntime {
+            provider_name: dispatch_provider,
+            provider,
+            wire_model: wire_model.to_string(),
+            extra_body: self.extra_body_for_api_mode(mode),
+            primary_fallback: false,
+        })
     }
 
     fn build_cross_provider_fallback(
@@ -299,16 +300,11 @@ impl AgentLoop {
         let wire_model =
             Self::runtime_wire_model_for_provider(&dispatch_provider, &candidate.model);
 
-        if let Some(rt) = route {
-            if let Some(result) = self.build_routed_same_provider_fallback(
-                candidate,
-                rt,
-                default_provider,
-                &cand_identity,
-                &wire_model,
-            ) {
-                return result;
-            }
+        if let Some(rt) = route.filter(|rt| {
+            rt.guard.as_ref().is_none_or(|guard| guard.use_route)
+                && self.route_matches_candidate(rt, candidate)
+        }) {
+            return self.build_routed_same_provider_fallback(candidate, rt, &wire_model);
         }
         if cand_identity == primary_identity {
             return Ok(AttemptRuntime {
@@ -391,7 +387,10 @@ impl AgentLoop {
         );
         self.emit_status(
             "lifecycle",
-            &format!("{}; failover recovered request via {}", reason, candidate.raw),
+            &format!(
+                "{}; failover recovered request via {}",
+                reason, candidate.raw
+            ),
         );
         Ok(resp)
     }

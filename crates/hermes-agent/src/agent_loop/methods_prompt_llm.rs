@@ -26,6 +26,26 @@ impl AgentLoop {
         pool.filter(|_| same_provider)
     }
 
+    // A tool result can add an image between selecting a guard and sending its request.
+    fn request_runtime(
+        &self,
+        route: Option<&TurnRuntimeRoute>,
+        model: &str,
+        requirements: impl FnOnce() -> crate::fallback::FallbackRequestRequirements,
+    ) -> Result<AttemptRuntime, AgentError> {
+        let Some(guard) = route.and_then(|rt| rt.guard.as_ref()) else {
+            return Ok(self.attempt_runtime(route, model));
+        };
+        crate::fallback::evaluate_fallback_candidate(
+            &guard.candidate,
+            &requirements(),
+            &self.fallback_policy,
+            self.fallback_lookup(),
+        )
+        .map_err(|reason| AgentError::Config(format!("Guard model is ineligible: {reason:?}")))?;
+        self.build_fallback_attempt_runtime(&guard.candidate, route)
+    }
+
     /// Where one request goes: the turn's route when its provider builds,
     /// else the primary runtime with the primary's own model.
     fn attempt_runtime(&self, route: Option<&TurnRuntimeRoute>, model: &str) -> AttemptRuntime {
@@ -339,21 +359,6 @@ impl AgentLoop {
         )
     }
 
-    /// Compress when total chars exceed 80% of the context budget (Python auto-compaction).
-    fn auto_compress_if_over_threshold(&self, ctx: &mut ContextManager) {
-        let total_chars = ctx.total_chars();
-        let max_c = ctx.max_context_chars().max(1);
-        let threshold = (max_c as f64 * 0.8) as usize;
-        if total_chars <= threshold || self.prune_before_compression(ctx) {
-            return;
-        }
-        let message = format!(
-            "Context pressure at {}%, triggering compression",
-            (total_chars * 100) / max_c
-        );
-        self.compress_with_status(ctx, &message, false, total_chars);
-    }
-
     /// Compress `ctx`, reporting `message`: past the 80% threshold only, or
     /// whatever its size when `force`. `before_chars` is the size before
     /// any tool-result prune, for the compaction checkpoint.
@@ -380,6 +385,7 @@ impl AgentLoop {
             self.emit_status("lifecycle", "Compaction saved no space. Recent messages, instructions and paired tool results must stay together. Start a new session to reduce context.");
         }
         self.emit_compaction_contextlattice_checkpoint(before_chars, after_chars, max_c);
+        self.refill_watch().note_compacted();
     }
 
     fn emit_compaction_contextlattice_checkpoint(
@@ -467,6 +473,9 @@ impl AgentLoop {
             );
             return;
         }
+        if !self.compaction_due(ctx) {
+            return;
+        }
         self.emit_status(
             "lifecycle",
             &format!(
@@ -474,7 +483,7 @@ impl AgentLoop {
                 before_pct
             ),
         );
-        self.auto_compress_if_over_threshold(ctx);
+        self.compact_over_threshold(ctx, before);
         let after = ctx.total_chars();
         let after_pct = (after * 100) / max_c;
         self.emit_status(
@@ -639,7 +648,9 @@ impl AgentLoop {
             .map(|r| r.model.as_str())
             .unwrap_or(self.config.model.as_str());
         let default_provider = self.config.provider.as_deref().unwrap_or("openai");
-        let inferred_provider = self.parse_model_spec_for_loop(default_provider, model).provider;
+        let inferred_provider = self
+            .parse_model_spec_for_loop(default_provider, model)
+            .provider;
         let route_provider_hint = route
             .and_then(|r| r.provider.as_deref())
             .map(str::trim)
@@ -683,7 +694,7 @@ impl AgentLoop {
             // schema limitations at request time, so proactive substitution hides
             // the real model behavior and makes quorum voters appear to "succeed"
             // on a different backend.
-            let target = self.attempt_runtime(route, model);
+            let target = self.request_runtime(route, model, || request_reqs)?;
             // When the route could not be built the primary answered, so the
             // error handling below keys on the primary, not the route.
             let (route, model, active_provider, active_base_url) = if target.primary_fallback {
@@ -933,9 +944,15 @@ impl AgentLoop {
                         })
                 })
                 .transpose()?;
-            let target = replay_target
-                .take()
-                .unwrap_or_else(|| self.attempt_runtime(route, active_model));
+            let target = match replay_target.take() {
+                Some(target) => target,
+                None => self.request_runtime(route, active_model, || {
+                    crate::fallback::FallbackRequestRequirements::from_request(
+                        &api_messages,
+                        tool_schemas,
+                    )
+                })?,
+            };
             // The reply is labelled, and so priced, as the model actually streamed.
             let streamed_model = if target.primary_fallback {
                 self.config.model.as_str()
@@ -1235,7 +1252,7 @@ impl AgentLoop {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "methods_prompt_llm_coverage_gen.rs"]
 mod coverage_gen;
 

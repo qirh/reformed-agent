@@ -48,11 +48,50 @@ fn uppercase_openrouter_fallback_dispatches_openrouter_and_generic_without_url_i
         FallbackCandidateSource::ExplicitList,
     )
     .unwrap();
+    // A route can identify its provider solely through the qualified model.
+    // Its settings must not be reused for a candidate on a different provider.
+    let route = agent.turn_route_reliability_guard(or_cand.qualified_spec());
     let err = agent
-        .build_fallback_attempt_runtime(&gen_cand, None)
+        .build_fallback_attempt_runtime(&gen_cand, Some(&route))
         .err()
         .expect("generic fallback without base_url must fail closed");
     assert!(err.to_string().contains("No base URL resolved"), "{err}");
+}
+
+#[tokio::test]
+async fn provider_interruptions_stop_both_primary_and_fallback_dispatch() {
+    for interrupt_primary in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = AgentConfig {
+            model: "openai:gpt-5.4".into(),
+            provider: Some("openai".into()),
+            hermes_home: Some(home.path().to_string_lossy().into_owned()),
+            isolated: true,
+            code_index_enabled: false,
+            ..AgentConfig::default()
+        };
+        cfg.retry.max_retries = 0;
+        cfg.retry.fallback_models = vec!["openai:gpt-5.4-mini".into()];
+        let mut outcomes = Vec::new();
+        let mut expected = vec!["gpt-5.4"];
+        if !interrupt_primary {
+            outcomes.push(Err(AgentError::LlmApi("503 primary".into())));
+            expected.push("gpt-5.4-mini");
+        }
+        outcomes.push(Err(AgentError::Interrupted {
+            message: Some("caller cancelled".into()),
+        }));
+        let provider = Arc::new(ScriptedProvider::new(outcomes));
+        let agent = AgentLoop::new(cfg, Arc::new(ToolRegistry::new()), provider.clone());
+        let err = agent
+            .call_llm_with_retry_inner(&text_ctx(), &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Interrupted { message: Some(m) } if m == "caller cancelled")
+        );
+        assert_eq!(provider.models(), expected);
+    }
 }
 
 async fn mount_minimax_regional_servers() -> (MockServer, MockServer) {
@@ -182,6 +221,10 @@ fn degrade_resolvers_preserve_routed_provider_identity_for_unqualified_fallback(
     .with_primary_credential_pool(Arc::new(CredentialPool::single("openai-primary-key")));
     let mut active_route = agent.turn_route_reliability_guard("claude-sonnet-4-6".into());
     active_route.provider = Some("anthropic".into());
+    active_route.base_url = Some("http://127.0.0.1:1/routed".into());
+    active_route.api_key_env = Some("TEST_ROUTED_KEY".into());
+    active_route.credential_pool = None;
+    active_route.credential_pool_fallback = false;
     let plain = FallbackRequestRequirements {
         requires_tools: false,
         requires_vision: false,
@@ -192,14 +235,16 @@ fn degrade_resolvers_preserve_routed_provider_identity_for_unqualified_fallback(
     let rel_c = agent
         .resolve_reliability_degrade_model_for("claude-sonnet-4-6", Some(&active_route), &plain)
         .expect("reliability degrade candidate");
-    let cost_r = agent.turn_route_cost_guard_candidate(&cost_c);
-    let rel_r = agent.turn_route_reliability_guard_candidate(&rel_c);
+    let cost_r = agent.turn_route_guard_candidate(&cost_c, Some(&active_route), "cost_guard");
+    let rel_r = agent.turn_route_guard_candidate(&rel_c, Some(&active_route), "reliability_guard");
     for (cand, route) in [(&cost_c, &cost_r), (&rel_c, &rel_r)] {
         assert_eq!(cand.qualified_spec(), "anthropic:claude-3-5-haiku");
         assert_eq!(route.provider.as_deref(), Some("anthropic"));
         assert_eq!(route.model, "anthropic:claude-3-5-haiku");
         assert_eq!(route.signature.provider.as_deref(), Some("anthropic"));
         assert_eq!(route.signature.model, "anthropic:claude-3-5-haiku");
+        assert_eq!(route.base_url, active_route.base_url);
+        assert_eq!(route.api_key_env, active_route.api_key_env);
         assert!(route.credential_pool.is_none());
     }
 }
@@ -231,10 +276,14 @@ fn guard_route_preserves_colon_bearing_model_through_attempt_runtime() {
         FallbackCandidateSource::ExplicitList,
     )
     .unwrap();
-    let route = agent.turn_route_reliability_guard_candidate(&cand);
+    let route = agent.turn_route_guard_candidate(&cand, None, "reliability_guard");
     assert_eq!(route.provider.as_deref(), Some("custom"));
     assert_eq!(route.model, "custom:llama3:8b");
-    let attempt = agent.attempt_runtime(Some(&route), route.model.as_str());
+    let attempt = agent
+        .request_runtime(Some(&route), &route.model, || {
+            FallbackRequestRequirements::from_request(&[], &[])
+        })
+        .unwrap();
     assert!(!attempt.primary_fallback);
     assert_eq!(attempt.provider_name, "custom");
     assert_eq!(attempt.wire_model, "llama3:8b");
@@ -327,6 +376,11 @@ fn degrade_resolvers_reject_unknown_singleton_under_always_reject() {
 #[test]
 fn eager_failover_resumes_primary_retries_when_no_fallback_candidate_builds() {
     let _lock = super::tests::env_test_lock();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::sink)
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
     let _no_tp = super::tests::EnvVarGuard::remove("HERMES_TOOL_PAYLOAD_FALLBACK_MODEL");
     run_async(async {
         let home = tempfile::tempdir().unwrap();
@@ -341,7 +395,18 @@ fn eager_failover_resumes_primary_retries_when_no_fallback_candidate_builds() {
         cfg.retry.max_retries = 1;
         cfg.retry.base_delay_ms = 1;
         cfg.retry.max_delay_ms = 5;
-        cfg.retry.fallback_models = vec!["custom:model".into()];
+        cfg.retry.fallback_models = vec![
+            "custom:model".into(),
+            "incomplete-test-provider:model".into(),
+        ];
+        // Resolve the endpoint but fail provider construction before any request.
+        cfg.runtime_providers.insert(
+            "incomplete-test-provider".into(),
+            RuntimeProviderConfig {
+                base_url: Some("https://unconfigured.invalid/v1".into()),
+                ..RuntimeProviderConfig::default()
+            },
+        );
         let primary = Arc::new(ScriptedProvider::new(vec![
             Err(AgentError::LlmApi("429 rate limit".into())),
             ok_reply("primary-recovered-on-retry", "primary-model"),
@@ -426,4 +491,49 @@ fn shared_oauth_replay_tracker_limits_refreshes_per_credential_identity() {
         oauth_srv.verify().await;
         anth_srv.verify().await;
     });
+}
+
+#[tokio::test]
+async fn guard_rechecks_vision_after_selection_before_both_dispatch_paths() {
+    let agent = agent_for_cross_provider_build_checks().with_fallback_capability_lookup(Arc::new(
+        StaticCapabilityLookup::default().with_model(
+            "text-only",
+            ModelCapabilityProfile {
+                supports_tools: true,
+                supports_vision: false,
+            },
+        ),
+    ));
+    let candidate = FallbackCandidate::parse(
+        "unmapped-generic:text-only",
+        "anthropic",
+        &["unmapped-generic"],
+        FallbackCandidateSource::ExplicitList,
+    )
+    .unwrap();
+    let route = agent.turn_route_guard_candidate(&candidate, None, "cost_guard");
+    let missing_endpoint = agent
+        .request_runtime(Some(&route), &route.model, || {
+            FallbackRequestRequirements::from_request(&[], &[])
+        })
+        .err()
+        .expect("a failed guard must not dispatch to the primary");
+    assert!(matches!(missing_endpoint, AgentError::Config(ref msg) if msg.contains("No base URL")));
+    let ctx = image_ctx();
+    let blocked = |err: AgentError| {
+        assert!(matches!(err, AgentError::Config(ref msg) if msg.contains("MissingVisionSupport")));
+    };
+    blocked(
+        agent
+            .call_llm_with_retry_inner(&ctx, &[], Some(&route), None)
+            .await
+            .expect_err("image request blocked"),
+    );
+    blocked(
+        agent
+            .collect_stream_llm_response(&ctx, &[], Some(&route), &route.model, None, &|_| {})
+            .await
+            .err()
+            .expect("image stream blocked"),
+    );
 }

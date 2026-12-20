@@ -4,6 +4,7 @@
 //! a policy-eligible fallback candidate, then restore the primary after a
 //! cooldown period. Requested primaries and quorum voters are never filtered.
 
+use hermes_core::sync::MutexExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,13 +84,13 @@ impl FallbackChain {
     }
 
     pub fn with_cooldown(self, cooldown: Duration) -> Self {
-        self.state.lock().unwrap().cooldown = cooldown;
+        self.state.lock_or_recover().cooldown = cooldown;
         self
     }
 
     /// Get the currently active provider.
     pub fn active_provider(&self) -> Arc<dyn LlmProvider> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock_or_recover();
         match state
             .active_index
             .checked_sub(1)
@@ -102,7 +103,7 @@ impl FallbackChain {
 
     /// Activate the next fallback in the chain without capability filtering.
     pub fn activate_fallback(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_or_recover();
         if state.active_index < self.fallbacks.len() {
             state.active_index += 1;
             state.fallback_activated_at = Some(Instant::now());
@@ -124,7 +125,7 @@ impl FallbackChain {
         policy: &FallbackPolicy,
         lookup: &dyn ModelCapabilityLookup,
     ) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_or_recover();
         for next_idx in (state.active_index + 1)..=self.fallbacks.len() {
             let entry = &self.fallbacks[next_idx - 1];
             let eligible = entry
@@ -144,7 +145,7 @@ impl FallbackChain {
 
     /// Try to restore the primary provider if the cooldown has elapsed.
     pub fn try_restore_primary(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_or_recover();
         if state.active_index == 0 {
             return true;
         }
@@ -162,7 +163,7 @@ impl FallbackChain {
 
     /// Check if we're currently using a fallback.
     pub fn is_on_fallback(&self) -> bool {
-        self.state.lock().unwrap().active_index > 0
+        self.state.lock_or_recover().active_index > 0
     }
 }
 

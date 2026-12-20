@@ -3,7 +3,7 @@ use std::sync::Arc;
 use hermes_core::{JsonSchema, Message, ToolSchema};
 use serde_json::json;
 
-use super::policy::lookup_in_models_dev;
+use super::policy::lookup_with_client;
 use super::*;
 use crate::provider::ACP_MULTIMODAL_PREFIX;
 
@@ -157,6 +157,8 @@ fn messages_contain_image_parts_inspects_structured_and_acp_payloads() {
     let mut non_obj = Message::user("text");
     non_obj.anthropic_content_blocks = Some(vec![
         json!("not-an-object"),
+        json!({}),
+        json!({"type": "tool_result", "content": "plain text"}),
         json!({"type": "text", "text": "hello"}),
         json!({"type": "tool_result", "content": [{"type": "text", "text": "ok"}]}),
     ]);
@@ -335,12 +337,12 @@ fn default_capability_lookup_covers_core_builtin_and_models_dev_snapshots() {
         tmp.path().join("cache.json"),
     );
     client.seed_cache(json!({
-        "deepseek": { "models": { "fixture-dev-model": {
+        "openai": { "models": { "gpt-4o-mini": {
             "tool_call": true, "attachment": false, "modalities": { "input": ["text"] }
         } } }
     }));
     assert_eq!(
-        lookup_in_models_dev(&client, "deepseek", "fixture-dev-model"),
+        lookup_with_client(&client, "openai", "gpt-4o-mini:free"),
         Some(cap(true, false))
     );
 }
