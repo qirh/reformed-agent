@@ -22,14 +22,8 @@ async fn run_autopilot_probe_command_with_timeout(
     max_tail: usize,
     timeout: Duration,
 ) -> serde_json::Value {
-    run_guarded_autopilot_probe_command(
-        command,
-        cwd,
-        max_tail,
-        timeout,
-        AUTOPILOT_PROBE_STREAM_MAX_BYTES,
-    )
-    .await
+    let shell = hermes_tools::tools::code_execution::host_bash;
+    run_autopilot_probe_with_shell(command, cwd, max_tail, timeout, shell).await
 }
 
 fn autopilot_native_section_from_report(
