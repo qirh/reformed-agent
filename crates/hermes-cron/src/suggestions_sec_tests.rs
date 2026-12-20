@@ -20,18 +20,49 @@ fn load_rejects_oversized_suggestions_file() {
 }
 
 #[test]
-fn load_accepts_a_store_of_exactly_the_limit() {
-    let (store, _dir) = temp_store();
-    std::fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
-    let mut raw = r#"{"suggestions":[]}"#.to_string();
+fn load_accepts_stores_well_under_and_at_the_limit() {
     let limit = usize::try_from(MAX_SUGGESTIONS_FILE_BYTES).expect("limit fits usize");
-    raw.push_str(&" ".repeat(limit - raw.len()));
-    std::fs::write(store.path(), raw).expect("write store");
+    for size in [1_500_000, limit] {
+        let (store, _dir) = temp_store();
+        std::fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
+        let mut raw = r#"{"suggestions":[]}"#.to_string();
+        raw.push_str(&" ".repeat(size - raw.len()));
+        std::fs::write(store.path(), raw).expect("write store");
 
-    let records = store
-        .load_suggestions()
-        .expect("a store at the limit loads");
-    assert!(records.is_empty());
+        let records = store
+            .load_suggestions()
+            .unwrap_or_else(|err| panic!("a {size}-byte store loads: {err}"));
+        assert!(records.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn secure_dir_and_secure_file_make_paths_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("folder");
+    std::fs::create_dir(&folder).expect("mkdir");
+    let file = dir.path().join("file.json");
+    std::fs::write(&file, "{}").expect("write");
+    let cases: [(
+        &std::path::Path,
+        u32,
+        u32,
+        fn(&std::path::Path) -> std::io::Result<()>,
+    ); 2] = [
+        (&folder, 0o755, 0o700, io::secure_dir),
+        (&file, 0o644, 0o600, io::secure_file),
+    ];
+    for (path, loose, expected, secure) in cases {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(loose)).expect("loosen");
+        secure(path).expect("secure");
+        let mode = std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, expected, "{}", path.display());
+    }
 }
 
 #[cfg(unix)]
