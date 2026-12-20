@@ -39,6 +39,7 @@ fn contextlattice_url_validation_rejects_bad_schemes_userinfo_and_aliases() {
         "http://127.0.0.1:8075\n",
         "http://127.0.0.1: 8075",
         "http://127.0.0.1\\x",
+        "http://cl.example.com\\v1",
         "127.0.0.1:8075",
         "ftp://127.0.0.1:8075",
         "file:///etc/passwd",
@@ -60,6 +61,7 @@ fn contextlattice_url_validation_rejects_bad_schemes_userinfo_and_aliases() {
         "http://0177.0.0.1:8075",
         "http://2130706433:8075",
         "http://127.1:8075",
+        "http://127.0.0.01:8075",
         "http://[::ffff:127.0.0.1]:8075",
         "http://[0:0:0:0:0:0:0:1]:8075",
         "http://localhost.:8075",
@@ -71,6 +73,10 @@ fn contextlattice_url_validation_rejects_bad_schemes_userinfo_and_aliases() {
             validate_contextlattice_base_url(raw).is_err(),
             "expected rejected url: {raw}"
         );
+    }
+    for raw in ["http://[]/", "http://[[::1]:8075"] {
+        let err = validate_contextlattice_base_url(raw).expect_err(raw);
+        assert!(err.contains("valid host"), "{raw}: {err}");
     }
 }
 
@@ -137,11 +143,13 @@ async fn contextlattice_preflight_enforces_one_mib_json_cap() {
 
 #[tokio::test]
 async fn contextlattice_preflight_covers_healthy_invalid_json_and_client_err() {
-    let health_ok = br#"{"ok":true,"telemetry":{"queueDepth":4}}"#;
+    // 4 KiB of trailing whitespace is far under the 1 MiB JSON cap.
+    let mut health_ok = br#"{"ok":true,"telemetry":{"queueDepth":4}}"#.to_vec();
+    health_ok.resize(health_ok.len() + 4096, b' ');
     let search_ok =
         br#"{"degraded":false,"retrieval_debug":{"route_owner_class":"rust"},"result_state":"hit"}"#;
     let responses = vec![
-        raw_http_body("200 OK", health_ok),
+        raw_http_body("200 OK", &health_ok),
         raw_http_body("200 OK", search_ok),
         raw_http_body("200 OK", b"bad"),
         raw_http_body("200 OK", b"bad"),
@@ -254,6 +262,22 @@ async fn autopilot_probe_reports_spawn_error_and_timeout() {
         .as_str()
         .expect("timeout stderr")
         .contains("timed out after"));
+
+    // A probe killed by a signal has no exit code and reports -1.
+    #[cfg(unix)]
+    {
+        let killed = run_autopilot_probe_command_with_timeout(
+            "kill -9 $$",
+            dir.path(),
+            100,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            (killed["exit_code"].as_i64(), killed["ok"].as_bool()),
+            (Some(-1), Some(false))
+        );
+    }
 }
 
 #[test]

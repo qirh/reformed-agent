@@ -19,6 +19,8 @@ fn minimal_skill_zip() -> Vec<u8> {
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     writer.start_file("bundle/SKILL.md", opts).expect("entry");
     std::io::Write::write_all(&mut writer, b"---\nname: demo\n---\nok\n").expect("write");
+    // 2 MiB of padding keeps the archive well under its 32 MiB cap.
+    std::io::Write::write_all(&mut writer, &vec![b'a'; 2 << 20]).expect("pad");
     writer.finish().expect("finish").into_inner()
 }
 
@@ -104,8 +106,9 @@ async fn bounded_http_reader_enforces_content_length_stream_and_error_caps() {
 #[tokio::test]
 async fn github_skill_entries_handles_raw_fallback_and_missing_skill() {
     let client = loopback_test_client();
+    // A 2 MiB skill file is well under the 4 MiB cap.
     let resps = vec![
-        raw_http_body("200 OK", b"skill"),
+        raw_http_body("200 OK", &vec![b's'; 2 << 20]),
         raw_http_body("404 Not Found", b"no"),
         raw_http_body("200 OK", b"note"),
         raw_http_body("200 OK", b"docs"),
@@ -202,10 +205,14 @@ async fn clawhub_enforces_detail_archive_bounds_and_retries() {
     );
     let det = br#"{"latestVersion":{"version":"1.0.0"}}"#;
     let zip_bytes = minimal_skill_zip();
+    // 4 KiB error bodies and 2 MiB manifests are well under their caps.
+    let gone = vec![b'g'; 4096];
+    let mut big_det = det.to_vec();
+    big_det.resize(2 << 20, b' ');
     let resps = vec![
-        raw_http_body("404 Not Found", b"gone"),
+        raw_http_body("404 Not Found", &gone),
         raw_http_body("200 OK", br#"{"latestVersion":{"version":" "}}"#),
-        raw_http_body("200 OK", det),
+        raw_http_body("200 OK", &big_det),
         raw_http_body("429 Too Many Requests", b""),
         raw_http_body("200 OK", &zip_bytes),
         raw_http_body("200 OK", det),
@@ -220,7 +227,8 @@ async fn clawhub_enforces_detail_archive_bounds_and_retries() {
     ];
     let (base, task) = spawn_raw_http_responses(resps).await;
     let run = |s, v| fetch_clawhub_skill_files_with_retry_delay(&client, &base, s, v, 1);
-    assert!(run("a", None).await.is_err());
+    let gone_err = run("a", None).await.expect_err("gone").to_string();
+    assert!(gone_err.contains(&"g".repeat(4096)), "{gone_err}");
     assert!(run("b", Some(" ")).await.is_err());
     assert_eq!(run("c", None).await.expect("ok").len(), 1);
     assert!(run("d", Some("1.0.0"))
@@ -258,6 +266,7 @@ async fn marketplace_and_skills_sh_enforce_bounds_and_selection() {
         raw_http_body("200 OK", mp),
         raw_http_body("200 OK", mp),
         raw_http_body("200 OK", mp),
+        raw_http_body("200 OK", mp),
         raw_http_body("503 Service Unavailable", b"off"),
         raw_http_declared_len("200 OK", big, b""),
         raw_http_body("200 OK", sh),
@@ -279,6 +288,12 @@ async fn marketplace_and_skills_sh_enforce_bounds_and_selection() {
         .expect_err("n")
         .to_string()
         .contains("Suggestions: none"));
+    // A request found only in the directory part still yields suggestions.
+    assert!(ask_mp("skills")
+        .await
+        .expect_err("dir")
+        .to_string()
+        .contains("skills/Robin, skills/robin-2"));
     let ask_sh = || fetch_skills_sh_search_results(&client, &base, "q", 5);
     assert!(ask_sh().await.is_err() && ask_sh().await.is_err());
     assert_eq!(ask_sh().await.expect("sh").skills.len(), 1);
@@ -305,6 +320,11 @@ fn bootstrap_parser_uses_cached_regex_and_validates_executables() {
         let msg = parse_bootstrap_command(cmd).expect_err(cmd).to_string();
         assert!(msg.contains(needle), "{cmd}: {msg}");
     }
+    let at_limit = format!("cargo {}", "a".repeat(2042));
+    assert_eq!(
+        parse_bootstrap_command(&at_limit).expect("2048").display,
+        at_limit
+    );
     assert_eq!(
         parse_bootstrap_command("scripts/a.sh --y")
             .expect("sh")

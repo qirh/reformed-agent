@@ -7,3 +7,7 @@ include!("skill_resolution/completions.rs");
 #[cfg(test)]
 #[path = "skill_resolution/http_bounds_tests.rs"]
 mod skill_resolution_sec_tests;
+
+#[cfg(all(test, unix))]
+#[path = "skill_resolution/bootstrap_exec_tests.rs"]
+mod skill_bootstrap_exec_tests;
