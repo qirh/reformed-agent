@@ -166,6 +166,19 @@ mod tests {
     }
 
     #[test]
+    fn an_observed_prompt_that_fills_the_transcript_keeps_every_message() {
+        let mut state = ready();
+        state.observe_prompt("r1", "hi");
+        state.observe_prompt("r2", "yo");
+        let kept: Vec<&str> = state
+            .transcript()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(kept, ["hi", "yo"]);
+    }
+
+    #[test]
     fn a_turn_finishing_during_resume_cannot_advance_past_an_unseen_reply() {
         let snapshot: SavedChat = serde_json::from_value(saved()).unwrap();
         assert!(snapshot.check_cursor("second", 7).is_err());

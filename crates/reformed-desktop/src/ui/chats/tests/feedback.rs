@@ -24,6 +24,25 @@ fn only_unconfirmed_branches_offer_a_retry() {
 }
 
 #[test]
+fn a_busy_chat_list_hides_saved_branch_notices() {
+    let mut state = AppState::default();
+    state.chats.busy = true;
+    state.chats.saved_branches.insert(
+        "child".into(),
+        SavedBranch {
+            parent: "original".into(),
+            number: 2,
+            instance: "instance".into(),
+        },
+    );
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui_state(|ui, state| replies::show_retries(ui, state, true), state);
+    h.run();
+    assert!(h.query_by_label("Open saved branch").is_none());
+}
+
+#[test]
 fn a_saved_copy_offers_open_and_dismiss_but_never_a_second_branch() {
     let mut state = AppState::default();
     state.chats.saved_branches.insert(
