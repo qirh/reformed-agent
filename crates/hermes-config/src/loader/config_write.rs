@@ -106,6 +106,8 @@ pub fn set_user_config_value(
             })?;
         }
         update.save(&root, changed)?;
+        // The change may be `display.language`.
+        crate::i18n::reset_language_cache(home_dir);
         result.config_path = Some(config_path);
         result.config_key = Some(key.to_string());
     }
@@ -525,7 +527,9 @@ pub fn dotenv_values_in(home: &Path) -> std::collections::BTreeMap<String, Strin
             return;
         };
         for (key, value) in dotenv_assignments(&contents) {
-            if fill_only && (values.contains_key(key) || std::env::var_os(key).is_some()) {
+            if fill_only
+                && (values.contains_key(key) || hermes_core::runtime_env::var_os(key).is_some())
+            {
                 continue;
             }
             values.insert(key.to_string(), strip_quotes(value.trim()).to_string());

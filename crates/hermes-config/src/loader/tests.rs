@@ -17,33 +17,31 @@ fn yaml_expansion_preserves_invalid_and_unclosed_references() {
 
 fn clear_terminal_env_bridge_vars() {
     for (_, env_key) in terminal_config_env_bridge_pairs() {
-        // SAFETY: tests serialize env mutation with ENV_LOCK.
-        unsafe { std::env::remove_var(env_key) };
+        remove_test_env(env_key);
     }
-    // SAFETY: tests serialize env mutation with ENV_LOCK.
-    unsafe { std::env::remove_var("TERMINAL_BACKEND") };
+    remove_test_env("TERMINAL_BACKEND");
 }
 
 fn clear_web_env_bridge_vars() {
     for (_, env_key) in web_config_env_bridge_pairs() {
-        // SAFETY: tests serialize env mutation with ENV_LOCK.
-        unsafe { std::env::remove_var(env_key) };
+        remove_test_env(env_key);
     }
 }
 
 fn clear_display_env_bridge_vars() {
     for (_, env_key) in display_config_env_bridge_pairs() {
-        // SAFETY: tests serialize env mutation with ENV_LOCK.
-        unsafe { std::env::remove_var(env_key) };
+        remove_test_env(env_key);
     }
 }
 
 fn remove_test_env(name: &str) {
+    hermes_core::runtime_env::clear_override(name);
     // SAFETY: tests serialize env mutation with ENV_LOCK.
     unsafe { std::env::remove_var(name) };
 }
 
 fn set_test_env(name: &str, value: impl AsRef<std::ffi::OsStr>) {
+    hermes_core::runtime_env::clear_override(name);
     // SAFETY: tests serialize env mutation with ENV_LOCK.
     unsafe { std::env::set_var(name, value) };
 }
@@ -1866,6 +1864,34 @@ fn loader_windows_handle_and_dacl_error_paths() {
     let mut dummy = 0u8;
     assert!(apply_non_null_dacl(&mut dummy, mark_called).is_ok());
     assert!(called.get());
+}
+
+#[test]
+fn complex_route_keys_do_not_disable_overlays_or_credential_redaction() {
+    let mut config: GatewayConfig = serde_yaml::from_str(
+        "model: sample:retained\nllm_providers:\n  sample:\n    api_key: made-up-overlay-fixture-704\ngateway:\n  profile_routes:\n    - ? [broken, key]\n      : value\n",
+    )
+    .unwrap();
+    let routes = config.gateway.profile_routes.clone();
+    config = merge_configs(&GatewayConfig::default(), &config);
+    assert_eq!(config.model.as_deref(), Some("sample:retained"));
+    assert_eq!(config.gateway.profile_routes, routes);
+    let overlay = serde_json::json!({"max_turns": 17, "gateway": {"standalone": true}});
+    apply_managed_config_overlay(&mut config, &overlay, &Default::default()).unwrap();
+    assert_eq!(config.max_turns, 17);
+    assert!(config.gateway.standalone);
+    assert_eq!(config.gateway.profile_routes, routes);
+    register_config_secrets(config_as_json(&config));
+    assert_eq!(
+        hermes_core::secret_values::mask("key made-up-overlay-fixture-704"),
+        "key ***"
+    );
+    let replace = serde_json::json!({"gateway": {"profile_routes": []}});
+    apply_managed_config_overlay(&mut config, &replace, &Default::default()).unwrap();
+    assert_eq!(
+        config.gateway.profile_routes,
+        Some(serde_yaml::Value::Sequence(vec![]))
+    );
 }
 
 #[test]

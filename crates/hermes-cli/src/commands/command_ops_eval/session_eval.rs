@@ -117,32 +117,32 @@ struct RepoReviewBudgetRuntime {
 
 impl RepoReviewBudgetRuntime {
     fn from_env() -> Self {
-        let repeat_threshold = std::env::var(REPO_REVIEW_BUDGET_ENV_REPEAT_THRESHOLD)
+        let repeat_threshold = hermes_core::runtime_env::var(REPO_REVIEW_BUDGET_ENV_REPEAT_THRESHOLD)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2)
             .clamp(1, 12);
-        let low_signal_threshold = std::env::var(REPO_REVIEW_BUDGET_ENV_LOW_SIGNAL_THRESHOLD)
+        let low_signal_threshold = hermes_core::runtime_env::var(REPO_REVIEW_BUDGET_ENV_LOW_SIGNAL_THRESHOLD)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2)
             .clamp(1, 12);
-        let keep_repeat = std::env::var(REPO_REVIEW_BUDGET_ENV_KEEP_REPEAT)
+        let keep_repeat = hermes_core::runtime_env::var(REPO_REVIEW_BUDGET_ENV_KEEP_REPEAT)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2)
             .clamp(1, 12);
-        let keep_low_signal = std::env::var(REPO_REVIEW_BUDGET_ENV_KEEP_LOW_SIGNAL)
+        let keep_low_signal = hermes_core::runtime_env::var(REPO_REVIEW_BUDGET_ENV_KEEP_LOW_SIGNAL)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(1)
             .clamp(1, 12);
-        let min_signal_score = std::env::var(REPO_REVIEW_BUDGET_ENV_MIN_SIGNAL_SCORE)
+        let min_signal_score = hermes_core::runtime_env::var(REPO_REVIEW_BUDGET_ENV_MIN_SIGNAL_SCORE)
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .unwrap_or(0.22)
             .clamp(0.0, 1.0);
-        let profile = std::env::var(REPO_REVIEW_BUDGET_ENV_PROFILE)
+        let profile = hermes_core::runtime_env::var(REPO_REVIEW_BUDGET_ENV_PROFILE)
             .ok()
             .as_deref()
             .and_then(RepoReviewBudgetProfile::parse)
@@ -166,24 +166,14 @@ fn apply_repo_review_budget_profile(profile: RepoReviewBudgetProfile) {
             RepoReviewBudgetProfile::Relaxed => (3usize, 3usize, 3usize, 2usize, 0.15f64),
             RepoReviewBudgetProfile::Off => (12usize, 12usize, 12usize, 12usize, 0.01f64),
         };
-    hermes_core::runtime_env::set(
-        REPO_REVIEW_BUDGET_ENV_REPEAT_THRESHOLD,
-        repeat_threshold.to_string(),
-    );
-    hermes_core::runtime_env::set(
-        REPO_REVIEW_BUDGET_ENV_LOW_SIGNAL_THRESHOLD,
-        low_signal_threshold.to_string(),
-    );
-    hermes_core::runtime_env::set(REPO_REVIEW_BUDGET_ENV_KEEP_REPEAT, keep_repeat.to_string());
-    hermes_core::runtime_env::set(
-        REPO_REVIEW_BUDGET_ENV_KEEP_LOW_SIGNAL,
-        keep_low_signal.to_string(),
-    );
-    hermes_core::runtime_env::set(
-        REPO_REVIEW_BUDGET_ENV_MIN_SIGNAL_SCORE,
-        format!("{:.3}", min_signal_score),
-    );
-    hermes_core::runtime_env::set(REPO_REVIEW_BUDGET_ENV_PROFILE, profile.as_str());
+    hermes_core::runtime_env::apply_batch([
+        (REPO_REVIEW_BUDGET_ENV_REPEAT_THRESHOLD, Some(repeat_threshold.to_string())),
+        (REPO_REVIEW_BUDGET_ENV_LOW_SIGNAL_THRESHOLD, Some(low_signal_threshold.to_string())),
+        (REPO_REVIEW_BUDGET_ENV_KEEP_REPEAT, Some(keep_repeat.to_string())),
+        (REPO_REVIEW_BUDGET_ENV_KEEP_LOW_SIGNAL, Some(keep_low_signal.to_string())),
+        (REPO_REVIEW_BUDGET_ENV_MIN_SIGNAL_SCORE, Some(format!("{min_signal_score:.3}"))),
+        (REPO_REVIEW_BUDGET_ENV_PROFILE, Some(profile.as_str().to_owned())),
+    ]);
 }
 
 fn latest_json_report(report_dir: &Path, prefix: &str) -> Option<PathBuf> {
@@ -681,6 +671,6 @@ fn tail_chars(input: &str, max_chars: usize) -> String {
     input.chars().skip(len.saturating_sub(max_chars)).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "session_eval_coverage_gen.rs"]
 mod coverage_gen_commands_command_ops_eval_session_eval;

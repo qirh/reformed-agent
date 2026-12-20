@@ -56,6 +56,10 @@ mod default_base_urls {
     pub const DEEPINFRA: &str = "https://api.deepinfra.com/v1/openai";
     pub const FIREWORKS: &str = "https://api.fireworks.ai/inference/v1";
     pub const UPSTAGE: &str = "https://api.upstage.ai/v1";
+    pub const COREWEAVE: &str = crate::provider_profiles::COREWEAVE_BASE_URL;
+    pub const TOGETHER: &str = crate::provider_profiles::TOGETHER_BASE_URL;
+    pub const REKA: &str = crate::provider_profiles::REKA_BASE_URL;
+    pub const BF16: &str = crate::provider_profiles::BF16_BASE_URL;
     pub const TENCENT_TOKENHUB: &str = "https://tokenhub.tencentmaas.com/v1";
 }
 
@@ -149,7 +153,7 @@ pub fn build_auxiliary_client_with_main_runtime(
         summary
             .skipped
             .push("openrouter (covered by main runtime)".into());
-    } else if let Ok(key) = std::env::var("OPENROUTER_API_KEY") {
+    } else if let Ok(key) = hermes_core::runtime_env::var("OPENROUTER_API_KEY") {
         if !key.trim().is_empty() {
             let provider: Arc<dyn LlmProvider> = Arc::new(
                 OpenRouterProvider::new(key.trim())
@@ -181,17 +185,17 @@ pub fn build_auxiliary_client_with_main_runtime(
         summary
             .skipped
             .push("custom (covered by main runtime)".into());
-    } else if let Some(key) = std::env::var("HERMES_OPENAI_API_KEY")
+    } else if let Some(key) = hermes_core::runtime_env::var("HERMES_OPENAI_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .or_else(|| hermes_core::runtime_env::var("OPENAI_API_KEY").ok())
     {
         if !key.trim().is_empty() {
-            let base_url = std::env::var("OPENAI_BASE_URL")
+            let base_url = hermes_core::runtime_env::var("OPENAI_BASE_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-            let model = std::env::var("OPENAI_AUXILIARY_MODEL")
+            let model = hermes_core::runtime_env::var("OPENAI_AUXILIARY_MODEL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_models::OPENAI.into());
@@ -213,7 +217,7 @@ pub fn build_auxiliary_client_with_main_runtime(
         summary
             .skipped
             .push("anthropic (covered by main runtime)".into());
-    } else if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+    } else if let Ok(key) = hermes_core::runtime_env::var("ANTHROPIC_API_KEY") {
         if !key.trim().is_empty() {
             let provider: Arc<dyn LlmProvider> =
                 Arc::new(AnthropicProvider::new(key.trim()).with_model(default_models::ANTHROPIC));
@@ -426,7 +430,7 @@ fn build_main_runtime_candidate(
             })
         }
         _ => {
-            let url = base_url.or_else(|| default_base_url(label).map(str::to_string))?;
+            let url = resolve_direct_main_base_url(label, base_url)?;
             Arc::new(direct_key_provider(label, url, api_key, model))
         }
     };
@@ -435,6 +439,12 @@ fn build_main_runtime_candidate(
         ProviderCandidate::new(source_for_label(label), model, provider)
             .with_supports_vision(main.supports_vision),
     )
+}
+
+fn resolve_direct_main_base_url(label: &str, base_url: Option<String>) -> Option<String> {
+    base_url
+        .or_else(|| provider_profiles::provider_base_url_from_env(label))
+        .or_else(|| default_base_url(label).map(str::to_string))
 }
 
 fn canonical_provider_label(provider: &str) -> String {
@@ -459,7 +469,9 @@ fn canonical_provider_label(provider: &str) -> String {
                 .to_string()
         }
         "openai-codex" | "codex" => "openai-codex".to_string(),
-        other => other.to_string(),
+        other => hermes_core::providers::provider_for_alias(other)
+            .unwrap_or(other)
+            .to_string(),
     }
 }
 
@@ -484,7 +496,7 @@ fn resolve_main_api_key(main: &AuxiliaryMainRuntime, label: &str) -> Option<Stri
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .and_then(|env_var| std::env::var(env_var).ok())
+                .and_then(|env_var| hermes_core::runtime_env::var(env_var).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
@@ -528,12 +540,16 @@ fn provider_api_key_from_env(label: &str) -> Option<String> {
         "deepinfra" => &["DEEPINFRA_API_KEY"],
         "fireworks" => &["FIREWORKS_API_KEY"],
         "upstage" => &["UPSTAGE_API_KEY"],
+        "coreweave" => &["COREWEAVE_API_KEY"],
+        "together" => &["TOGETHER_API_KEY"],
+        "reka" => &["REKA_API_KEY"],
+        "bf16" => &["BF16_API_KEY"],
         "arcee" => &["ARCEEAI_API_KEY", "ARCEE_API_KEY"],
         "ollama-cloud" => &["OLLAMA_API_KEY"],
         _ => &[],
     };
     env_vars.iter().find_map(|name| {
-        std::env::var(name)
+        hermes_core::runtime_env::var(name)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -563,12 +579,16 @@ fn default_base_url(label: &str) -> Option<&'static str> {
         "deepinfra" => Some(default_base_urls::DEEPINFRA),
         "fireworks" => Some(default_base_urls::FIREWORKS),
         "upstage" => Some(default_base_urls::UPSTAGE),
+        "coreweave" => Some(default_base_urls::COREWEAVE),
+        "together" => Some(default_base_urls::TOGETHER),
+        "reka" => Some(default_base_urls::REKA),
+        "bf16" => Some(default_base_urls::BF16),
         _ => None,
     }
 }
 
 fn kimi_base_url_from_env_or_key(api_key: &str) -> String {
-    std::env::var("KIMI_BASE_URL")
+    hermes_core::runtime_env::var("KIMI_BASE_URL")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -603,7 +623,7 @@ fn register_direct_key(
     }
 
     let owned;
-    let key = match std::env::var(env_var) {
+    let key = match hermes_core::runtime_env::var(env_var) {
         Ok(v) if !v.trim().is_empty() => {
             owned = v;
             owned.trim()
@@ -626,7 +646,7 @@ fn register_direct_key(
     summary.registered.push(label.to_string());
 }
 
-/// An OpenAI-compatible auxiliary provider. GMI and xAI keep their profile so
+/// An OpenAI-compatible auxiliary provider. GMI, xAI and Together keep their profile so
 /// auxiliary requests carry upstream's User-Agent, as main-model requests do;
 /// other profiles' request shaping stays off in the auxiliary chain.
 pub(crate) fn direct_key_provider(
@@ -637,7 +657,7 @@ pub(crate) fn direct_key_provider(
 ) -> GenericProvider {
     let provider = GenericProvider::new(base_url, api_key, model);
     match provider_profiles::canonical_provider_profile_id(label) {
-        Some(profile @ ("gmi" | "xai")) => provider.with_provider_profile(profile),
+        Some(profile @ ("gmi" | "xai" | "together")) => provider.with_provider_profile(profile),
         _ => provider,
     }
 }
@@ -658,7 +678,7 @@ fn register_kimi_direct_key(
     let Some(key) = ["KIMI_CODING_API_KEY", "KIMI_API_KEY", "MOONSHOT_API_KEY"]
         .iter()
         .find_map(|env_var| {
-            std::env::var(env_var)
+            hermes_core::runtime_env::var(env_var)
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
@@ -728,6 +748,59 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_plugin_providers_resolve_labels_endpoints_and_keys() {
+        for (provider, label, base_url) in [
+            (
+                "coreweave",
+                "coreweave",
+                "https://api.inference.wandb.ai/v1",
+            ),
+            ("together", "together", "https://api.together.ai/v1"),
+            ("together-ai", "together", "https://api.together.ai/v1"),
+            ("togetherai", "together", "https://api.together.ai/v1"),
+            ("reka", "reka", "https://api.reka.ai/v1"),
+            ("reka-ai", "reka", "https://api.reka.ai/v1"),
+            ("bf16", "bf16", "https://api.bf16.ai/v1"),
+            ("bf16.ai", "bf16", "https://api.bf16.ai/v1"),
+            ("bf16-ai", "bf16", "https://api.bf16.ai/v1"),
+        ] {
+            assert_eq!(canonical_provider_label(provider), label, "{provider}");
+            assert_eq!(default_base_url(label), Some(base_url), "{label}");
+        }
+        assert_eq!(
+            canonical_provider_label("fixture-provider"),
+            "fixture-provider"
+        );
+
+        // Read under the lock, assert after releasing it, so a failure
+        // cannot poison the lock for other tests.
+        let keys = [
+            ("coreweave", "COREWEAVE_API_KEY"),
+            ("together", "TOGETHER_API_KEY"),
+            ("reka", "REKA_API_KEY"),
+            ("bf16", "BF16_API_KEY"),
+        ];
+        let read = {
+            let _lock = crate::agent_loop::tests::env_test_lock();
+            let _guard = EnvGuard::clear();
+            keys.map(|(label, key)| {
+                let unset = provider_api_key_from_env(label);
+                std::env::set_var(key, " fixture-key ");
+                let overridden = {
+                    let _override = hermes_core::runtime_env::ScopedOverride::set(key, " runtime ");
+                    provider_api_key_from_env(label)
+                };
+                (unset, overridden, provider_api_key_from_env(label))
+            })
+        };
+        for ((label, _), (unset, overridden, set)) in keys.into_iter().zip(read) {
+            assert_eq!(unset, None, "{label}");
+            assert_eq!(overridden.as_deref(), Some("runtime"), "{label}");
+            assert_eq!(set.as_deref(), Some("fixture-key"), "{label}");
+        }
+    }
+
+    #[test]
     fn main_runtime_skips_incomplete_configuration_and_unknown_endpoint() {
         let mut builder = AuxiliaryClient::builder();
         let mut summary = AuxiliaryWiringSummary {
@@ -772,6 +845,11 @@ mod tests {
         "TOKENHUB_API_KEY",
         "DEEPINFRA_API_KEY",
         "FIREWORKS_API_KEY",
+        "COREWEAVE_API_KEY",
+        "TOGETHER_API_KEY",
+        "REKA_API_KEY",
+        "BF16_API_KEY",
+        "BF16_BASE_URL",
         "DEEPSEEK_API_KEY",
         "DASHSCOPE_API_KEY",
         "GITHUB_COPILOT_TOKEN",
@@ -1116,5 +1194,34 @@ mod tests {
             Some("sk-restore-me")
         );
         std::env::remove_var("DEEPSEEK_API_KEY");
+    }
+
+    #[test]
+    fn direct_main_runtime_respects_bf16_base_url_env_override() {
+        let _lock = crate::agent_loop::tests::env_test_lock();
+        let _guard = EnvGuard::clear();
+
+        assert_eq!(
+            resolve_direct_main_base_url("bf16", None).as_deref(),
+            Some("https://api.bf16.ai/v1")
+        );
+
+        std::env::set_var("BF16_BASE_URL", "  https://proxy.bf16.example/v1  ");
+        assert_eq!(
+            resolve_direct_main_base_url("bf16", None).as_deref(),
+            Some("https://proxy.bf16.example/v1")
+        );
+        assert_eq!(
+            resolve_direct_main_base_url("bf16", Some("https://explicit.example/v1".into()))
+                .as_deref(),
+            Some("https://explicit.example/v1")
+        );
+
+        std::env::set_var("BF16_API_KEY", "bf16-test-key");
+        let main = AuxiliaryMainRuntime::new("bf16", "bf16/auto:fast");
+        let candidate = build_main_runtime_candidate("bf16", "bf16/auto:fast", &main)
+            .expect("bf16 main candidate");
+        assert_eq!(candidate.source, AuxiliarySource::DirectKey("bf16".into()));
+        assert_eq!(candidate.default_model, "bf16/auto:fast");
     }
 }

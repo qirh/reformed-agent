@@ -56,6 +56,7 @@ fn derived_paths_and_explicit_home() {
 }
 
 fn restore_var(key: &str, value: Option<std::ffi::OsString>) {
+    hermes_core::runtime_env::clear_override(key);
     match value {
         Some(value) => std::env::set_var(key, value),
         None => std::env::remove_var(key),
@@ -63,7 +64,7 @@ fn restore_var(key: &str, value: Option<std::ffi::OsString>) {
 }
 
 /// Runs `body` with `HOME` set to a fresh folder and neither home variable set.
-fn with_clean_home(body: impl FnOnce(&Path)) {
+pub(super) fn with_clean_home(body: impl FnOnce(&Path)) {
     let _guard = crate::managed_gateway::test_lock::lock();
     let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
         "HOME",
@@ -115,7 +116,7 @@ fn an_unconfigured_default_needs_a_choice_until_a_profile_is_selected() {
 }
 
 /// Every path under `root`, without following links.
-fn tree(root: &Path) -> Vec<PathBuf> {
+pub(super) fn tree(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -247,7 +248,7 @@ fn the_home_is_selected_once_at_start_for_every_state() {
                 Ok(notice) => format!(
                     "{}{}{}",
                     hermes_home().strip_prefix(h).unwrap().display(),
-                    if std::env::var_os("HERMES_HOME").is_some() {
+                    if hermes_core::runtime_env::var_os("HERMES_HOME").is_some() {
                         " (HERMES_HOME set)"
                     } else {
                         ""
@@ -435,13 +436,14 @@ fn hermes_home_expands_tilde_and_variables() {
     std::env::set_var("REFORMED_AGENT_HOME", "~/profiles/ultra");
     normalize_hermes_home_env();
     assert_eq!(
-        std::env::var_os("HERMES_HOME").map(PathBuf::from),
+        hermes_core::runtime_env::var_os("HERMES_HOME").map(PathBuf::from),
         Some(user_home.join("profiles/work"))
     );
     assert_eq!(
-        std::env::var_os("REFORMED_AGENT_HOME").map(PathBuf::from),
+        hermes_core::runtime_env::var_os("REFORMED_AGENT_HOME").map(PathBuf::from),
         Some(user_home.join("profiles/ultra"))
     );
+    hermes_core::runtime_env::clear_override("HERMES_HOME");
     std::env::set_var("HERMES_HOME", "relative/home");
     normalize_hermes_home_env();
     assert_eq!(std::env::var("HERMES_HOME").unwrap(), "relative/home");
@@ -452,4 +454,28 @@ fn hermes_home_expands_tilde_and_variables() {
     std::env::remove_var(ROOT_VAR);
     restore_var("HERMES_HOME", original);
     restore_var("REFORMED_AGENT_HOME", original_ultra);
+}
+
+#[test]
+fn profile_names_are_one_lowercase_path_component() {
+    let longest = "a".repeat(64);
+    for name in ["work", "0", "a_b-c", "9lives", longest.as_str()] {
+        assert!(is_profile_name(name), "{name:?}");
+    }
+    let too_long = "a".repeat(65);
+    for name in [
+        "",
+        "Work",
+        "-work",
+        "_work",
+        "..",
+        ".hidden",
+        "a/b",
+        "a\\b",
+        "a.yaml",
+        "w o",
+        too_long.as_str(),
+    ] {
+        assert!(!is_profile_name(name), "{name:?}");
+    }
 }

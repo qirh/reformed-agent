@@ -1261,19 +1261,19 @@ fn sanitize_graph_node(raw: &str) -> String {
 }
 
 fn contextlattice_base_url_for_graph() -> String {
-    std::env::var("CONTEXTLATTICE_ORCHESTRATOR_URL")
+    hermes_core::runtime_env::var("CONTEXTLATTICE_ORCHESTRATOR_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("MEMMCP_ORCHESTRATOR_URL").ok())
+        .or_else(|| hermes_core::runtime_env::var("MEMMCP_ORCHESTRATOR_URL").ok())
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:8075".to_string())
 }
 
 fn contextlattice_api_key_for_graph() -> Option<String> {
-    std::env::var("CONTEXTLATTICE_API_KEY")
+    hermes_core::runtime_env::var("CONTEXTLATTICE_API_KEY")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("MEMMCP_API_KEY").ok())
+        .or_else(|| hermes_core::runtime_env::var("MEMMCP_API_KEY").ok())
         .filter(|v| !v.trim().is_empty())
 }
 
@@ -1435,6 +1435,6 @@ async fn contextlattice_embedding_diagnostics_lines_with_client<E: std::fmt::Dis
 
 include!("command_kanban_objective/graph_objective.rs");
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "command_kanban_objective_coverage_gen.rs"]
 mod coverage_gen_commands_command_kanban_objective;

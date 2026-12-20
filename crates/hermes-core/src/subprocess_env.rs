@@ -136,9 +136,7 @@ pub fn hermes_subprocess_env_with_passthrough(
         if is_passthrough_forbidden_key(&key) {
             continue;
         }
-        if let Ok(value) = std::env::var(&key) {
-            env.insert(key, value);
-        }
+        copy_runtime_key(&mut env, &key);
     }
     for (key, value) in std::env::vars_os() {
         let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
@@ -193,9 +191,11 @@ pub const SUBPROCESS_ENV_BLOCKLIST_EXACT: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "BF16_API_KEY",
     "BROWSERBASE_PROJECT_ID",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "COHERE_API_KEY",
+    "COREWEAVE_API_KEY",
     "DAYTONA_API_KEY",
     "DEEPINFRA_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -247,6 +247,7 @@ pub const SUBPROCESS_ENV_BLOCKLIST_EXACT: &[&str] = &[
     "OP_SERVICE_ACCOUNT_TOKEN",
     "OP_SESSION",
     "PERPLEXITY_API_KEY",
+    "REKA_API_KEY",
     "SIGNAL_ACCOUNT",
     "SIGNAL_ALLOWED_USERS",
     "SIGNAL_GROUP_ALLOWED_USERS",
@@ -325,7 +326,20 @@ pub fn normalize_subprocess_path(path: Option<&str>) -> String {
 }
 
 pub fn hermes_subprocess_env(inherit_credentials: bool) -> BTreeMap<String, String> {
-    hermes_subprocess_env_from(utf8_env_vars(), inherit_credentials)
+    let mut env = hermes_subprocess_env_from(utf8_env_vars(), inherit_credentials);
+    // A child must use the same profile selected at startup, even after home adoption.
+    copy_runtime_key(&mut env, "HERMES_HOME");
+    env
+}
+
+fn copy_runtime_key(env: &mut BTreeMap<String, String>, key: &str) {
+    #[cfg(windows)]
+    env.retain(|name, _| !env_key_eq(name, key));
+    if let Ok(value) = crate::runtime_env::var(key) {
+        env.insert(key.to_owned(), value);
+    } else {
+        env.remove(key);
+    }
 }
 
 /// The process environment's entries whose name and value are both UTF-8;

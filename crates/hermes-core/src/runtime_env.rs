@@ -65,9 +65,11 @@ fn normalize_key(key: &OsStr) -> OsString {
         for decoded in char::decode_utf16(key.encode_wide()) {
             match decoded {
                 Ok(ch) => {
-                    for upper in ch.to_uppercase() {
-                        wide.extend_from_slice(upper.encode_utf16(&mut buf));
-                    }
+                    // Windows compares names without multi-character case expansions.
+                    let mut upper = ch.to_uppercase();
+                    let first = upper.next().unwrap_or(ch);
+                    let folded = if upper.next().is_none() { first } else { ch };
+                    wide.extend_from_slice(folded.encode_utf16(&mut buf));
                 }
                 Err(unpaired) => wide.push(unpaired.unpaired_surrogate()),
             }
@@ -137,21 +139,25 @@ pub fn clear_override(key: impl AsRef<OsStr>) {
 /// Atomically sets `key` to `value` if it is currently absent or blank (whitespace-only).
 /// Returns `true` if the override was written.
 pub fn set_if_blank(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> bool {
-    let raw = key.as_ref();
+    set_default(key.as_ref(), value.as_ref(), true)
+}
+
+/// Sets a default only if the key is absent. An explicit empty value wins.
+pub fn set_if_absent(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> bool {
+    set_default(key.as_ref(), value.as_ref(), false)
+}
+
+fn set_default(raw: &OsStr, value: &OsStr, replace_blank: bool) -> bool {
     let norm = normalize_key(raw);
     let mut guard = store().write().unwrap_or_else(|e| e.into_inner());
     let current = match effective_entry(&guard, &norm) {
         Some(entry) => entry.clone(),
         None => std::env::var_os(raw),
     };
-    let is_blank = current
-        .as_deref()
-        .and_then(OsStr::to_str)
-        .is_none_or(|s| s.trim().is_empty());
-    if is_blank {
+    if current.is_none_or(|v| replace_blank && v.to_str().is_some_and(|s| s.trim().is_empty())) {
         guard.entry(norm).or_default().base = Some(OverrideEntry {
             version: next_version(),
-            value: Some(value.as_ref().to_os_string()),
+            value: Some(value.to_os_string()),
         });
         true
     } else {
@@ -159,10 +165,7 @@ pub fn set_if_blank(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> bool {
     }
 }
 
-/// Returns child-process environment deltas restricted strictly to `allowed_keys`.
-///
-/// Only keys explicitly named in `allowed_keys` that have an in-process override or tombstone
-/// are returned; secrets and unlisted keys are never forwarded.
+/// Snapshots only the overrides and tombstones explicitly listed by the caller.
 #[must_use]
 pub fn snapshot_for_child(allowed_keys: &[&str]) -> Vec<(OsString, Option<OsString>)> {
     let guard = store().read().unwrap_or_else(|e| e.into_inner());
@@ -176,27 +179,33 @@ pub fn snapshot_for_child(allowed_keys: &[&str]) -> Vec<(OsString, Option<OsStri
     out
 }
 
-/// Atomically applies a batch of overrides and tombstones under a single write lock,
-/// preventing concurrent readers from observing a half-switched profile.
+/// Publishes a batch of overrides and tombstones under one write lock.
 pub fn apply_batch<I, K, V>(updates: I)
 where
     I: IntoIterator<Item = (K, Option<V>)>,
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
+    // An iterator may read this store or panic. Finish evaluating it before any write.
+    let updates: Vec<_> = updates
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                normalize_key(key.as_ref()),
+                value.map(|v| v.as_ref().to_owned()),
+            )
+        })
+        .collect();
     let mut guard = store().write().unwrap_or_else(|e| e.into_inner());
-    for (key, value) in updates {
-        let norm = normalize_key(key.as_ref());
+    for (norm, value) in updates {
         guard.entry(norm).or_default().base = Some(OverrideEntry {
             version: next_version(),
-            value: value.map(|v| v.as_ref().to_os_string()),
+            value,
         });
     }
 }
 
-/// RAII guard that pushes an in-process override and removes its own entry when
-/// dropped, preserving both newer concurrent writes and remaining nested guards
-/// even under out-of-order drops.
+/// Removes only its own override on drop, preserving newer writes and other guards.
 pub struct ScopedOverride {
     norm_key: OsString,
     version: u64,
@@ -255,8 +264,13 @@ pub fn apply_to_command(cmd: &mut std::process::Command, allowed_keys: &[&str]) 
 /// secrets are never inherited).
 pub fn apply_allowlisted_to_command(cmd: &mut std::process::Command, allowed_keys: &[&str]) {
     cmd.env_clear();
+    let guard = store().read().unwrap_or_else(|e| e.into_inner());
     for &key in allowed_keys {
-        if let Some(val) = var_os(key) {
+        let norm = normalize_key(OsStr::new(key));
+        let current = effective_entry(&guard, &norm)
+            .cloned()
+            .unwrap_or_else(|| std::env::var_os(key));
+        if let Some(val) = current {
             cmd.env(key, val);
         }
     }
@@ -272,6 +286,10 @@ mod tests {
         clear_override(key);
         assert_eq!(var(key), Err(VarError::NotPresent));
         assert!(var_os(key).is_none());
+
+        assert!(set_if_absent(key, ""));
+        assert!(!set_if_absent(key, "replacement"));
+        assert_eq!(var(key).as_deref(), Ok(""));
 
         set(key, "alpha");
         assert_eq!(var(key).as_deref(), Ok("alpha"));
@@ -292,6 +310,31 @@ mod tests {
 
         clear_override(key);
         assert_eq!(var(key), Err(VarError::NotPresent));
+    }
+
+    #[test]
+    fn failed_batch_never_publishes_a_partial_profile() {
+        let key = "HERMES_RUNTIME_ENV_BATCH_INPUT";
+        let _guard = ScopedOverride::set(key, "previous");
+        let result = std::panic::catch_unwind(|| {
+            apply_batch([1, 2].into_iter().map(|i| {
+                assert_eq!(i, 1, "synthetic input failure");
+                (key, Some("partial"))
+            }));
+        });
+        assert!(result.is_err());
+        assert_eq!(var(key).as_deref(), Ok("previous"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_unicode_value_is_not_blank() {
+        use std::os::unix::ffi::OsStringExt;
+        let key = "HERMES_RUNTIME_ENV_OS_VALUE";
+        let value = OsString::from_vec(vec![0xff]);
+        let _guard = ScopedOverride::set(key, &value);
+        assert!(!set_if_blank(key, "replacement"));
+        assert_eq!(var_os(key), Some(value));
     }
 
     #[test]
@@ -353,18 +396,16 @@ mod tests {
         }
         assert!(var(key).is_ok());
 
-        let lock = RwLock::new(HashMap::<OsString, Option<OsString>>::new());
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut g = lock.write().unwrap();
-            g.insert(OsString::from("K"), Some(OsString::from("V")));
+        let before = var_os(key);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = store().write().unwrap();
             panic!("intentional poison");
-        }));
-        assert!(lock.is_poisoned());
-        let recovered = lock.read().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            recovered.get(OsStr::new("K")),
-            Some(&Some(OsString::from("V")))
-        );
+        });
+        assert!(store().is_poisoned());
+        assert_eq!(var_os(key), before);
+        set(key, "recovered");
+        assert_eq!(var(key).as_deref(), Ok("recovered"));
+        store().clear_poison();
         clear_override(key);
     }
 
@@ -443,6 +484,10 @@ mod tests {
         let k_a = OsString::from_wide(&[0xD800, b'a' as u16]);
         let k_b = OsString::from_wide(&[0xD801, b'a' as u16]);
         assert_ne!(normalize_key(&k_a), normalize_key(&k_b));
+        assert_ne!(
+            normalize_key(OsStr::new("ß")),
+            normalize_key(OsStr::new("SS"))
+        );
         assert_eq!(
             normalize_key(&OsString::from_wide(&[0xD800, 0x00E9])), // é
             normalize_key(&OsString::from_wide(&[0xD800, 0x00C9]))  // É

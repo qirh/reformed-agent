@@ -259,7 +259,7 @@ fn strip_cfg_test_blocks(text: &str) -> String {
 
 fn mutation_pattern() -> Regex {
     Regex::new(
-        r"(?s)(?:\b[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:set_var|remove_var)\s*\(|\buse\s+[^;]*\benv\s*::[^;]*\b(?:set_var|remove_var)\b)",
+        r"(?s)(?:\buse\s+[^;]*\benv\s*::[^;]*|\b[A-Za-z_][A-Za-z0-9_]*\s*::\s*)?\b(?:set_var|remove_var)\b",
     )
     .unwrap()
 }
@@ -345,4 +345,13 @@ pub fn aliased_prod() {
     assert!(hits.iter().any(|h| h.contains("same_line_after")));
     assert!(hits.iter().any(|h| h.contains("use std::env::{ set_var")));
     assert!(hits.iter().any(|h| h.contains("process_env::set_var")));
+    for source in [
+        "use std::env::*; fn change() { set_var(\"A\", \"B\"); }",
+        "fn change() { let remove = std::env::remove_var::<&str>; }",
+    ] {
+        assert_eq!(
+            find_mutations_in_source("sample.rs", source, &pattern).len(),
+            1
+        );
+    }
 }

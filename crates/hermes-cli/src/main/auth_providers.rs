@@ -327,6 +327,10 @@ fn provider_env_var(provider: &str) -> Option<&'static str> {
         "deepinfra" => Some("DEEPINFRA_API_KEY"),
         "fireworks" => Some("FIREWORKS_API_KEY"),
         "upstage" => Some("UPSTAGE_API_KEY"),
+        "coreweave" => Some("COREWEAVE_API_KEY"),
+        "together" => Some("TOGETHER_API_KEY"),
+        "reka" => Some("REKA_API_KEY"),
+        "bf16" => Some("BF16_API_KEY"),
         "deepseek" => Some("DEEPSEEK_API_KEY"),
         "huggingface" => Some("HF_TOKEN"),
         "gmi" => Some("GMI_API_KEY"),
@@ -592,6 +596,10 @@ async fn hydrate_provider_env_from_vault_for_cli_with_options(
         ("DEEPINFRA_API_KEY", "deepinfra"),
         ("FIREWORKS_API_KEY", "fireworks"),
         ("UPSTAGE_API_KEY", "upstage"),
+        ("COREWEAVE_API_KEY", "coreweave"),
+        ("TOGETHER_API_KEY", "together"),
+        ("REKA_API_KEY", "reka"),
+        ("BF16_API_KEY", "bf16"),
         ("DEEPSEEK_API_KEY", "deepseek"),
         ("HF_TOKEN", "huggingface"),
         ("KILOCODE_API_KEY", "kilocode"),
@@ -624,7 +632,7 @@ async fn hydrate_provider_env_from_vault_for_cli_with_options(
         if prefer_nous_runtime_credentials && provider == "nous" && nous_oauth_state_present {
             continue;
         }
-        let env_present = std::env::var(env_var).ok().filter(|v| !v.trim().is_empty());
+        let env_present = hermes_core::runtime_env::var(env_var).ok().filter(|v| !v.trim().is_empty());
         if let Some(current) = env_present {
             if provider_supports_oauth(provider) {
                 if let Some((_provider, secret)) = lookup_secret_from_vault(&store, provider).await
@@ -644,7 +652,7 @@ async fn hydrate_provider_env_from_vault_for_cli_with_options(
 }
 
 fn hydrate_vault_env_var(env_var: &str, store_path: &Path, provider: &str, secret: &str) {
-    let already_same = std::env::var(env_var)
+    let already_same = hermes_core::runtime_env::var(env_var)
         .ok()
         .is_some_and(|current| current.trim() == secret.trim());
     hermes_core::runtime_env::set(env_var, secret);
@@ -684,7 +692,7 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
+    hermes_core::runtime_env::var(name)
         .ok()
         .and_then(|v| non_empty_trimmed(Some(&v)))
 }
@@ -1355,7 +1363,7 @@ async fn weixin_qr_login_flow_with_timing(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "auth_providers_coverage_gen.rs"]
 mod coverage_gen_main_auth_providers;
 

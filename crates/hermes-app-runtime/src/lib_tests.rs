@@ -33,6 +33,7 @@ mod tests {
     impl Drop for EnvSnapshot {
         fn drop(&mut self) {
             for (key, value) in &self.vars {
+                hermes_core::runtime_env::clear_override(key);
                 match value {
                     Some(value) => std::env::set_var(key, value),
                     None => std::env::remove_var(key),
@@ -394,7 +395,9 @@ mod tests {
         cfg.agent.image_input_mode = Some("auto".to_string());
         assert!(build_agent_config(&cfg, model).extra_body.is_none());
         cfg.agent.image_input_mode = Some(" Native ".to_string());
-        let body = build_agent_config(&cfg, model).extra_body.expect("extra body");
+        let body = build_agent_config(&cfg, model)
+            .extra_body
+            .expect("extra body");
         assert_eq!(body["supports_vision"], true);
     }
 
@@ -619,19 +622,27 @@ mod tests {
         apply_cli_chat_runtime_env("nous:openai/gpt-5.5");
 
         assert_eq!(
-            std::env::var("HERMES_MODEL").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_MODEL")
+                .ok()
+                .as_deref(),
             Some("nous:openai/gpt-5.5")
         );
         assert_eq!(
-            std::env::var("HERMES_INFERENCE_MODEL").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_INFERENCE_MODEL")
+                .ok()
+                .as_deref(),
             Some("nous:openai/gpt-5.5")
         );
         assert_eq!(
-            std::env::var("HERMES_INFERENCE_PROVIDER").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_INFERENCE_PROVIDER")
+                .ok()
+                .as_deref(),
             Some("nous")
         );
         assert_eq!(
-            std::env::var("HERMES_TUI_PROVIDER").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_TUI_PROVIDER")
+                .ok()
+                .as_deref(),
             Some("nous")
         );
     }
@@ -653,11 +664,15 @@ mod tests {
         apply_cli_chat_runtime_env("custom-xuanji:deepseek-v4-pro");
 
         assert_eq!(
-            std::env::var("HERMES_TUI_PROVIDER").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_TUI_PROVIDER")
+                .ok()
+                .as_deref(),
             Some("custom-xuanji")
         );
         assert_eq!(
-            std::env::var("HERMES_INFERENCE_PROVIDER").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_INFERENCE_PROVIDER")
+                .ok()
+                .as_deref(),
             Some("custom-xuanji")
         );
     }
@@ -934,7 +949,9 @@ mod tests {
             &["openai:gpt-5.5".to_string()]
         );
         assert_eq!(
-            std::env::var("HERMES_INFERENCE_PROVIDER").ok().as_deref(),
+            hermes_core::runtime_env::var("HERMES_INFERENCE_PROVIDER")
+                .ok()
+                .as_deref(),
             Some("openai")
         );
     }
@@ -960,20 +977,32 @@ mod tests {
         let cheap = routing.cheap_model.expect("configured smart route");
         assert_eq!(cheap.provider.as_deref(), Some("fixture"));
         assert_eq!(cheap.model.as_deref(), Some("catalogue-small"));
-        assert_eq!(cheap.base_url.as_deref(), Some("https://fixture.example.test/v1"));
-        assert_eq!(cheap.api_key_env.as_deref(), Some("HERMES_TEST_ROUTING_TOKEN"));
+        assert_eq!(
+            cheap.base_url.as_deref(),
+            Some("https://fixture.example.test/v1")
+        );
+        assert_eq!(
+            cheap.api_key_env.as_deref(),
+            Some("HERMES_TEST_ROUTING_TOKEN")
+        );
     }
 
     #[test]
     fn runtime_provider_mode_and_service_tier_keep_compatible_request_shapes() {
-        assert_eq!(parse_provider_api_mode(" Bedrock-Converse "), Some(ApiMode::BedrockConverse));
+        assert_eq!(
+            parse_provider_api_mode(" Bedrock-Converse "),
+            Some(ApiMode::BedrockConverse)
+        );
         assert_eq!(parse_provider_api_mode("other"), None);
         let body = serde_json::json!(["legacy", true]);
         assert_eq!(
             merge_service_tier_extra_body(Some(body.clone()), Some("fast".into())),
             Some(serde_json::json!({"extra_body":["legacy", true],"service_tier":"priority"}))
         );
-        assert_eq!(merge_service_tier_extra_body(Some(body.clone()), Some("off".into())), Some(body));
+        assert_eq!(
+            merge_service_tier_extra_body(Some(body.clone()), Some("off".into())),
+            Some(body)
+        );
     }
 
     #[test]
@@ -994,7 +1023,8 @@ mod tests {
             default_cfg.extra_body,
             Some(serde_json::json!({"reasoning_effort": "low", "custom": true}))
         );
-        let overridden = build_agent_config_with_reasoning(&config, "openai:gpt-5.4", Some(" high "));
+        let overridden =
+            build_agent_config_with_reasoning(&config, "openai:gpt-5.4", Some(" high "));
         assert_eq!(
             overridden.extra_body,
             Some(serde_json::json!({"reasoning_effort": "high", "custom": true}))
@@ -1009,13 +1039,68 @@ mod tests {
     #[test]
     fn provider_override_keeps_model_slug() {
         let resolved = resolve_cli_chat_provider_model_with(
-            Some("original: catalogue/model"),
+            Some("openai: catalogue/model"),
             None,
             Some(" NEW "),
             |_| panic!("a qualified model requires no normalisation"),
         )
         .expect("resolve");
         assert_eq!(resolved, "new:catalogue/model");
+
+        let configured = resolve_cli_chat_provider_model_for_config_with(
+            Some("original: catalogue/model"),
+            None,
+            Some(" NEW "),
+            &["original"],
+            |_| panic!("a configured qualified model requires no normalisation"),
+        )
+        .expect("resolve configured");
+        assert_eq!(configured, "new:catalogue/model");
+    }
+
+    #[test]
+    fn resolve_cli_chat_provider_model_preserves_colon_bearing_bf16_models() {
+        let _lock = env_test_lock();
+        let _env = EnvSnapshot::capture(&["HERMES_INFERENCE_MODEL"]);
+        std::env::remove_var("HERMES_INFERENCE_MODEL");
+
+        for model in ["bf16/auto:fast", "bf16/auto:coding", "bf16/auto:reasoning"] {
+            let resolved = resolve_cli_chat_provider_model_with(
+                Some("openai:gpt-4o"),
+                Some(model),
+                Some("bf16"),
+                |_| panic!("explicit provider should not fall back to normalize"),
+            )
+            .expect("resolve bf16 router");
+            assert_eq!(resolved, format!("bf16:{model}"), "{model}");
+        }
+
+        let already_qualified = resolve_cli_chat_provider_model_with(
+            Some("openai:gpt-4o"),
+            Some("bf16:bf16/auto:fast"),
+            Some("bf16"),
+            |_| panic!("already qualified"),
+        )
+        .expect("resolve already qualified");
+        assert_eq!(already_qualified, "bf16:bf16/auto:fast");
+
+        let alias_qualified = resolve_cli_chat_provider_model_with(
+            Some("openai:gpt-4o"),
+            Some("bf16.ai:bf16/auto:fast"),
+            Some("bf16"),
+            |_| panic!("alias qualified"),
+        )
+        .expect("resolve alias qualified");
+        assert_eq!(alias_qualified, "bf16:bf16/auto:fast");
+
+        let bare_without_provider = resolve_cli_chat_provider_model_with(
+            Some("openai:gpt-4o"),
+            Some("bf16/auto:fast"),
+            None,
+            |m| Ok(format!("openai:{m}")),
+        )
+        .expect("normalize bare colon-bearing model");
+        assert_eq!(bare_without_provider, "openai:bf16/auto:fast");
     }
 
     #[test]
@@ -1034,9 +1119,15 @@ mod tests {
         std::env::set_var("HERMES_RUNTIME_CONTRADICTION_SELF_CHECK", "off");
 
         apply_cli_chat_runtime_env("  ");
-        assert_eq!(std::env::var("HERMES_MODEL").unwrap(), "fixture:original");
+        assert_eq!(
+            hermes_core::runtime_env::var("HERMES_MODEL").unwrap(),
+            "fixture:original"
+        );
         apply_cli_chat_runtime_env("bare-model");
-        assert_eq!(std::env::var("HERMES_MODEL").unwrap(), "bare-model");
+        assert_eq!(
+            hermes_core::runtime_env::var("HERMES_MODEL").unwrap(),
+            "bare-model"
+        );
         assert!(!runtime_contradiction_self_check_enabled());
         assert_eq!(preview_for_runtime_status(" \t\n", 30), "");
         assert_eq!(build_runtime_reformulation_message(" \n", None), None);
@@ -1048,27 +1139,55 @@ mod tests {
 
     #[test]
     fn empty_or_unrelated_model_catalogs_respect_resolution_contract() {
-        let entries = ["org/catalogue".to_string(), " ".to_string(), "catalogue".to_string()];
+        let entries = [
+            "org/catalogue".to_string(),
+            " ".to_string(),
+            "catalogue".to_string(),
+        ];
         assert_eq!(resolve_catalog_model_candidate("unknown", &[]), None);
-        assert_eq!(resolve_catalog_model_candidate(" ", &entries).as_deref(), Some("org/catalogue"));
+        assert_eq!(
+            resolve_catalog_model_candidate(" ", &entries).as_deref(),
+            Some("org/catalogue")
+        );
         assert!(rank_catalog_model_candidates("catalogue", &entries, 0).is_empty());
-        assert_eq!(rank_catalog_model_candidates(" ", &entries, 1), ["org/catalogue"]);
-        assert_eq!(rank_catalog_model_candidates("catalogue", &entries, 4), ["catalogue", "org/catalogue"]);
+        assert_eq!(
+            rank_catalog_model_candidates(" ", &entries, 1),
+            ["org/catalogue"]
+        );
+        assert_eq!(
+            rank_catalog_model_candidates("catalogue", &entries, 4),
+            ["catalogue", "org/catalogue"]
+        );
         assert!(rank_catalog_model_candidates("zzzzzz", &entries, 4).is_empty());
 
         let catalog = ["catalogue".to_string()];
-        for model in [":catalogue", "fixture:", "fixture:catalogue", "openai:codex:dynamic"] {
-            assert_eq!(query_mode_remediation_target_from_catalog(model, &catalog), None, "{model}");
+        for model in [
+            ":catalogue",
+            "fixture:",
+            "fixture:catalogue",
+            "openai:codex:dynamic",
+        ] {
+            assert_eq!(
+                query_mode_remediation_target_from_catalog(model, &catalog),
+                None,
+                "{model}"
+            );
         }
     }
 
     #[test]
     fn assistant_reply_ignores_non_assistant_messages_after_the_reply() {
         let result = AgentResult {
-            messages: vec![Message::assistant("last reply"), Message::user("next request")],
+            messages: vec![
+                Message::assistant("last reply"),
+                Message::user("next request"),
+            ],
             ..AgentResult::default()
         };
         assert_eq!(assistant_reply_from_result(&result), "last reply");
-        assert_eq!(assistant_reply_from_result(&AgentResult::default()), "(no assistant reply)");
+        assert_eq!(
+            assistant_reply_from_result(&AgentResult::default()),
+            "(no assistant reply)"
+        );
     }
 }

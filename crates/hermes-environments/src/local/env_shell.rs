@@ -379,7 +379,7 @@ fn parse_shell_init_list(value: &str) -> Vec<String> {
 }
 
 fn bool_env_or_default(name: &str, default: bool) -> bool {
-    let Some(value) = std::env::var(name).ok() else {
+    let Some(value) = hermes_core::runtime_env::var(name).ok() else {
         return default;
     };
     match value.trim().to_ascii_lowercase().as_str() {
@@ -390,12 +390,12 @@ fn bool_env_or_default(name: &str, default: bool) -> bool {
 }
 
 fn terminal_config_from_env() -> (Vec<String>, bool, TerminalHomeMode, Vec<String>) {
-    let explicit = std::env::var("TERMINAL_SHELL_INIT_FILES")
+    let explicit = hermes_core::runtime_env::var("TERMINAL_SHELL_INIT_FILES")
         .ok()
         .map(|v| parse_shell_init_list(&v))
         .unwrap_or_default();
     let auto_source_bashrc = bool_env_or_default("TERMINAL_AUTO_SOURCE_BASHRC", true);
-    let home_mode = std::env::var("TERMINAL_HOME_MODE")
+    let home_mode = hermes_core::runtime_env::var("TERMINAL_HOME_MODE")
         .ok()
         .and_then(|v| TerminalHomeMode::from_env_name(&v))
         .unwrap_or_default();
@@ -590,6 +590,12 @@ fn scrub_subprocess_env(cmd: &mut TokioCommand, configured_passthrough: &[String
             cmd.env_remove(&key);
         }
     }
+    let allowed: Vec<_> = passthrough
+        .iter()
+        .map(String::as_str)
+        .chain(["HERMES_HOME"])
+        .collect();
+    hermes_core::runtime_env::apply_to_command(cmd.as_std_mut(), &allowed);
     let forced_targets: Vec<String> = forced.iter().map(|(target, _)| target.clone()).collect();
     for (target, value) in forced {
         cmd.env(target, value);

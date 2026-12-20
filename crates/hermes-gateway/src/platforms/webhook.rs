@@ -1159,6 +1159,7 @@ fn log_webhook_accept_error(e: &std::io::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platforms::webhook_replay::replay_tempdir;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
@@ -1183,7 +1184,7 @@ mod tests {
     }
 
     fn make_adapter(mut config: WebhookConfig) -> (tempfile::TempDir, WebhookAdapter) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = replay_tempdir();
         config.replay_store_path = Some(dir.path().join("replay.sqlite3"));
         (dir, WebhookAdapter::new(config).with_clock(test_clock()))
     }
@@ -1562,7 +1563,7 @@ mod tests {
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let (_read, mut writer) = server.into_split();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = replay_tempdir();
         let ctx = RoutePayloadContext {
             config,
             outbound_queue: Arc::new(RwLock::new(VecDeque::new())),
@@ -1686,6 +1687,37 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
         assert!(adapter.drain_outbound().await.is_empty());
+    }
+
+    /// `gateway.multiplex_profiles` adds no `/p/<profile>/` prefix yet: with multiplexing off,
+    /// a validly signed request under `/p/`, `/p/default/` included, is an unknown path.
+    #[tokio::test]
+    async fn profile_prefix_paths_are_not_found_without_multiplexing() {
+        let config = config_with_route_secret("127.0.0.1", "route-fixture");
+        let (_dir, adapter) = make_adapter(config);
+        let (sender, mut received) = tokio::sync::mpsc::channel(1);
+        adapter.set_inbound_sender(sender).await;
+        let body = r#"{"chat_id":"fixture-chat","text":"hello"}"#;
+        for (idx, (path, secret)) in [
+            ("/p/default/webhook", "global-secret"),
+            ("/p/default/webhooks/open", "route-fixture"),
+            ("/p/default/webhook/open", "route-fixture"),
+            ("/p/work/webhooks/open", "route-fixture"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = signed_post_at(path, secret, TEST_NOW + idx as i64, body, "");
+            let reply = request_reply(&adapter, &request).await;
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{path}: {reply}");
+        }
+        let poll = "GET /p/default/webhook/outbound HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let reply = request_reply(&adapter, poll).await;
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        assert!(matches!(
+            received.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

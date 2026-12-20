@@ -62,6 +62,33 @@ fn a_variable_that_is_not_utf8_is_skipped_not_fatal() {
 }
 
 #[test]
+fn selected_home_and_allowlisted_overrides_reach_children() {
+    if std::env::var_os("REFORMED_TEST_CHILD").is_none() {
+        assert!(passes_in_child(
+            "subprocess_env::tests::selected_home_and_allowlisted_overrides_reach_children",
+            &[
+                ("HERMES_HOME".into(), "old-profile".into()),
+                ("REFORMED_TEST_REMOVED".into(), "stale".into()),
+            ],
+        ));
+        return;
+    }
+    crate::runtime_env::set("HERMES_HOME", "selected-profile");
+    crate::runtime_env::set("REFORMED_TEST_LISTED", "explicit");
+    crate::runtime_env::set("REFORMED_TEST_PRIVATE", "unlisted");
+    crate::runtime_env::remove("REFORMED_TEST_REMOVED");
+    let env = hermes_subprocess_env_with_passthrough(&BTreeSet::from([
+        "REFORMED_TEST_LISTED".into(),
+        "REFORMED_TEST_REMOVED".into(),
+    ]));
+    assert_eq!(env["HERMES_HOME"], "selected-profile");
+    assert_eq!(env["REFORMED_TEST_LISTED"], "explicit");
+    assert!(!env.contains_key("REFORMED_TEST_REMOVED"));
+    assert!(!env.contains_key("REFORMED_TEST_PRIVATE"));
+    assert_eq!(std::env::var("HERMES_HOME").as_deref(), Ok("old-profile"));
+}
+
+#[test]
 fn model_facing_force_overrides_cannot_restore_a_kanban_binding() {
     if std::env::var_os("REFORMED_TEST_CHILD").is_some() {
         let env = hermes_subprocess_env_with_passthrough(&BTreeSet::new());
@@ -287,12 +314,20 @@ fn direct_provider_keys_are_stripped_by_default() {
             ("DEEPINFRA_API_KEY", "di-test"),
             ("FIREWORKS_API_KEY", "fw-test"),
             ("UPSTAGE_API_KEY", "up-test"),
+            ("COREWEAVE_API_KEY", "cw-test"),
+            ("TOGETHER_API_KEY", "tg-test"),
+            ("REKA_API_KEY", "rk-test"),
+            ("BF16_API_KEY", "bf16-test"),
         ],
         false,
     );
     assert!(!env.contains_key("DEEPINFRA_API_KEY"));
     assert!(!env.contains_key("FIREWORKS_API_KEY"));
     assert!(!env.contains_key("UPSTAGE_API_KEY"));
+    assert!(!env.contains_key("COREWEAVE_API_KEY"));
+    assert!(!env.contains_key("TOGETHER_API_KEY"));
+    assert!(!env.contains_key("REKA_API_KEY"));
+    assert!(!env.contains_key("BF16_API_KEY"));
 }
 
 #[test]

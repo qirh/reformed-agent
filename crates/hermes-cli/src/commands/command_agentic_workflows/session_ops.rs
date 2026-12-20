@@ -715,7 +715,7 @@ async fn handle_gquota_command(app: &mut App, _args: &[&str]) -> Result<CommandR
     ];
     let mut present = Vec::new();
     for key in gemini_vars {
-        if std::env::var(key)
+        if hermes_core::runtime_env::var(key)
             .ok()
             .is_some_and(|v| !v.trim().is_empty())
         {
@@ -981,6 +981,6 @@ fn handle_mouse_command(app: &mut App, args: &[&str]) -> Result<CommandResult, A
 
 include!("session_ops/catalog_readiness_walkthrough.rs");
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "session_ops_coverage_gen.rs"]
 mod coverage_gen_commands_command_agentic_workflows_session_ops;

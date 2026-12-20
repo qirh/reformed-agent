@@ -60,7 +60,9 @@ const LOCAL_ONLY: i64 = 4031;
 pub(super) const METHODS: &[(&str, Handler)] = &[
     ("model.options", |r| {
         let include_unconfigured = flag(&r.params, "include_unconfigured");
+        let conn = r.conn.clone();
         local(r, OPTIONS_FAILED, move |chat| {
+            chat.catalog_watchers.subscribe(&conn);
             Ok(chat.model_options(include_unconfigured))
         })
     }),
@@ -352,7 +354,10 @@ impl Chat {
             return Ok(None);
         }
         let Some(key) = vars.iter().find_map(|var| keys.value(var)) else {
-            if vars.iter().any(|var| std::env::var_os(var).is_some()) {
+            if vars
+                .iter()
+                .any(|var| hermes_core::runtime_env::var_os(var).is_some())
+            {
                 return Err(format!(
                     "No API key for provider '{provider}': it was disconnected."
                 ));
@@ -558,6 +563,8 @@ impl Chat {
         self.keys.set(var, Some(key.to_string()));
         self.keys.saw_in_home_file([env_name_key(var)]);
         drop(_write);
+        self.catalog_watchers
+            .notify(self.replay_epoch(), "key_saved", Some(slug), None);
         Ok(json!({ "provider": self.save_reply_row(slug) }))
     }
 
@@ -592,6 +599,12 @@ impl Chat {
         if !cleared {
             return Err((NOTHING_SAVED, format!("no credentials found for {slug}")));
         }
+        self.catalog_watchers.notify(
+            self.replay_epoch(),
+            "provider_disconnected",
+            Some(slug),
+            None,
+        );
         Ok(json!({"slug": slug, "name": slug, "disconnected": true}))
     }
 
@@ -630,6 +643,10 @@ impl Chat {
             })
             .count();
         self.keys.saw_in_home_file(home_names.unwrap_or_default());
+        if changed > 0 {
+            self.catalog_watchers
+                .notify(self.replay_epoch(), "env_reloaded", None, Some(changed));
+        }
         changed
     }
 

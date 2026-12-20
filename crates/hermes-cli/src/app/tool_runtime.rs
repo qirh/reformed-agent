@@ -190,10 +190,12 @@ fn sync_runtime_model_env(config: &GatewayConfig, provider_model: &str) {
         return;
     }
     let (provider, _) = resolve_provider_and_model(config, model);
-    hermes_core::runtime_env::set("HERMES_MODEL", model);
-    hermes_core::runtime_env::set("HERMES_INFERENCE_MODEL", model);
-    hermes_core::runtime_env::set("HERMES_INFERENCE_PROVIDER", provider.as_str());
-    hermes_core::runtime_env::set("HERMES_TUI_PROVIDER", provider.as_str());
+    hermes_core::runtime_env::apply_batch([
+        ("HERMES_MODEL", Some(model)),
+        ("HERMES_INFERENCE_MODEL", Some(model)),
+        ("HERMES_INFERENCE_PROVIDER", Some(provider.as_str())),
+        ("HERMES_TUI_PROVIDER", Some(provider.as_str())),
+    ]);
 }
 
 fn default_mouse_enabled() -> bool {
@@ -312,6 +314,6 @@ pub fn build_provider(config: &GatewayConfig, model: &str) -> Arc<dyn LlmProvide
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "tool_runtime_coverage_gen.rs"]
 mod coverage_gen_app_tool_runtime;

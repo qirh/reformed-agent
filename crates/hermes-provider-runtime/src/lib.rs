@@ -498,7 +498,7 @@ fn provider_runtime_api_key_source(
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            if std::env::var(env_name)
+            if hermes_core::runtime_env::var(env_name)
                 .ok()
                 .is_some_and(|value| !value.trim().is_empty())
             {
@@ -1200,6 +1200,6 @@ pub(crate) fn finish_local_provider<P: LlmProvider + 'static>(
 
 include!("lib_tests.rs");
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "lib_coverage_gen.rs"]
 mod coverage_gen;

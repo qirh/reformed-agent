@@ -1849,6 +1849,6 @@ tools_config:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "runner_coverage_gen.rs"]
 mod coverage_gen;

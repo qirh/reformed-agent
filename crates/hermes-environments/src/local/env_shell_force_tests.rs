@@ -46,6 +46,30 @@ fn forceable_guard_blocks_onepassword_tier1_and_control_vars_while_keeping_tier2
     assert!(passthrough.contains("OP_SESSIONX"));
 }
 
+#[test]
+fn shell_gets_only_approved_runtime_overrides() {
+    use hermes_core::runtime_env::ScopedOverride;
+    let _listed = ScopedOverride::set("REFORMED_TEST_LISTED", "listed");
+    let _private = ScopedOverride::set("REFORMED_TEST_PRIVATE", "private");
+    let _blocked = ScopedOverride::set("OP_SESSION_test", "blocked");
+    let mut cmd = TokioCommand::new("true");
+    scrub_subprocess_env(
+        &mut cmd,
+        &["REFORMED_TEST_LISTED".into(), "OP_SESSION_test".into()],
+    );
+    let value = |name: &str| {
+        cmd.as_std()
+            .get_envs()
+            .find_map(|(key, value)| (key == name).then_some(value).flatten())
+    };
+    assert_eq!(
+        value("REFORMED_TEST_LISTED"),
+        Some(std::ffi::OsStr::new("listed"))
+    );
+    assert!(value("REFORMED_TEST_PRIVATE").is_none());
+    assert!(value("OP_SESSION_test").is_none());
+}
+
 fn assert_scrubbed_control_sentinels() {
     let mut cmd = TokioCommand::new("true");
     scrub_subprocess_env(

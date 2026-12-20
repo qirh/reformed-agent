@@ -139,14 +139,10 @@ const SYNC_CHILD_ENV_ALLOWLIST: &[&str] = &[
     "TEMP",
     "TMP",
     "TMPDIR",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
-    "GIT_SSH_COMMAND",
-    "SSH_AUTH_SOCK",
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "NO_PROXY",
@@ -159,6 +155,17 @@ const SYNC_CHILD_ENV_ALLOWLIST: &[&str] = &[
 fn sync_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     hermes_core::runtime_env::apply_allowlisted_to_command(&mut cmd, SYNC_CHILD_ENV_ALLOWLIST);
+    // The test and documentation commands do not need repository credentials.
+    let auth: &[&str] = match program {
+        "gh" => &["GH_TOKEN", "GITHUB_TOKEN"],
+        "git" => &["GIT_SSH_COMMAND", "SSH_AUTH_SOCK"],
+        _ => &[],
+    };
+    for key in auth {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd
 }
 

@@ -19,7 +19,7 @@ use crate::gateway_approval::GatewayApprovalBinding;
 const DEFAULT_FOREGROUND_MAX_TIMEOUT_SECS: u64 = 600;
 
 fn foreground_max_timeout_secs() -> u64 {
-    std::env::var("TERMINAL_MAX_FOREGROUND_TIMEOUT")
+    hermes_core::runtime_env::var("TERMINAL_MAX_FOREGROUND_TIMEOUT")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
@@ -27,7 +27,7 @@ fn foreground_max_timeout_secs() -> u64 {
 }
 
 fn non_local_terminal_cwd_from_env() -> Option<String> {
-    std::env::var("TERMINAL_ENV")
+    hermes_core::runtime_env::var("TERMINAL_ENV")
         .ok()
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty() && value != "local")?;
@@ -259,13 +259,7 @@ impl ToolHandler for TerminalHandler {
             let decision = self.approval.check_approval_with_authority(
                 command,
                 "local",
-                session_yolo
-                    || std::env::var("HERMES_YOLO_MODE").ok().is_some_and(|v| {
-                        matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "1" | "true" | "yes" | "on"
-                        )
-                    }),
+                crate::approval::local_yolo_requested(session_yolo, &authority),
                 std::env::var("SUDO_PASSWORD")
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false),
