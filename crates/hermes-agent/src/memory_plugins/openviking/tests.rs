@@ -884,12 +884,47 @@ fn viking_headers_rejects_invalid_header_values_without_panicking() {
         .contains("x-api-key"));
     assert!(viking_multipart_headers(&bad_key).is_err());
     assert!(!commit_openviking_session(&bad_account));
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for error in [
+        post_session(&bad_account, "messages", &json!({})).unwrap_err(),
+        upload_temp_file(&bad_account, file.path()).unwrap_err(),
+    ] {
+        assert!(error.contains("x-openviking-account"));
+        assert!(!error.contains(&bad_account.account));
+    }
 
     let plugin = OpenVikingMemoryPlugin::new();
     *plugin.state.lock().unwrap() = Some(bad_account);
+    assert!(plugin.prefetch("recall the draft", "session").is_empty());
     plugin.on_memory_write("add", "memory", "fact");
     let tool_out = plugin.handle_tool_call("viking_search", &json!({"query": "q"}));
     assert!(tool_out.contains("invalid OpenViking header"), "{tool_out}");
+}
+
+#[test]
+fn invalid_tenant_stops_initialisation_before_the_health_check() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = json!({
+        "enabled": true,
+        "endpoint": format!("http://{}", listener.local_addr().unwrap()),
+        "account": "invalid\naccount"
+    });
+    std::fs::write(home.path().join("openviking.json"), config.to_string()).unwrap();
+    let plugin = OpenVikingMemoryPlugin::new();
+    plugin.initialize_with_client("test", home.path().to_str().unwrap(), || {
+        Client::builder()
+            .timeout(StdDuration::from_millis(250))
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    assert!(plugin.state.lock().unwrap().is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
