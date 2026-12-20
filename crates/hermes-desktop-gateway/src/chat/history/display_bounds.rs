@@ -1,12 +1,10 @@
-//! Bounded display preparation and cursor paging for legacy `session.resume` history.
+//! Bounded display and cursor paging for `session.resume` history.
 //!
 //! Keeps resumed session frames within WebSocket budgets by:
-//! 1. Replacing oversized inline `data:image/<subtype>;base64,<payload>` URLs in both raw
-//!    text/Markdown and structured content blocks with compact descriptive placeholders.
-//! 2. Eliminating redundant `content` -> `text` duplication on legacy resume rows (every
-//!    verified legacy client reads `text`, and desktop history parsing falls back from
-//!    `content` to `text`).
-//! 3. Applying optional `limit` and `before` cursor slicing clamped to a bounded page size.
+//! 1. Replacing each oversized inline `data:image/<subtype>;base64,<payload>` URL in a saved
+//!    row's string `content` (raw text or Markdown) with a short notice, on both wires.
+//! 2. Paging the legacy reply with optional `limit` and `before`, a page holding at most
+//!    [`MAX_HISTORY_PAGE_SIZE`] messages. A request with neither gets every message.
 
 use std::borrow::Cow;
 use std::mem;
@@ -23,7 +21,6 @@ pub(super) const MAX_HISTORY_PAGE_SIZE: usize = 1000;
 const DATA_IMAGE_PREFIX: &str = "data:image/";
 const BASE64_MARKER: &str = ";base64,";
 const MAX_IMAGE_SUBTYPE_LEN: usize = 64;
-const MAX_JSON_DEPTH: usize = 16;
 
 /// Optional cursor paging request parsed from `session.resume` RPC parameters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +54,13 @@ struct InlineImageMatch<'a> {
 pub(super) fn parse_page_request(
     params: &Map<String, Value>,
 ) -> Result<HistoryPageRequest, RpcError> {
+    let limit = parse_optional_usize(params, "limit")?;
+    // An empty page would hand back its own cursor, so a client following it never ends.
+    if limit == Some(0) {
+        return Err((INVALID_PARAMS, "limit must be a positive integer".into()));
+    }
     Ok(HistoryPageRequest {
-        limit: parse_optional_usize(params, "limit")?,
+        limit,
         before: parse_optional_usize(params, "before")?,
     })
 }
@@ -79,32 +81,43 @@ fn parse_optional_usize(params: &Map<String, Value>, key: &str) -> Result<Option
     }
 }
 
-/// Slices chronological `rows` according to `request`, clamped to `max_page_size`.
-#[must_use]
+/// Slices chronological `rows` according to `request`, a page holding at most `max_page_size`
+/// messages. A request with neither `limit` nor `before` gets every row, as before paging
+/// existed; a `before` past the last row is refused, as it cannot come from this session.
 pub(super) fn paginate_history(
     mut rows: Vec<Value>,
     request: HistoryPageRequest,
     max_page_size: usize,
-) -> HistoryPage {
+) -> Result<HistoryPage, RpcError> {
     let total_messages = rows.len();
-    let page_limit = request.limit.unwrap_or(max_page_size).min(max_page_size);
-    let end = request
-        .before
-        .map_or(total_messages, |cursor| cursor.min(total_messages));
+    let end = request.before.unwrap_or(total_messages);
+    if end > total_messages {
+        return Err((
+            INVALID_PARAMS,
+            format!("before must be at most {total_messages}"),
+        ));
+    }
+    let page_limit = if request == HistoryPageRequest::default() {
+        total_messages
+    } else {
+        request.limit.unwrap_or(max_page_size).min(max_page_size)
+    };
     let start = end.saturating_sub(page_limit);
     let messages = rows.drain(start..end).collect();
     let has_more = start > 0;
-    HistoryPage {
+    Ok(HistoryPage {
         messages,
         total_messages,
         has_more,
         next_before: has_more.then_some(start),
-    }
+    })
 }
 
 /// Paginates and bounds a session's saved rows with default display limits.
-#[must_use]
-pub(super) fn build_resume_page(rows: Vec<Value>, request: HistoryPageRequest) -> HistoryPage {
+pub(super) fn build_resume_page(
+    rows: Vec<Value>,
+    request: HistoryPageRequest,
+) -> Result<HistoryPage, RpcError> {
     build_resume_page_with_limits(
         rows,
         request,
@@ -114,19 +127,18 @@ pub(super) fn build_resume_page(rows: Vec<Value>, request: HistoryPageRequest) -
 }
 
 /// Paginates `rows` first so only messages in the returned page incur display bounding.
-#[must_use]
 pub(super) fn build_resume_page_with_limits(
     rows: Vec<Value>,
     request: HistoryPageRequest,
     max_page_size: usize,
     max_inline_image_bytes: usize,
-) -> HistoryPage {
-    let mut page = paginate_history(rows, request, max_page_size);
+) -> Result<HistoryPage, RpcError> {
+    let mut page = paginate_history(rows, request, max_page_size)?;
     for row in &mut page.messages {
         let taken = mem::take(row);
         *row = prepare_resume_message(taken, max_inline_image_bytes);
     }
-    page
+    Ok(page)
 }
 
 /// Builds the JSON payload returned by legacy `session.resume`.
@@ -149,55 +161,22 @@ pub(super) fn build_resume_reply(id: &str, page: HistoryPage, info: Value, runni
     })
 }
 
-/// Bounds inline image payloads in `row` and moves string `content` to `text` without
-/// duplicating the body across both fields.
+/// Bounds inline images in a saved row's `content` and copies it to `text`, which the terminal
+/// UI reads (the desktop reads `content`).
 #[must_use]
 pub(super) fn prepare_resume_message(mut row: Value, max_inline_image_bytes: usize) -> Value {
-    let Some(map) = row.as_object_mut() else {
-        bound_content_value(&mut row, max_inline_image_bytes);
-        return row;
-    };
-    if let Some(mut content) = map.remove("content") {
-        bound_content_value(&mut content, max_inline_image_bytes);
-        let key = if content.is_string() {
-            "text"
-        } else {
-            "content"
-        };
-        map.insert(key.to_owned(), content);
-    } else if let Some(text) = map.get_mut("text") {
-        bound_content_value(text, max_inline_image_bytes);
-    }
+    bound_row_content(&mut row, max_inline_image_bytes);
+    row["text"] = row["content"].clone();
     row
 }
 
-/// Replaces oversized inline `data:image/...;base64,...` strings anywhere inside a JSON
-/// content value (raw text strings and structured content blocks such as `image_url.url`).
-pub(super) fn bound_content_value(value: &mut Value, max_inline_image_bytes: usize) {
-    bound_content_value_depth(value, max_inline_image_bytes, MAX_JSON_DEPTH);
-}
-
-fn bound_content_value_depth(value: &mut Value, max_inline_image_bytes: usize, depth: usize) {
-    if depth == 0 {
-        return;
-    }
-    match value {
-        Value::String(text) => {
-            if let Cow::Owned(bounded) = bound_inline_images_in_text(text, max_inline_image_bytes) {
-                *text = bounded;
-            }
+/// Replaces oversized inline `data:image/...;base64,...` URLs in `row`'s `content`, which
+/// `Chat::history` always writes as a string.
+pub(super) fn bound_row_content(row: &mut Value, max_inline_image_bytes: usize) {
+    if let Some(Value::String(text)) = row.get_mut("content") {
+        if let Cow::Owned(bounded) = bound_inline_images_in_text(text, max_inline_image_bytes) {
+            *text = bounded;
         }
-        Value::Array(items) => {
-            for item in items {
-                bound_content_value_depth(item, max_inline_image_bytes, depth - 1);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                bound_content_value_depth(item, max_inline_image_bytes, depth - 1);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -245,9 +224,7 @@ fn find_data_image_prefix(bytes: &[u8], from: usize) -> Option<usize> {
     let last_start = bytes.len().checked_sub(prefix.len())?;
     let mut idx = from;
     while idx <= last_start {
-        if bytes[idx].eq_ignore_ascii_case(&b'd')
-            && bytes[idx..idx + prefix.len()].eq_ignore_ascii_case(prefix)
-        {
+        if bytes[idx..idx + prefix.len()].eq_ignore_ascii_case(prefix) {
             return Some(idx);
         }
         idx += 1;

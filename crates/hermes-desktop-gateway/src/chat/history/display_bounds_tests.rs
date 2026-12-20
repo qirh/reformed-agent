@@ -7,7 +7,7 @@ use hermes_core::Message;
 use serde_json::{json, Map, Value};
 
 use super::display_bounds::{
-    bound_content_value, bound_inline_images_in_text, build_resume_page_with_limits,
+    bound_inline_images_in_text, build_resume_page, build_resume_page_with_limits,
     build_resume_reply, paginate_history, parse_page_request, prepare_resume_message,
     HistoryPageRequest, DEFAULT_MAX_INLINE_IMAGE_BYTES, MAX_HISTORY_PAGE_SIZE,
 };
@@ -139,42 +139,34 @@ fn markdown_span_edges_preserve_surrounding_syntax_and_utf8_boundaries() {
 }
 
 #[test]
-fn structured_image_url_blocks_and_deep_values_are_bounded_cleanly() {
-    let huge = fake_b64(5464);
-    let mut blocks = json!([
-        {"type": "text", "text": "Inspect this screenshot", "seq": 1, "ok": true, "meta": null},
-        {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{huge}")}},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,tiny"}},
-        {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}}
-    ]);
-    bound_content_value(&mut blocks, DEFAULT_MAX_INLINE_IMAGE_BYTES);
-    assert_eq!(blocks[0]["text"], "Inspect this screenshot");
+fn every_base64_and_subtype_byte_is_taken_into_the_replaced_image() {
+    // Each listed byte sits mid-payload or mid-subtype: one not taken would leave a tail.
+    for payload in ["AA+AA", "AA/AA", "AA-AA", "AA_AA", "AA=AA"] {
+        let text = format!("<data:image/png;base64,{payload}>");
+        assert_eq!(
+            bound_inline_images_in_text(&text, 4).as_ref(),
+            "<[inline image omitted: image/png, ~1 KiB]>",
+            "payload {payload}"
+        );
+    }
+    for subtype in ["vnd-a", "vnd.a", "svg+a", "vnd_a"] {
+        let text = format!("data:image/{subtype};base64,AAAAA");
+        assert_eq!(
+            bound_inline_images_in_text(&text, 4).as_ref(),
+            format!("[inline image omitted: image/{subtype}, ~1 KiB]"),
+        );
+    }
+    // The longest subtype taken, and a payload of padding only, still name a size.
+    let longest = "x".repeat(64);
+    let text = format!("data:image/{longest};base64,=====");
     assert_eq!(
-        blocks[1]["image_url"]["url"],
-        "[inline image omitted: image/jpeg, ~4 KiB]"
-    );
-    assert_eq!(blocks[2]["image_url"]["url"], "data:image/png;base64,tiny");
-    assert_eq!(blocks[3]["image_url"]["url"], "https://example.com/pic.png");
-
-    let mut deep = Value::String(format!("data:image/png;base64,{huge}"));
-    for _ in 0..20 {
-        deep = Value::Array(vec![deep]);
-    }
-    bound_content_value(&mut deep, DEFAULT_MAX_INLINE_IMAGE_BYTES);
-    let mut cursor = &deep;
-    for _ in 0..20 {
-        cursor = &cursor[0];
-    }
-    assert!(
-        cursor
-            .as_str()
-            .is_some_and(|s| s.starts_with("data:image/png;base64,")),
-        "leaf beyond max depth should remain untouched"
+        bound_inline_images_in_text(&text, 4).as_ref(),
+        format!("[inline image omitted: image/{longest}, ~1 KiB]"),
     );
 }
 
 #[test]
-fn prepare_resume_message_moves_string_content_to_text_without_duplication() {
+fn prepare_resume_message_bounds_content_and_copies_it_to_text() {
     let huge = fake_b64(5464);
     let row = json!({
         "id": 1,
@@ -183,54 +175,26 @@ fn prepare_resume_message_moves_string_content_to_text_without_duplication() {
         "content": format!("Look: ![s](data:image/png;base64,{huge})"),
     });
     let prepared = prepare_resume_message(row, DEFAULT_MAX_INLINE_IMAGE_BYTES);
-    assert!(
-        prepared.get("content").is_none(),
-        "string content must be moved to text without duplication"
-    );
-    assert_eq!(
-        prepared["text"],
-        "Look: [inline image omitted: image/png, ~4 KiB]"
-    );
+    let bounded = "Look: [inline image omitted: image/png, ~4 KiB]";
+    assert_eq!(prepared["content"], bounded);
+    assert_eq!(prepared["text"], bounded);
 }
 
 #[test]
-fn prepare_resume_message_bounds_structured_text_only_and_non_object_rows() {
-    let huge = fake_b64(5464);
-    let structured = json!({
-        "id": 2,
-        "role": "user",
-        "content": [
-            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{huge}")}}
-        ]
-    });
-    let prepared_struct = prepare_resume_message(structured, DEFAULT_MAX_INLINE_IMAGE_BYTES);
-    assert!(
-        prepared_struct.get("text").is_none(),
-        "structured content must not be duplicated into text"
-    );
-    assert_eq!(
-        prepared_struct["content"][0]["image_url"]["url"],
-        "[inline image omitted: image/png, ~4 KiB]"
-    );
+fn a_resume_without_paging_gets_every_row_and_a_cursor_alone_gets_one_page() {
+    let total = MAX_HISTORY_PAGE_SIZE + 1;
+    let all = build_resume_page(numbered_rows(total), HistoryPageRequest::default()).unwrap();
+    assert_eq!(all.messages.len(), total);
+    assert!(!all.has_more);
+    assert_eq!(all.messages[0]["text"], "msg-0");
 
-    let text_only = prepare_resume_message(
-        json!({"role": "assistant", "text": format!("data:image/png;base64,{huge}")}),
-        DEFAULT_MAX_INLINE_IMAGE_BYTES,
-    );
-    assert_eq!(
-        text_only["text"],
-        "[inline image omitted: image/png, ~4 KiB]"
-    );
-
-    let bare_string = prepare_resume_message(
-        Value::String(format!("data:image/png;base64,{huge}")),
-        DEFAULT_MAX_INLINE_IMAGE_BYTES,
-    );
-    assert_eq!(bare_string, "[inline image omitted: image/png, ~4 KiB]");
-    assert_eq!(
-        prepare_resume_message(json!({"role": "assistant"}), 64),
-        json!({"role": "assistant"})
-    );
+    let before_only = HistoryPageRequest {
+        limit: None,
+        before: Some(total),
+    };
+    let page = build_resume_page(numbered_rows(total), before_only).unwrap();
+    assert_eq!(page.messages.len(), MAX_HISTORY_PAGE_SIZE);
+    assert_eq!(page.next_before, Some(1));
 }
 
 #[test]
@@ -243,7 +207,8 @@ fn paginate_history_walks_pages_deterministically_to_history_start() {
             before: None,
         },
         MAX_HISTORY_PAGE_SIZE,
-    );
+    )
+    .unwrap();
     assert_eq!(p1.total_messages, 5);
     assert!(p1.has_more, "page 1 should have older history");
     assert_eq!(p1.next_before, Some(3));
@@ -257,7 +222,8 @@ fn paginate_history_walks_pages_deterministically_to_history_start() {
             before: p1.next_before,
         },
         MAX_HISTORY_PAGE_SIZE,
-    );
+    )
+    .unwrap();
     assert!(p2.has_more, "page 2 should have older history");
     assert_eq!(p2.next_before, Some(1));
     assert_eq!(p2.messages[0]["content"], "msg-1");
@@ -270,7 +236,8 @@ fn paginate_history_walks_pages_deterministically_to_history_start() {
             before: p2.next_before,
         },
         MAX_HISTORY_PAGE_SIZE,
-    );
+    )
+    .unwrap();
     assert!(!p3.has_more, "final page reaches start of history");
     assert_eq!(p3.next_before, None);
     assert_eq!(p3.messages.len(), 1);
@@ -278,43 +245,25 @@ fn paginate_history_walks_pages_deterministically_to_history_start() {
 }
 
 #[test]
-fn paginate_history_handles_zero_limit_and_out_of_range_before() {
+fn paginate_history_refuses_a_cursor_past_the_end_and_stops_at_zero() {
     let rows = numbered_rows(5);
-    let zero_limit = paginate_history(
-        rows.clone(),
-        HistoryPageRequest {
-            limit: Some(0),
-            before: None,
-        },
-        10,
-    );
-    assert!(
-        zero_limit.messages.is_empty(),
-        "limit=0 returns empty slice"
-    );
-    assert_eq!(zero_limit.total_messages, 5);
-    assert!(zero_limit.has_more, "limit=0 still reports older messages");
-    assert_eq!(zero_limit.next_before, Some(5));
+    let page = |before| {
+        paginate_history(
+            rows.clone(),
+            HistoryPageRequest {
+                limit: Some(2),
+                before: Some(before),
+            },
+            10,
+        )
+    };
+    let err = page(6).expect_err("a cursor past the last row is refused");
+    assert_eq!(err.0, INVALID_PARAMS);
+    let at_end = page(5).expect("a cursor at the last row is taken");
+    assert_eq!(at_end.messages[0]["content"], "msg-3");
+    assert_eq!(at_end.next_before, Some(3));
 
-    let out_of_range = paginate_history(
-        rows.clone(),
-        HistoryPageRequest {
-            limit: Some(2),
-            before: Some(999),
-        },
-        10,
-    );
-    assert_eq!(out_of_range.messages[0]["content"], "msg-3");
-    assert_eq!(out_of_range.next_before, Some(3));
-
-    let at_zero = paginate_history(
-        rows,
-        HistoryPageRequest {
-            limit: Some(2),
-            before: Some(0),
-        },
-        10,
-    );
+    let at_zero = page(0).expect("a cursor at the first row is taken");
     assert!(at_zero.messages.is_empty(), "before=0 has no older rows");
     assert!(!at_zero.has_more, "before=0 cannot have more history");
     assert_eq!(at_zero.next_before, None);
@@ -333,7 +282,8 @@ fn build_resume_page_clamps_limit_and_bounds_returned_slice() {
         },
         3,
         16,
-    );
+    )
+    .unwrap();
     assert_eq!(clamped.messages.len(), 3);
     assert_eq!(clamped.total_messages, 5);
     assert_eq!(clamped.messages[0]["text"], "msg-2");
@@ -356,14 +306,15 @@ fn parse_page_request_and_build_resume_reply_validate_params_and_status() {
         HistoryPageRequest::default()
     );
     assert_eq!(
-        parse_page_request(&json_params(json!({"limit": 0, "before": 12})))
+        parse_page_request(&json_params(json!({"limit": 1, "before": 12})))
             .expect("numeric paging params"),
         HistoryPageRequest {
-            limit: Some(0),
+            limit: Some(1),
             before: Some(12),
         }
     );
     for invalid in [
+        json!({"limit": 0}),
         json!({"limit": -1}),
         json!({"limit": "2"}),
         json!({"before": 1.5}),
@@ -375,7 +326,7 @@ fn parse_page_request_and_build_resume_reply_validate_params_and_status() {
 
     let idle = build_resume_reply(
         "s1",
-        paginate_history(Vec::new(), HistoryPageRequest::default(), 10),
+        paginate_history(Vec::new(), HistoryPageRequest::default(), 10).unwrap(),
         json!({}),
         false,
     );
@@ -385,7 +336,7 @@ fn parse_page_request_and_build_resume_reply_validate_params_and_status() {
 
     let working = build_resume_reply(
         "s1",
-        paginate_history(Vec::new(), HistoryPageRequest::default(), 10),
+        paginate_history(Vec::new(), HistoryPageRequest::default(), 10).unwrap(),
         json!({}),
         true,
     );
@@ -416,15 +367,13 @@ async fn resume_rpc_pages_and_bounds_inline_images_across_cold_and_live_calls() 
     assert_eq!(first["total_messages"], 4);
     assert_eq!(first["has_more"], true);
     assert_eq!(first["next_before"], 2);
-    assert!(first["messages"][0].get("content").is_none());
-    assert_eq!(
-        first["messages"][0]["text"],
-        "Look [inline image omitted: image/png, ~4 KiB]"
-    );
+    let bounded = "Look [inline image omitted: image/png, ~4 KiB]";
+    assert_eq!(first["messages"][0]["content"], bounded);
+    assert_eq!(first["messages"][0]["text"], bounded);
 
     let second = resume(Request {
-        chat,
-        conn,
+        chat: Arc::clone(&chat),
+        conn: conn.clone(),
         params: json_params(json!({"session_id": sid, "limit": 2, "before": 2})),
     })
     .await
@@ -432,6 +381,41 @@ async fn resume_rpc_pages_and_bounds_inline_images_across_cold_and_live_calls() 
     assert_eq!(second["has_more"], false);
     assert!(second["next_before"].is_null());
     assert_eq!(second["messages"][0]["text"], "turn-0");
+
+    let stale = resume(Request {
+        chat,
+        conn,
+        params: json_params(json!({"session_id": sid, "before": 5})),
+    })
+    .await
+    .expect_err("a cursor past the last message is refused");
+    assert_eq!(stale.0, INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn canonical_resume_snapshot_bounds_inline_images() {
+    let huge = fake_b64(5464);
+    let sid = "20261219_100001_c1d2e3";
+    let messages = [
+        Message::user(format!("Look ![shot](data:image/png;base64,{huge})")),
+        Message::assistant("data:image/png;base64,tiny"),
+    ];
+    let (_home, chat, _legacy) = setup_saved_chat(sid, &messages);
+    let (outbox, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = Conn::new(2, outbox, true);
+    let snapshot = chat
+        .call(&conn, "session.resume", json!({"session_id": sid}))
+        .await
+        .expect("canonical resume");
+    assert_eq!(snapshot["message_count"], 2);
+    assert_eq!(
+        snapshot["messages"][0]["content"],
+        "Look [inline image omitted: image/png, ~4 KiB]"
+    );
+    assert_eq!(
+        snapshot["messages"][1]["content"],
+        "data:image/png;base64,tiny"
+    );
 }
 
 #[tokio::test]
@@ -444,6 +428,7 @@ async fn resume_rpc_rejects_bad_params_empty_sessions_and_invalid_ids() {
     let cases = [
         (json!({}), SESSION_ID_REQUIRED),
         (json!({"session_id": sid, "limit": -5}), INVALID_PARAMS),
+        (json!({"session_id": sid, "limit": 0}), INVALID_PARAMS),
         (json!({"session_id": empty_sid}), RESUME_NOT_FOUND),
         (json!({"session_id": "../bad"}), RESUME_NOT_FOUND),
     ];

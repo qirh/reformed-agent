@@ -139,9 +139,15 @@ async fn resolve_resume_session(chat: &Arc<Chat>, id: &str) -> Result<Arc<LiveSe
     ))
 }
 
-/// Attaches the connection to a live session, or to one saved earlier, and answers with a
-/// bounded page of its saved messages (each carrying `text` without duplicating `content`,
-/// which both the terminal UI and desktop history parser read).
+/// Replaces each oversized inline image in a saved row's string `content` with a short notice,
+/// for the canonical wire's snapshot.
+pub(super) fn bound_inline_images(row: &mut Value) {
+    display_bounds::bound_row_content(row, display_bounds::DEFAULT_MAX_INLINE_IMAGE_BYTES);
+}
+
+/// Attaches the connection to a live session, or to one saved earlier, and answers with its
+/// saved messages (each with `text`, which the terminal UI reads, and `content`), oversized
+/// inline images replaced: all of them unless the client pages with `limit` or `before`.
 fn resume(req: Request) -> Reply {
     Box::pin(async move {
         let id = session_id(&req.params)?;
@@ -157,7 +163,7 @@ fn resume(req: Request) -> Reply {
         session.subscribe(req.conn.id, &req.conn.outbox);
         let rows = saved_rows(&req.chat, &id).await?;
         let ((running, _, _), _) = session.status(&id);
-        let page = display_bounds::build_resume_page(rows, page_request);
+        let page = display_bounds::build_resume_page(rows, page_request)?;
         Ok(display_bounds::build_resume_reply(
             &id,
             page,
