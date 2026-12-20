@@ -18,8 +18,8 @@ exclude_globs = [
 #   clamp_positive rejects.
 # - open_regular_file in the skill scan: O_NOFOLLOW and O_NONBLOCK share no
 #   bits, so `^` builds the same flags as `|`. The `&` mutant stays in the gate.
-# Hanging mutants: the mutated code loops without yielding, so the test run
-# never ends and cargo-mutants reports a timeout whatever the tests assert.
+# Hanging mutants: the mutated code never finishes, so cargo-mutants times out.
+# - retry_sqlite_busy: an unconditional guard retries permanent errors forever.
 # - SseEvents::next returning a constant event keeps every
 #   `while let Some(..) = events.next().await` reader spinning. The `None`
 #   mutant stays in the gate.
@@ -28,6 +28,7 @@ exclude_globs = [
 exclude_re = [
     "error_body_reset\\.rs:.*replace > with >= in positive_duration_until",
     "command_cli_chat_skills/scan\\.rs:.*replace \\| with \\^ in open_regular_file",
+    "webhook_replay\\.rs:.*replace match guard .* with true in retry_sqlite_busy",
     "sse_buffer\\.rs:.*replace SseEvents::next -> .* with Some\\(Ok\\(",
     "sse_buffer\\.rs:.*replace \\+ with \\* in SseBuffer::push$",
 ]
