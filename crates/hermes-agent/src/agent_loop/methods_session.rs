@@ -74,6 +74,22 @@ impl AgentLoop {
             .iter()
             .find(|tc| tc.id == result.tool_call_id)
             .map(|tc| {
+                // History stores the text and tool name, but no is_error bit.
+                // Keep an unlabelled failure distinguishable from a skill body.
+                if result.is_error
+                    && is_complete_skill_view(
+                        &tc.id,
+                        &tc.function.name,
+                        &tc.function.arguments,
+                        &result.content,
+                    )
+                {
+                    return Self::named_tool_result_message(
+                        &result.tool_call_id,
+                        &tc.function.name,
+                        format!("Error: {}", result.content),
+                    );
+                }
                 Self::named_tool_result_message(
                     &result.tool_call_id,
                     &tc.function.name,
@@ -212,11 +228,15 @@ impl AgentLoop {
         Ok(usd)
     }
 
-    fn settle_rejected_budget(&self, err: &AgentError) -> Result<(), AgentError> {
-        if matches!(
+    fn rejected_without_charge(err: &AgentError) -> bool {
+        matches!(
             err,
             AgentError::AuthFailed(_) | AgentError::RateLimited { .. } | AgentError::ContextTooLong
-        ) {
+        )
+    }
+
+    fn settle_rejected_budget(&self, err: &AgentError) -> Result<(), AgentError> {
+        if Self::rejected_without_charge(err) {
             self.charge_session_budget(0.0)?;
         }
         Ok(())
@@ -273,6 +293,7 @@ impl AgentLoop {
             session_budget_root: None,
             last_turn_meter: Arc::new(Mutex::new(None)),
             skill_index_cache: Arc::new(Mutex::new(hermes_skills::SkillIndexCache::default())),
+            compaction_refill_watch: Mutex::default(),
         }
     }
 
@@ -327,6 +348,7 @@ impl AgentLoop {
             session_budget_root: None,
             last_turn_meter: Arc::new(Mutex::new(None)),
             skill_index_cache: Arc::new(Mutex::new(hermes_skills::SkillIndexCache::default())),
+            compaction_refill_watch: Mutex::default(),
         }
     }
 
@@ -616,6 +638,8 @@ impl AgentLoop {
             session_budget_root: self.session_budget_root.clone(),
             last_turn_meter: Arc::new(Mutex::new(None)),
             skill_index_cache: Arc::new(Mutex::new(hermes_skills::SkillIndexCache::default())),
+            // The CLI narrows tools mid-conversation: keep any pause.
+            compaction_refill_watch: Mutex::new(self.refill_watch().clone()),
         }
     }
 }

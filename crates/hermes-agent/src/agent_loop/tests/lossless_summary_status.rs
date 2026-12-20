@@ -4,7 +4,10 @@ fn cold_history() -> Vec<Message> {
     let mut messages = Vec::new();
     for i in 0..20 {
         messages.push(Message::user(format!("question {i} {}", "x".repeat(3_000))));
-        messages.push(Message::assistant(format!("answer {i} {}", "y".repeat(3_000))));
+        messages.push(Message::assistant(format!(
+            "answer {i} {}",
+            "y".repeat(3_000)
+        )));
     }
     messages.push(Message::user("and now?"));
     messages
@@ -21,12 +24,16 @@ fn tool_history() -> Vec<Message> {
     ]
 }
 
-#[test]
-fn each_compaction_path_asks_for_one_model_summary_in_both_loops() {
+#[tokio::test(start_paused = true)]
+async fn each_compaction_path_asks_for_one_model_summary_in_both_loops() {
     for stream in [false, true] {
         for path in ["preflight", "cold", "tool"] {
             let session = format!("summary-path-{path}-{stream}");
-            let provider = SummaryScript::new(good_summary, (path == "tool").then_some("bulky"));
+            let provider = SummaryScript::with_summary_usage(
+                good_summary,
+                (path == "tool").then_some("bulky"),
+                Some(summary_usage(Some(0.125))),
+            );
             let mut config = summary_config(&session, true);
             config.prompt_caching.compact_when_cold = path == "cold";
             let mut registry = ToolRegistry::new();
@@ -39,19 +46,26 @@ fn each_compaction_path_asks_for_one_model_summary_in_both_loops() {
             let history = match path {
                 "preflight" => lossless_history(),
                 "cold" => {
-                    let cold = Instant::now()
-                        .checked_sub(Duration::from_secs(7_200))
-                        .expect("2 hours ago");
-                    tool_result_prune::record_cache_touch_at(&session, cold);
+                    tool_result_prune::record_cache_touch(&session);
+                    tokio::time::advance(Duration::from_secs(7_200)).await;
                     cold_history()
                 }
                 _ => tool_history(),
             };
-            run_in_loop(&agent, history, stream);
+            let result = run_summary_turn(&agent, history, stream).await;
 
             let label = format!("{path}, stream {stream}");
+            assert_eq!(result.session_cost_usd, Some(0.125), "{label}");
+            let meter = agent.last_turn_meter().unwrap();
+            assert_eq!(meter.input_tokens, 5_000, "{label}");
+            assert_eq!(meter.output_tokens, 500, "{label}");
+            assert_eq!(result.usage.unwrap(), summary_usage(Some(0.125)), "{label}");
             assert_eq!(context_archives(&home).len(), 1, "{label}: one compaction");
-            assert_eq!(provider.requests(true).len(), 1, "{label}: one summary request");
+            assert_eq!(
+                provider.requests(true).len(),
+                1,
+                "{label}: one summary request"
+            );
             let turns = provider.requests(false);
             let last = turns.last().expect("a turn");
             assert_eq!(
@@ -93,14 +107,15 @@ fn the_user_is_told_once_that_a_summary_is_being_written() {
         let session = format!("summary-status-{capped}");
         let config = AgentConfig {
             max_cost_usd: capped.then_some(1.0),
+            model: "unlisted-summary-model".into(),
             ..summary_config(&session, true)
         };
         let provider = SummaryScript::new(good_summary, None);
         let (agent, home) = summary_agent(config, ToolRegistry::new(), provider);
         let (agent, lines) = with_status_lines(agent);
-        let mut ctx = compacted_context(&session, &home);
-        block_on(agent.finish_lossless_compaction(&mut ctx));
-        block_on(agent.finish_lossless_compaction(&mut ctx));
+        let mut state = block_on(compacted_run(&agent, &home));
+        block_on(agent.finish_lossless_compaction(&mut state));
+        block_on(agent.finish_lossless_compaction(&mut state));
         assert_eq!(
             count_lines(&lines, WRITING_SUMMARY),
             usize::from(!capped),
@@ -116,11 +131,11 @@ async fn an_interrupt_abandons_the_summary_request_at_once() {
         ToolRegistry::new(),
         Arc::new(SilentSummariser::default()),
     );
-    let mut ctx = compacted_context("summary-interrupted", &home);
-    let before = ctx.get_messages().to_vec();
+    let mut state = compacted_run(&agent, &home).await;
+    let before = state.ctx.get_messages().to_vec();
     let started = tokio::time::Instant::now();
     {
-        let mut finish = std::pin::pin!(agent.finish_lossless_compaction(&mut ctx));
+        let mut finish = std::pin::pin!(agent.finish_lossless_compaction(&mut state));
         assert!(
             tokio::time::timeout(Duration::from_secs(10), finish.as_mut())
                 .await
@@ -133,7 +148,7 @@ async fn an_interrupt_abandons_the_summary_request_at_once() {
             .expect("abandoned at the interrupt");
     }
     assert!(started.elapsed() < Duration::from_secs(11));
-    assert_eq!(ctx.get_messages(), before.as_slice());
+    assert_eq!(state.ctx.get_messages(), before.as_slice());
 }
 
 const NOT_ARCHIVED: &str =
@@ -168,6 +183,11 @@ fn each_failed_archive_write_is_reported_once() {
             if fails {
                 assert_eq!(ctx.compressed_transcripts().len(), 0);
                 assert_eq!(ctx.get_messages(), msgs_before.as_slice());
+                assert!(!lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.starts_with("Compaction saved no space")));
             } else {
                 assert_eq!(ctx.compressed_transcripts().len(), k + 1);
             }

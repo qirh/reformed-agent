@@ -26,6 +26,10 @@ fn body_of(messages: &[Message]) -> String {
         .collect()
 }
 
+fn short_hash(body: &str) -> String {
+    hash_prefix(&Sha256::digest(body.as_bytes()))
+}
+
 /// Write `body` as a context archive of `session` stamped `stamp`, named as
 /// `write_archive` names one. Returns its ref.
 fn put_body(dir: &Path, session: &str, stamp: &str, body: &str) -> String {
@@ -439,8 +443,5 @@ fn from_reads_one_message_of_a_ref_and_stays_within_its_line() {
     let prefix = session_prefix(SESSION);
     fs::write(dir.join(format!("{prefix}{reference}")), "not valid json\n").unwrap();
     let corrupt = refusal(&dir, json!({"ref": reference, "offset": 0, "from": 0}));
-    assert!(
-        corrupt.contains("the archive has an unreadable line"),
-        "{corrupt}"
-    );
+    assert_eq!(corrupt, REFUSED);
 }

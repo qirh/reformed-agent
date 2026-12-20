@@ -126,7 +126,10 @@ pub(crate) fn accept(reply: &str, nonce: &str) -> Option<String> {
         .strip_prefix(&envelope_open(nonce))?
         .strip_suffix(ENVELOPE_CLOSE)?
         .trim();
-    (!body.is_empty()).then(|| body.to_string())
+    if body.is_empty() || body.contains("<context-summary") || body.contains(ENVELOPE_CLOSE) {
+        return None;
+    }
+    Some(body.to_string())
 }
 
 /// Put `body` in place of the text after the header line of the summary at

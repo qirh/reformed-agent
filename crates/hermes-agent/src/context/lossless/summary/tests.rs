@@ -85,6 +85,13 @@ fn only_one_envelope_with_the_nonce_and_a_body_is_accepted() {
         " \n\t ".to_string(),
         "A plain summary.".to_string(),
         wrap(&other, "Kept."),
+        wrap(&nonce, &wrap(&other, "nested")),
+        wrap(&nonce, "<context-summary nonce=\"other\">unterminated"),
+        format!(
+            "{}\nbetween\n{}",
+            wrap(&nonce, "first"),
+            wrap(&nonce, "second")
+        ),
         wrap(&nonce, " \n "),
         format!("<context-summary nonce=\"{nonce}\">\nNo closing tag."),
         format!("Before.\n{}", wrap(&nonce, "Kept.")),

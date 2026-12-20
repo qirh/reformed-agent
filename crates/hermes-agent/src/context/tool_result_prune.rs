@@ -304,10 +304,15 @@ pub fn prune_tool_results(
                 return None;
             }
             let call_id = m.tool_call_id.as_deref().unwrap_or("");
-            let (name, args) = calls
-                .get(call_id)
-                .copied()
-                .unwrap_or((m.name.as_deref().unwrap_or("tool"), ""));
+            let call = calls.get(call_id).copied();
+            // Only a known call's arguments can show the result is the skill
+            // itself rather than a `file_path` read.
+            if call.is_some_and(|(name, args)| {
+                crate::agent_loop::is_complete_skill_view(call_id, name, args, body)
+            }) {
+                return None;
+            }
+            let (name, args) = call.unwrap_or((m.name.as_deref().unwrap_or("tool"), ""));
             let chars = body.chars().count();
             let paging = if chars > PAGED_RESULT_CHARS {
                 "; read it in parts with offset and limit"
@@ -380,7 +385,7 @@ static LAST_REQUEST: LazyLock<Mutex<HashMap<String, Instant>>> =
 
 /// Record that `session_id` just used its prompt cache.
 pub fn record_cache_touch(session_id: &str) {
-    record_cache_touch_at(session_id, Instant::now());
+    record_cache_touch_at(session_id, tokio::time::Instant::now().into_std());
 }
 
 pub(crate) fn record_cache_touch_at(session_id: &str, at: Instant) {
@@ -437,23 +442,23 @@ pub fn cache_ttl_for_model(model: &str, ttl: hermes_config::PromptCacheTtl) -> D
     }
 }
 
-/// True when this process saw `session_id` use its cache more than `ttl` ago.
-/// An unknown clock is never cold: nothing acts on a guess.
-pub fn cache_expired(session_id: &str, ttl: Duration) -> bool {
+fn cache_age(session_id: &str) -> Option<Duration> {
     LAST_REQUEST
         .lock()
         .ok()
         .and_then(|clock| clock.get(session_id).copied())
-        .is_some_and(|at| at.elapsed() > ttl)
+        .map(|at| tokio::time::Instant::from_std(at).elapsed())
+}
+
+/// True when this process saw `session_id` use its cache more than `ttl` ago.
+/// An unknown clock is never cold: nothing acts on a guess.
+pub fn cache_expired(session_id: &str, ttl: Duration) -> bool {
+    cache_age(session_id).is_some_and(|age| age > ttl)
 }
 
 /// Remaining provider prompt-cache TTL for `session_id`, or `None` when unknown.
 pub fn cache_remaining_ttl(session_id: &str, ttl: Duration) -> Option<Duration> {
-    LAST_REQUEST
-        .lock()
-        .ok()
-        .and_then(|clock| clock.get(session_id).copied())
-        .map(|at| ttl.saturating_sub(at.elapsed()))
+    cache_age(session_id).map(|age| ttl.saturating_sub(age))
 }
 
 /// True when `session_id` has a known warm cache whose remaining TTL is at or below `lead_time`

@@ -198,6 +198,7 @@ fn gateway_config(
         prompt: Default::default(),
         prompt_caching: Default::default(),
         context: Default::default(),
+        gateway: Default::default(),
         home_dir: None,
     }
 }

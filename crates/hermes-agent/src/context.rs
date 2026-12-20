@@ -15,6 +15,7 @@ use hermes_core::{BudgetConfig, Message, MessageRole};
 
 pub mod cache_keep_alive;
 pub(crate) mod lossless;
+pub mod refill_watch;
 pub mod tool_result_prune;
 
 /// Number of recent messages to preserve during compression.

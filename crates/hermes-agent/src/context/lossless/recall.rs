@@ -7,14 +7,14 @@
 //! returns is history, not instructions.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use hermes_core::{JsonSchema, Message, ToolError, ToolResult, ToolSchema};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::ARCHIVE_TOOL_NAME;
+use super::{hash_prefix, ARCHIVE_TOOL_NAME};
 use crate::context::tool_result_prune::{is_archive, session_prefix};
 
 /// The tool's name.
@@ -27,7 +27,7 @@ const MESSAGE_MAX_CHARS: usize = 8_000;
 const RESULT_MAX_CHARS: usize = 40_000;
 const HITS_MAX: usize = 20;
 const EXCERPT_CHARS: usize = 300;
-/// A call reads at most this many bytes of archives.
+/// A search covers at most this many bytes of archive content.
 const SCAN_MAX_BYTES: u64 = 20_000_000;
 
 /// The tool's schema, offered only in lossless mode.
@@ -136,9 +136,7 @@ fn run(arguments: &str, session_id: &str, dir: &Path) -> Result<String, ToolErro
         (Some(Value::String(reference)), None, Some(from)) => {
             raw(reference, offset, from, session_id, dir)
         }
-        (None, Some(Value::String(query)), None) => {
-            Ok(search(query, session_id, dir, SCAN_MAX_BYTES))
-        }
+        (None, Some(Value::String(query)), None) => search(query, session_id, dir, SCAN_MAX_BYTES),
         _ => Err(ToolError::InvalidParams(
             "give exactly one of ref or query, as a string; from goes only with ref".into(),
         )),
@@ -161,99 +159,72 @@ fn archive_hash(reference: &str) -> Option<&str> {
     (stamp_ok && hash_ok && n.is_none_or(|n| digits(n.as_bytes()))).then_some(hash)
 }
 
-/// The short hash `write_archive` puts in a context archive's name: its body
-/// is also its call id.
-fn short_hash(body: &str) -> String {
-    Sha256::digest(body.as_bytes())
-        .iter()
-        .take(4)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+struct Archive<'a> {
+    file: fs::File,
+    size: u64,
+    hash: &'a str,
 }
 
-/// The messages in context archive `reference` of `session_id`, and its
-/// text, one message a line. `Ok(None)` leaves a file larger than `budget`
-/// unread; a file read takes its size from `budget`, even when refused.
-fn load(
-    reference: &str,
-    session_id: &str,
-    dir: &Path,
-    budget: &mut u64,
-) -> Result<Option<(Vec<Message>, String)>, ToolError> {
-    let refused =
-        || ToolError::InvalidParams("ref is not a context archive of this session".into());
-    let unreadable = |e: &dyn std::fmt::Display| {
-        ToolError::ExecutionFailed(format!("could not read the archive: {e}"))
-    };
-    let hash = archive_hash(reference).ok_or_else(refused)?;
-    let path = dir.join(format!("{}{reference}", session_prefix(session_id)));
-    if !path.to_str().is_some_and(is_archive) {
-        return Err(refused());
-    }
-    if fs::metadata(&path).map_err(|e| unreadable(&e))?.len() > *budget {
-        return Ok(None);
-    }
-    let bytes = fs::read(&path).map_err(|e| unreadable(&e))?;
-    *budget = budget.saturating_sub(bytes.len() as u64);
-    let body = String::from_utf8(bytes).map_err(|e| unreadable(&e))?;
-    // A tool-result archive of a tool named `context` has the same form of name.
-    if short_hash(&body) != hash {
-        return Err(refused());
-    }
-    let messages = body
-        .lines()
-        .map(serde_json::from_str::<Message>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            ToolError::ExecutionFailed(format!("the archive has an unreadable line: {e}"))
-        })?;
-    Ok(Some((messages, body)))
+fn refused() -> ToolError {
+    ToolError::InvalidParams("ref is not a context archive of this session".into())
 }
 
-/// Stream archive `reference` of `session_id` line by line without loading
-/// the whole file into memory, verifying its content hash on completion.
-fn stream_archive(
-    reference: &str,
-    session_id: &str,
-    dir: &Path,
-    mut on_line: impl FnMut(usize, &str) -> Result<(), ToolError>,
-) -> Result<usize, ToolError> {
-    let refused =
-        || ToolError::InvalidParams("ref is not a context archive of this session".into());
-    let unreadable = |e: &dyn std::fmt::Display| {
-        ToolError::ExecutionFailed(format!("could not read the archive: {e}"))
-    };
-    let hash = archive_hash(reference).ok_or_else(refused)?;
-    let path = dir.join(format!("{}{reference}", session_prefix(session_id)));
-    if !path.to_str().is_some_and(is_archive) {
-        return Err(refused());
-    }
-    let file = fs::File::open(&path).map_err(|e| unreadable(&e))?;
-    let mut reader = BufReader::new(file);
-    let mut hasher = Sha256::new();
-    let mut buf = String::new();
-    let mut idx = 0usize;
-    loop {
-        buf.clear();
-        let n = reader.read_line(&mut buf).map_err(|e| unreadable(&e))?;
-        if n == 0 {
-            break;
+fn unreadable(err: std::io::Error) -> ToolError {
+    ToolError::ExecutionFailed(format!("could not read the archive: {err}"))
+}
+
+impl<'a> Archive<'a> {
+    fn open(reference: &'a str, session_id: &str, dir: &Path) -> Result<Self, ToolError> {
+        let hash = archive_hash(reference).ok_or_else(refused)?;
+        let path = dir.join(format!("{}{reference}", session_prefix(session_id)));
+        if !path.to_str().is_some_and(is_archive) {
+            return Err(refused());
         }
-        hasher.update(buf.as_bytes());
-        let line = buf.trim_end_matches(['\r', '\n']);
-        on_line(idx, line)?;
-        idx += 1;
+        let file = fs::File::open(path).map_err(unreadable)?;
+        let size = file.metadata().map_err(unreadable)?.len();
+        Ok(Self { file, size, hash })
     }
-    let digest: String = hasher
-        .finalize()
-        .iter()
-        .take(4)
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if digest != hash {
-        return Err(refused());
+
+    /// Verify raw bytes before decoding anything. A tool named `context` can
+    /// leave a similarly named archive whose hash covers its call ID instead.
+    fn stream(mut self, mut visit: impl FnMut(usize, &str, Message)) -> Result<usize, ToolError> {
+        let mut hasher = Sha256::new();
+        let read = std::io::copy(&mut self.file.by_ref().take(self.size), &mut hasher)
+            .map_err(unreadable)?;
+        let digest = hasher.finalize();
+        if read != self.size
+            || hash_prefix(&digest) != self.hash
+            || self.file.metadata().map_err(unreadable)?.len() != self.size
+        {
+            return Err(refused());
+        }
+        self.file.rewind().map_err(unreadable)?;
+        let mut reader = BufReader::new(self.file.by_ref().take(self.size));
+        let mut parsed = Sha256::new();
+        let mut buf = String::new();
+        let mut idx = 0;
+        loop {
+            buf.clear();
+            if reader.read_line(&mut buf).map_err(unreadable)? == 0 {
+                break;
+            }
+            parsed.update(buf.as_bytes());
+            let line = buf.trim_end_matches(['\r', '\n']);
+            let message = serde_json::from_str(line).map_err(|e| {
+                ToolError::ExecutionFailed(format!("the archive has an unreadable line: {e}"))
+            })?;
+            visit(idx, line, message);
+            idx += 1;
+        }
+        // A writer could change the same open file between passes. Callers
+        // discard the whole page or this archive's hits on any failure.
+        if parsed.finalize() != digest
+            || self.file.metadata().map_err(unreadable)?.len() != self.size
+        {
+            return Err(refused());
+        }
+        Ok(idx)
     }
-    Ok(idx)
 }
 
 /// Up to [`MESSAGE_MAX_CHARS`] characters of message `i`'s JSON line in
@@ -266,25 +237,25 @@ fn raw(
     session_id: &str,
     dir: &Path,
 ) -> Result<String, ToolError> {
-    let mut target: Option<String> = None;
-    stream_archive(reference, session_id, dir, |idx, line| {
-        let _: Message = serde_json::from_str(line).map_err(|e| {
-            ToolError::ExecutionFailed(format!("the archive has an unreadable line: {e}"))
-        })?;
+    let mut target = None;
+    Archive::open(reference, session_id, dir)?.stream(|idx, line, _| {
         if idx == i {
-            target = Some(line.to_string());
+            target = Some((
+                line.chars().count(),
+                line.chars()
+                    .skip(from)
+                    .take(MESSAGE_MAX_CHARS)
+                    .collect::<String>(),
+            ));
         }
-        Ok(())
     })?;
-    let line = target
+    let (line_chars, slice) = target
         .ok_or_else(|| ToolError::InvalidParams(format!("offset {i} is past the last message")))?;
-    let line_chars = line.chars().count();
     if from >= line_chars {
         return Err(ToolError::InvalidParams(format!(
             "from {from} is past the end of message {i} ({line_chars} characters)"
         )));
     }
-    let slice: String = line.chars().skip(from).take(MESSAGE_MAX_CHARS).collect();
     let end = from + slice.chars().count();
     let out = json!({
         "untrusted": UNTRUSTED,
@@ -394,14 +365,10 @@ fn expand(
 ) -> Result<String, ToolError> {
     let page_limit = limit.clamp(1, LIMIT_MAX);
     let mut page = Vec::new();
-    let total = stream_archive(reference, session_id, dir, |idx, line| {
-        let message: Message = serde_json::from_str(line).map_err(|e| {
-            ToolError::ExecutionFailed(format!("the archive has an unreadable line: {e}"))
-        })?;
+    let total = Archive::open(reference, session_id, dir)?.stream(|idx, _, message| {
         if idx >= offset && page.len() < page_limit {
             page.push(message);
         }
-        Ok(())
     })?;
     let start = offset.min(total);
     let mut kept = page.len();
@@ -432,26 +399,32 @@ fn expand(
     }
 }
 
-/// The names after this session's prefix of the files in `dir`, newest
-/// first. [`load`] picks out the context archives.
-fn newest_first(session_id: &str, dir: &Path) -> Vec<String> {
+/// Return only this session's candidate context archives, newest first.
+fn newest_first(
+    session_id: &str,
+    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+) -> (Vec<String>, bool) {
     let prefix = session_prefix(session_id);
-    let mut refs: Vec<String> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()?
-                .strip_prefix(&prefix)
-                .map(str::to_string)
-        })
-        .collect();
+    let mut refs = Vec::new();
+    let mut incomplete = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
+        let name = entry.file_name();
+        if let Some(reference) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .filter(|reference| archive_hash(reference).is_some())
+        {
+            refs.push(reference.to_string());
+        }
+    }
     // A ref starts with its UTC stamp, so the greatest is the newest.
     refs.sort_unstable();
     refs.reverse();
-    refs
+    (refs, incomplete)
 }
 
 /// [`EXCERPT_CHARS`] characters of `text` around character `at`.
@@ -462,69 +435,71 @@ fn excerpt(text: &str, at: usize) -> String {
         .collect()
 }
 
-/// Content, tool names and tool call arguments that hold `query`, ignoring
-/// case: newest archives first, at most [`HITS_MAX`], reading at most
-/// `budget` bytes. Each hit's `in` names the field it matched. At 20
-/// excerpts of 300 characters the result stays under [`RESULT_MAX_CHARS`]
-/// even when every character is escaped.
-fn search(query: &str, session_id: &str, dir: &Path, mut budget: u64) -> String {
+/// Commit hits only after the entire archive has passed validation. Keep
+/// at most one extra hit to tell the caller that there were more matches.
+fn search(query: &str, session_id: &str, dir: &Path, mut budget: u64) -> Result<String, ToolError> {
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
     let mut note = None;
-    'archives: for reference in newest_first(session_id, dir) {
-        let messages = match load(&reference, session_id, dir, &mut budget) {
-            Ok(Some((messages, _))) => messages,
-            Ok(None) => {
-                note = Some(format!(
-                    "An archive past the {SCAN_MAX_BYTES}-byte read limit was not searched."
-                ));
-                continue;
-            }
-            // A tool-result archive, a symlink, another file or a corrupt
-            // archive: not searched.
-            Err(_) => continue,
+    let entries = fs::read_dir(dir).map_err(|err| {
+        ToolError::ExecutionFailed(format!("could not list context archives: {err}"))
+    })?;
+    let (references, mut incomplete) = newest_first(session_id, entries);
+    for reference in references {
+        let Ok(archive) = Archive::open(&reference, session_id, dir) else {
+            incomplete = true;
+            continue;
         };
-        for (i, message) in messages.iter().enumerate() {
-            let calls = message.tool_calls.iter().flatten().enumerate();
-            let fields = message
-                .content
-                .iter()
-                .map(|text| ("content".to_string(), text.as_str()))
-                .chain(calls.flat_map(|(k, call)| {
-                    [
-                        (
-                            format!("tool_calls[{k}].function.name"),
-                            call.function.name.as_str(),
-                        ),
-                        (
-                            format!("tool_calls[{k}].function.arguments"),
-                            call.function.arguments.as_str(),
-                        ),
-                    ]
-                }));
-            for (field, text) in fields {
-                let lower = text.to_lowercase();
-                let Some(at) = lower.find(&needle) else {
-                    continue;
-                };
-                if hits.len() == HITS_MAX {
-                    note = Some(format!(
-                        "More than {HITS_MAX} matches; use a narrower query."
-                    ));
-                    break 'archives;
+        if archive.size > budget {
+            note = Some(format!(
+                "An archive past the {SCAN_MAX_BYTES}-byte read limit was not searched."
+            ));
+            continue;
+        }
+        budget -= archive.size;
+        let start = hits.len();
+        let result = archive.stream(|i, _, message| {
+            let mut check = |field: &str, text: &str| {
+                if hits.len() > HITS_MAX {
+                    return;
                 }
-                let at = lower[..at].chars().count();
-                hits.push(
-                    json!({"ref": reference, "i": i, "in": field, "excerpt": excerpt(text, at)}),
-                );
+                let lower = text.to_lowercase();
+                if let Some(at) = lower.find(&needle) {
+                    let at = lower[..at].chars().count();
+                    hits.push(json!({"ref": reference, "i": i, "in": field, "excerpt": excerpt(text, at)}));
+                }
+            };
+            if let Some(text) = &message.content {
+                check("content", text);
             }
+            for (k, call) in message.tool_calls.iter().flatten().enumerate() {
+                check(&format!("tool_calls[{k}].function.name"), &call.function.name);
+                check(&format!("tool_calls[{k}].function.arguments"), &call.function.arguments);
+            }
+        });
+        if result.is_err() {
+            hits.truncate(start);
+            incomplete = true;
+        } else if hits.len() > HITS_MAX {
+            hits.truncate(HITS_MAX);
+            note = Some(format!(
+                "More than {HITS_MAX} matches; use a narrower query."
+            ));
+            break;
         }
     }
     let mut out = json!({"untrusted": UNTRUSTED, "hits": hits});
+    if incomplete {
+        let warning = "Search incomplete. Some archives could not be read or verified.";
+        note = Some(match note {
+            Some(limit) => format!("{limit} {warning}"),
+            None => warning.to_owned(),
+        });
+    }
     if let Some(note) = note {
         out["note"] = json!(note);
     }
-    out.to_string()
+    Ok(out.to_string())
 }
 
 #[cfg(test)]

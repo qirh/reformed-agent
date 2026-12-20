@@ -705,7 +705,7 @@ prompt_caching:
 
 ## Context Engine
 
-The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine replaces older turns with a short summary (see [Context Compression](/docs/developer-guide/context-compression-and-caching)).
+The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine replaces older turns with a short summary (see [Context Compression](/developer-guide/context-compression-and-caching)).
 
 ```yaml
 context:
@@ -719,7 +719,11 @@ context:
   engine: "lossless"      # `lcm` and `lcm-x` select the same engine
 ```
 
-With `lossless`, each compaction first writes the turns it replaces to an archive of the session, and the summary names that archive. The agent gets a `context_recall` tool that returns the exact turns behind a summary, or searches every archive of the session, so a detail that compaction dropped can be read back. The session's model writes the summary; if that call fails or takes longer than 45 seconds, the built-in summary is used. The call uses no tools and at most 2,048 output tokens, and its cost is not included in the run's reported cost. A session with a spend cap (`max_cost_usd`) makes no such call and keeps the built-in summary.
+With `lossless`, each automatic compaction first archives the turns it replaces. The summary names that archive. If the write fails, the original messages stay in place. The agent can use `context_recall` to read the exact turns behind a summary or search up to 20 MB of the session's archives, newest first. Recall checks the archive's hash before interpreting its contents.
+
+The session's model can rewrite the built-in summary. The request uses no tools and allows up to 2,048 output tokens. The run includes its usage and cost even when the reply is unusable. A failed call or a 45-second timeout leaves the built-in summary in place.
+
+With a spend cap (`max_cost_usd`), the agent skips the request if the price is unknown or the estimated cost exceeds the remaining budget. If a dispatched request may have incurred a charge that the agent cannot confirm, the run reports an unknown cost. A capped run stops before another model call. Check the provider's usage before resetting a saved session's budget.
 
 - **Retention.** Archives are kept until the session is deleted, or pruned after `sessions.retention_days` when `sessions.auto_prune` is on. An archive of a session that was never saved, such as a one-shot run, or one written under a different home from the session store, is not removed with it.
 - **Scope.** Delegated agents, background reviews, isolated runs and runs without a session use `compressor`. `/compress` summarises without an archive.
@@ -1257,21 +1261,22 @@ display:
   runtime_footer:         # Gateway: append a runtime-context footer to final replies
     enabled: false
     fields: ["model", "context_pct", "cwd"]
-  language: en            # UI language for static messages (approval prompts, some gateway replies). en | zh | ja | de | es | fr | tr | uk
+  language: en            # Interface language for some fixed messages; see below
 ```
 
-### UI language for static messages
+### Interface language
 
-The `display.language` setting translates a small set of static user-facing messages — the CLI approval prompt, a handful of gateway slash-command replies (e.g. restart-drain notices, "approval expired", "goal cleared"). It does **not** translate agent responses, log lines, tool output, error tracebacks, or slash-command descriptions — those stay in English. If you want the agent itself to reply in another language, just tell it in your prompt or system message.
+`display.language` sets the language of a small set of fixed messages: some gateway and platform replies (such as `/retry` and `/undo` with nothing to do, the `/background` acknowledgement, `/queue` and `/steer` usage, and Discord model switching), some CLI messages (model switching, `/diff`, snapshots and billing) and Teams meeting summaries. Agent replies, tool output, logs, approval prompts and most CLI text stay in English.
 
-Supported values: `en` (default), `zh` (Simplified Chinese), `ja` (Japanese), `de` (German), `es` (Spanish), `fr` (French), `tr` (Turkish), `uk` (Ukrainian). Unknown values fall back to English.
+Supported values: `en` (default), `af`, `ar`, `de`, `es`, `fr`, `ga`, `hu`, `it`, `ja`, `ko`, `pt`, `ru`, `tr`, `uk`, `zh` (Simplified Chinese) and `zh-hant` (Traditional Chinese). Names and regional tags work too, such as `german`, `zh-TW` and `pt-BR`. An unknown value falls back to English without an error.
 
-You can also set this per-session with the `HERMES_LANGUAGE` env var, which overrides the config value.
-
-```yaml
-display:
-  language: zh   # CLI approval prompts appear in Chinese
+```bash
+reformed config set display.language de
 ```
+
+The `HERMES_LANGUAGE` environment variable overrides the setting.
+
+To reword messages or add a language, put a partial catalogue at `<HERMES_HOME>/locales/<lang>.yaml`, using the dotted keys of the bundled catalogues (for example `gateway: {undo: {nothing: "..."}}`). Keys it leaves out come from the bundled catalogue, then from English. A file that cannot be read is ignored with a warning. Changes take effect when the agent next starts.
 
 | Mode | What you see |
 |------|-------------|
@@ -1439,6 +1444,28 @@ group_sessions_per_user: true  # true = per-user isolation in groups/channels, f
 - Threads stay isolated from their parent channel either way; with `true`, each participant also gets their own session inside the thread.
 
 For the behavior details and examples, see [Sessions](/user-guide/sessions) and the [Discord guide](/user-guide/messaging/discord).
+
+## Multi-profile Gateway Hosting
+
+The `gateway:` section in the default profile's `config.yaml` describes serving every named profile from the default profile's gateway:
+
+```yaml
+gateway:
+  multiplex_profiles: false   # default; true asks the default profile's gateway to serve every profile
+  profile_routes:             # chats on the default profile's bots to send to another profile
+    - name: work-channel
+      platform: discord
+      chat_id: "123456789012345678"
+      profile: work
+```
+
+A named profile can opt out with `gateway.standalone: true` in its own `config.yaml`.
+
+:::note Not active yet
+The gateway does not act on these settings yet: it still serves one profile a process, whatever `multiplex_profiles` says. So far only `reformed gateway migrate --multiplex --dry-run` reads them, to check whether your profiles could share one gateway. See [Profiles: one gateway for several profiles](/user-guide/profiles#one-gateway-for-several-profiles).
+:::
+
+A route matches when every field it sets (`user_id`, `thread_id`, `chat_id`, `guild_id`) equals the message's; the most specific route wins (`user_id` outranks `thread_id`, which outranks `chat_id`, then `guild_id`). Write numeric IDs as quoted strings. `bot_profile` names the profile whose bot must have received the message; leave it out for the default profile's bots. A wrongly typed value in `gateway:` reads as unset and does not stop the rest of `config.yaml` loading.
 
 ## Unauthorized DM Behavior
 

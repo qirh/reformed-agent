@@ -167,7 +167,23 @@ fn publish_archive_with_limit(
 /// publish it as a new archive of `session_id`. Returns its ref: the file name
 /// after the session prefix.
 fn archive(span: &[Message], session_id: &str, dir: &Path) -> Result<String, AgentError> {
-    archive_with_publish_limit(span, session_id, dir, 1_000)
+    archive_io(|| archive_with_publish_limit(span, session_id, dir, 1_000))
+}
+
+/// Let other tasks progress during synchronous reads, writes and fsyncs.
+/// A current-thread runtime cannot hand its thread over.
+pub(crate) fn archive_io<T>(operation: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
+    }
+}
+
+fn hash_prefix(digest: &[u8]) -> String {
+    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn archive_with_publish_limit(
@@ -192,13 +208,7 @@ fn archive_with_publish_limit(
         let file = writer.inner.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
-        let short: String = writer
-            .hasher
-            .finalize()
-            .iter()
-            .take(4)
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let short = hash_prefix(&writer.hasher.finalize());
         let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
         let prefix = tool_result_prune::session_prefix(session_id);
         let stem = format!("{prefix}{stamp}_{ARCHIVE_TOOL_NAME}_{short}");

@@ -3,6 +3,17 @@ use super::*;
 use crate::context::{ContextCompressor, ContextManager};
 
 #[test]
+fn a_directory_entry_error_marks_the_list_incomplete_but_keeps_later_archives() {
+    let (_home, dir) = archive_home();
+    let valid = put(&dir, "20261214T010203Z", &[Message::user("still readable")]);
+    let error = std::io::Error::other("directory entry unavailable");
+    let entries = std::iter::once(Err(error)).chain(fs::read_dir(&dir).unwrap());
+    let (references, incomplete) = newest_first(SESSION, entries);
+    assert!(incomplete);
+    assert_eq!(references, [valid]);
+}
+
+#[test]
 fn a_query_finds_text_ignoring_case_newest_archive_first() {
     let (_home, dir) = archive_home();
     let long = format!("{}Needle{}", "x".repeat(1_000), "y".repeat(1_000));
@@ -78,7 +89,8 @@ fn a_query_returns_at_most_20_hits() {
 /// The hits of a search of `dir` for `query` that reads at most `budget`
 /// bytes, and its note.
 fn search_within(dir: &Path, query: &str, budget: u64) -> (Vec<Value>, Option<String>) {
-    let result: Value = serde_json::from_str(&search(query, SESSION, dir, budget)).unwrap();
+    let result: Value =
+        serde_json::from_str(&search(query, SESSION, dir, budget).unwrap()).unwrap();
     assert_eq!(result["untrusted"], UNTRUSTED);
     (
         result["hits"].as_array().expect("hits").clone(),
@@ -123,7 +135,9 @@ fn a_refused_archive_counts_against_the_bytes_left_and_a_large_one_is_skipped() 
     assert_eq!(search_within(&dir, "needle", both).0.len(), 1);
     let (hits, note) = search_within(&dir, "needle", both - 1);
     assert!(hits.is_empty());
-    assert!(note.is_some());
+    let note = note.expect("read limit and verification failure");
+    assert!(note.contains("read limit"));
+    assert!(note.contains("incomplete"));
     // Larger than the bytes left, the newer one is skipped unread and the
     // older one still searched.
     let (hits, note) = search_within(&dir, "needle", size);
@@ -334,6 +348,33 @@ fn recalled_text_stays_inside_json_strings() {
 }
 
 #[test]
+fn search_reports_a_directory_failure_instead_of_claiming_no_matches() {
+    let (_home, dir) = archive_home();
+    let file = dir.join("plain-file");
+    fs::write(&file, "fixture").unwrap();
+    assert!(refusal(&file, json!({"query": "needle"})).contains("list context archives"));
+}
+
+#[test]
+fn search_marks_an_unopenable_archive_but_ignores_unrelated_tool_files() {
+    let (_home, dir) = archive_home();
+    let prefix = session_prefix(SESSION);
+    fs::write(
+        dir.join(format!("{prefix}{STAMP}_read_file_00000000.txt")),
+        "tool",
+    )
+    .unwrap();
+    let query = json!({"query": "needle"});
+    assert!(recalled(&dir, query.clone()).get("note").is_none());
+    fs::create_dir(dir.join(format!("{prefix}{STAMP}_context_00000000.txt"))).unwrap();
+    let result = recalled(&dir, query);
+    assert_eq!(result["hits"], json!([]));
+    assert!(result["note"]
+        .as_str()
+        .is_some_and(|note| note.contains("incomplete")));
+}
+
+#[test]
 fn a_corrupt_or_unreadable_archive_gives_an_error_result_and_a_search_skips_it() {
     let (_home, dir) = archive_home();
     put(&dir, "20261214T000000Z", &[Message::user("ok elsewhere")]);
@@ -350,12 +391,109 @@ fn a_corrupt_or_unreadable_archive_gives_an_error_result_and_a_search_skips_it()
     )
     .unwrap();
     assert!(refusal(&dir, json!({"ref": corrupt})).contains("unreadable line"));
-    assert!(refusal(&dir, json!({"ref": unreadable})).contains("could not read the archive"));
+    assert_eq!(refusal(&dir, json!({"ref": unreadable})), REFUSED);
 
     let found = recalled(&dir, json!({"query": "ok"}));
     let hits = found["hits"].as_array().expect("hits");
     assert_eq!(hits.len(), 1, "{found}");
     assert_eq!(hits[0]["excerpt"], "ok elsewhere");
+    assert!(found["note"]
+        .as_str()
+        .is_some_and(|note| note.contains("incomplete")));
+}
+
+#[test]
+fn a_wrong_hash_rejects_raw_bytes_before_visiting_even_one_good_line() {
+    let (_home, dir) = archive_home();
+    let reference = put(&dir, STAMP, &[Message::user("original")]);
+    let path = dir.join(format!("{}{reference}", session_prefix(SESSION)));
+    let first = body_of(&[Message::user("different text")]);
+    for suffix in [b"broken json\n".as_slice(), b"\xff\n", b""] {
+        fs::write(&path, [first.as_bytes(), suffix].concat()).unwrap();
+        let result = Archive::open(&reference, SESSION, &dir)
+            .unwrap()
+            .stream(|_, _, _| panic!("unverified line reached the callback"));
+        assert!(matches!(result, Err(ToolError::InvalidParams(_))));
+        assert_eq!(refusal(&dir, json!({"ref": reference})), REFUSED);
+        assert_eq!(refusal(&dir, json!({"ref": reference, "from": 0})), REFUSED);
+        assert_eq!(
+            recalled(&dir, json!({"query": "different"}))["hits"],
+            json!([])
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_during_the_second_pass_invalidates_the_archive() {
+    use crate::context::lossless::{archive, archive_io};
+
+    let (_home, dir) = archive_home();
+    let messages = [
+        Message::user("first"),
+        Message::user("x".repeat(65_536)),
+        Message::user("old tail"),
+    ];
+    let reference = archive(&messages, SESSION, &dir).unwrap();
+    let path = dir.join(format!("{}{reference}", session_prefix(SESSION)));
+    let altered = body_of(&messages).replace("old tail", "new tail");
+    let result = archive_io(|| {
+        Archive::open(&reference, SESSION, &dir)
+            .unwrap()
+            .stream(|i, _, _| {
+                if i == 0 {
+                    fs::write(&path, &altered).unwrap();
+                }
+            })
+    });
+    assert!(matches!(result, Err(ToolError::InvalidParams(_))));
+}
+
+#[test]
+fn appended_bytes_cannot_hide_behind_a_verified_prefix() {
+    let (_home, dir) = archive_home();
+    let body = body_of(&[Message::user("original")]);
+    let reference = put_body(&dir, SESSION, STAMP, &body);
+    let path = dir.join(format!("{}{reference}", session_prefix(SESSION)));
+    let longer = body.clone() + "invalid\n";
+    let opened = Archive::open(&reference, SESSION, &dir).unwrap();
+    fs::write(&path, &longer).unwrap();
+    assert!(matches!(
+        opened.stream(|_, _, _| panic!("grew before verification")),
+        Err(ToolError::InvalidParams(_))
+    ));
+    fs::write(&path, &body).unwrap();
+    let result = Archive::open(&reference, SESSION, &dir)
+        .unwrap()
+        .stream(|_, _, _| fs::write(&path, &longer).unwrap());
+    assert!(matches!(result, Err(ToolError::InvalidParams(_))));
+}
+
+#[test]
+fn verified_invalid_utf8_is_a_read_error_and_invalid_json_discards_all_hits() {
+    let (_home, dir) = archive_home();
+    let bytes = [0xff, 0xfe];
+    let reference = format!(
+        "{STAMP}_context_{}.txt",
+        hash_prefix(&Sha256::digest(bytes))
+    );
+    fs::write(
+        dir.join(format!("{}{reference}", session_prefix(SESSION))),
+        bytes,
+    )
+    .unwrap();
+    assert!(refusal(&dir, json!({"ref": reference})).contains("could not read the archive"));
+
+    let newer = put(&dir, "20261214T030000Z", &[Message::user("valid needle")]);
+    let bad = body_of(&vec![Message::user("needle"); HITS_MAX + 1]) + "broken\n";
+    put_body(&dir, SESSION, "20261214T020000Z", &bad);
+    let found = recalled(&dir, json!({"query": "needle"}));
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(found["hits"][0]["ref"], newer);
+    // The corrupt archive adds no hits and cannot trigger the hit limit.
+    assert_eq!(
+        found["note"],
+        "Search incomplete. Some archives could not be read or verified."
+    );
 }
 
 /// The ref a summary's header names.

@@ -27,14 +27,24 @@ type Summarise = fn(&str) -> Result<String, AgentError>;
 struct SummaryScript {
     summarise: Summarise,
     tool: Option<&'static str>,
+    summary_usage: Option<UsageStats>,
     seen: Mutex<Vec<ScriptedRequest>>,
 }
 
 impl SummaryScript {
     fn new(summarise: Summarise, tool: Option<&'static str>) -> Arc<Self> {
+        Self::with_summary_usage(summarise, tool, None)
+    }
+
+    fn with_summary_usage(
+        summarise: Summarise,
+        tool: Option<&'static str>,
+        summary_usage: Option<UsageStats>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             summarise,
             tool,
+            summary_usage,
             seen: Mutex::new(Vec::new()),
         })
     }
@@ -90,10 +100,11 @@ impl LlmProvider for SummaryScript {
         tools: &[ToolSchema],
         max_tokens: Option<u32>,
         _temperature: Option<f64>,
-        _model: Option<&str>,
+        model: Option<&str>,
         _extra_body: Option<&serde_json::Value>,
     ) -> Result<hermes_core::LlmResponse, AgentError> {
         let (nonce, tool) = self.record(messages, tools, max_tokens);
+        let usage = nonce.as_ref().and(self.summary_usage.clone());
         let (message, finish) = match (nonce, tool) {
             (Some(nonce), _) => (Message::assistant((self.summarise)(&nonce)?), "stop"),
             (None, Some(tool)) => (
@@ -104,8 +115,8 @@ impl LlmProvider for SummaryScript {
         };
         Ok(hermes_core::LlmResponse {
             message,
-            usage: None,
-            model: "dummy".into(),
+            usage,
+            model: model.unwrap_or("dummy").into(),
             finish_reason: Some(finish.into()),
         })
     }
@@ -238,17 +249,24 @@ fn summary_agent(
 
 /// A history after one lossless compaction of `session_id` under `home`,
 /// its summary not yet rewritten.
-fn compacted_context(session_id: &str, home: &tempfile::TempDir) -> ContextManager {
+async fn compacted_run(agent: &AgentLoop, home: &tempfile::TempDir) -> RunLoopState {
+    let mut state = agent
+        .init_run_state(Vec::new(), Some(Vec::new()), &RunMode::Blocking)
+        .await;
     let mut ctx =
         ContextManager::with_compressor(1_000_000, crate::context::ContextCompressor::new(2));
-    ctx.set_lossless_context(session_id, home.path().join(tool_result_prune::PRUNED_SUBDIR));
+    ctx.set_lossless_context(
+        &state.session_id,
+        home.path().join(tool_result_prune::PRUNED_SUBDIR),
+    );
     ctx.add_message(Message::system("System prompt"));
     for i in 0..4 {
         ctx.add_message(Message::user(format!("question {i}")));
         ctx.add_message(Message::assistant(format!("answer {i}")));
     }
     ctx.compress_now();
-    ctx
+    state.ctx = ctx;
+    state
 }
 
 /// The text of the lossless summary in `messages`.
@@ -261,10 +279,16 @@ fn lossless_summary_text(messages: &[Message]) -> String {
 }
 
 fn run_in_loop(agent: &AgentLoop, history: Vec<Message>, stream: bool) -> AgentResult {
+    block_on(run_summary_turn(agent, history, stream))
+}
+
+async fn run_summary_turn(agent: &AgentLoop, history: Vec<Message>, stream: bool) -> AgentResult {
     let result = if stream {
-        block_on(agent.run_stream(history, None, Some(Box::new(|_| {}))))
+        agent
+            .run_stream(history, None, Some(Box::new(|_| {})))
+            .await
     } else {
-        block_on(agent.run(history, None))
+        agent.run(history, None).await
     };
     result.expect("run")
 }
@@ -277,13 +301,13 @@ fn a_model_summary_replaces_the_heuristic_text_under_the_same_header() {
         ToolRegistry::new(),
         provider.clone(),
     );
-    let mut ctx = compacted_context("summary-good", &home);
-    let heuristic = lossless_summary_text(ctx.get_messages());
-    block_on(agent.finish_lossless_compaction(&mut ctx));
+    let mut state = block_on(compacted_run(&agent, &home));
+    let heuristic = lossless_summary_text(state.ctx.get_messages());
+    block_on(agent.finish_lossless_compaction(&mut state));
 
     let header = heuristic.lines().next().expect("a header line");
     assert_eq!(
-        lossless_summary_text(ctx.get_messages()),
+        lossless_summary_text(state.ctx.get_messages()),
         format!("{header}\n> Model summary.")
     );
     let asked = provider.requests(true);
@@ -299,7 +323,7 @@ fn a_model_summary_replaces_the_heuristic_text_under_the_same_header() {
     assert!(block.contains("[user]\nquestion 0"));
 
     // The pending compaction is spent: nothing more is asked.
-    block_on(agent.finish_lossless_compaction(&mut ctx));
+    block_on(agent.finish_lossless_compaction(&mut state));
     assert_eq!(provider.seen.lock().expect("seen lock").len(), 1);
 }
 
@@ -310,10 +334,15 @@ fn a_failed_summary_keeps_the_heuristic_summary_byte_for_byte() {
         ("empty", |_| Ok(String::new())),
         ("blank", |_| Ok(" \n\t ".into())),
         ("no-envelope", |_| Ok("A plain summary.".into())),
-        ("wrong-nonce", |_| Ok(summary_envelope(&"0".repeat(32), "Model summary."))),
+        ("wrong-nonce", |_| {
+            Ok(summary_envelope(&"0".repeat(32), "Model summary."))
+        }),
         ("blank-body", |nonce| Ok(summary_envelope(nonce, " \n "))),
         ("text-outside", |nonce| {
-            Ok(format!("Here it is.\n{}", summary_envelope(nonce, "Model summary.")))
+            Ok(format!(
+                "Here it is.\n{}",
+                summary_envelope(nonce, "Model summary.")
+            ))
         }),
     ];
     for (case, summarise) in failures {
@@ -324,23 +353,28 @@ fn a_failed_summary_keeps_the_heuristic_summary_byte_for_byte() {
             ToolRegistry::new(),
             provider.clone(),
         );
-        let mut ctx = compacted_context(&session, &home);
-        let before = ctx.get_messages().to_vec();
-        block_on(agent.finish_lossless_compaction(&mut ctx));
-        assert_eq!(ctx.get_messages(), before.as_slice(), "{case}");
-        assert_eq!(provider.requests(true).len(), 1, "{case}: asked once, no retry");
-        block_on(agent.finish_lossless_compaction(&mut ctx));
+        let mut state = block_on(compacted_run(&agent, &home));
+        let before = state.ctx.get_messages().to_vec();
+        block_on(agent.finish_lossless_compaction(&mut state));
+        assert_eq!(state.ctx.get_messages(), before.as_slice(), "{case}");
+        assert_eq!(
+            provider.requests(true).len(),
+            1,
+            "{case}: asked once, no retry"
+        );
+        block_on(agent.finish_lossless_compaction(&mut state));
         assert_eq!(provider.requests(true).len(), 1, "{case}: nothing pending");
     }
 }
 
 #[test]
-fn with_a_spend_cap_no_summary_is_asked_for_and_the_budget_is_untouched() {
+fn an_unknown_price_under_a_cap_skips_the_summary_and_leaves_the_budget_untouched() {
     for with_root in [true, false] {
         let session = format!("summary-capped-{with_root}");
         let provider = SummaryScript::new(good_summary, None);
         let config = AgentConfig {
             max_cost_usd: Some(1.0),
+            model: "unlisted-summary-model".into(),
             ..summary_config(&session, true)
         };
         let (agent, home) = summary_agent(config, ToolRegistry::new(), provider.clone());
@@ -351,15 +385,23 @@ fn with_a_spend_cap_no_summary_is_asked_for_and_the_budget_is_untouched() {
             agent
         };
 
-        let mut ctx = compacted_context(&session, &home);
-        let before = ctx.get_messages().to_vec();
-        block_on(agent.finish_lossless_compaction(&mut ctx));
-        assert_eq!(ctx.get_messages(), before.as_slice(), "root {with_root}");
+        let mut state = block_on(compacted_run(&agent, &home));
+        let before = state.ctx.get_messages().to_vec();
+        block_on(agent.finish_lossless_compaction(&mut state));
+        assert_eq!(
+            state.ctx.get_messages(),
+            before.as_slice(),
+            "root {with_root}"
+        );
         assert!(
             provider.seen.lock().expect("seen lock").is_empty(),
             "root {with_root}: no summary request"
         );
-        assert_eq!(ctx.take_lossless_pending(), None, "root {with_root}: taken");
+        assert_eq!(
+            state.ctx.take_lossless_pending(),
+            None,
+            "root {with_root}: taken"
+        );
 
         // No request was left pending: the session's next one goes through.
         let store = crate::SessionPersistence::new(root.path());
@@ -377,10 +419,10 @@ async fn a_summary_request_that_never_answers_is_abandoned_at_45_seconds() {
         ToolRegistry::new(),
         Arc::new(SilentSummariser::default()),
     );
-    let mut ctx = compacted_context("summary-silent", &home);
-    let before = ctx.get_messages().to_vec();
+    let mut state = compacted_run(&agent, &home).await;
+    let before = state.ctx.get_messages().to_vec();
     {
-        let mut finish = std::pin::pin!(agent.finish_lossless_compaction(&mut ctx));
+        let mut finish = std::pin::pin!(agent.finish_lossless_compaction(&mut state));
         assert!(
             tokio::time::timeout(Duration::from_secs(44), finish.as_mut())
                 .await
@@ -391,7 +433,7 @@ async fn a_summary_request_that_never_answers_is_abandoned_at_45_seconds() {
             .await
             .expect("abandoned at 45 s");
     }
-    assert_eq!(ctx.get_messages(), before.as_slice());
+    assert_eq!(state.ctx.get_messages(), before.as_slice());
 }
 
 #[tokio::test(start_paused = true)]
@@ -427,11 +469,13 @@ fn with_lossless_mode_off_a_compacting_run_asks_for_no_summary() {
             );
             let agent = agent.with_delegate_depth(depth);
             let result = run_in_loop(&agent, lossless_history(), stream);
-            assert!(!result.compressed_transcripts.is_empty(), "{session}: it compacted");
+            assert!(
+                !result.compressed_transcripts.is_empty(),
+                "{session}: it compacted"
+            );
             let seen = provider.seen.lock().expect("seen lock");
             assert_eq!(seen.len(), 1, "{session}, stream {stream}: the turn only");
             assert_eq!(seen[0].nonce(), None);
         }
     }
 }
-
