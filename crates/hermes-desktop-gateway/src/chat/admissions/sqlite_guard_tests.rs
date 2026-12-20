@@ -443,12 +443,15 @@ fn unix_entries_of_another_owner_are_refused() {
     if effective_uid() == 0 {
         return; // root owns the system folder used here
     }
-    let err = ensure_owner_only_file(Path::new("/usr/bin/env")).expect_err("root-owned file");
+    // Some distributions ship `/usr/bin/env` as a link, so use the file it names.
+    let root_file = std::fs::canonicalize("/usr/bin/env").expect("resolve /usr/bin/env");
+    let err = ensure_owner_only_file(&root_file).expect_err("root-owned file");
     assert!(err.to_string().contains("owned by uid 0"), "{err}");
-    let err = open_guarded(Path::new("/usr/bin/env"), BUSY_TIMEOUT).expect_err("root-owned parent");
+    let err = open_guarded(&root_file, BUSY_TIMEOUT).expect_err("root-owned parent");
+    let parent = root_file.parent().expect("parent").display().to_string();
     assert!(
         err.to_string()
-            .contains("/usr/bin: refusing entry owned by uid 0"),
+            .contains(&format!("{parent}: refusing entry owned by uid 0")),
         "{err}"
     );
 }
