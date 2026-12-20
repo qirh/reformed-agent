@@ -428,7 +428,11 @@ mod tests {
 
         let missing = format!("http://media.example:{}/missing.mp4", addr.port());
         for (source, dir, message) in [
-            (missing.as_str(), work_dir.path().to_path_buf(), "404"),
+            (
+                missing.as_str(),
+                work_dir.path().to_path_buf(),
+                "video download failed with status 404",
+            ),
             (
                 "https://",
                 work_dir.path().to_path_buf(),

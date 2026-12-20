@@ -25,6 +25,32 @@ async fn temp_store() -> (tempfile::TempDir, FileTokenStore) {
 }
 
 #[tokio::test]
+async fn failed_update_never_publishes_an_unwritten_value() {
+    let (dir, store) = temp_store().await;
+    store
+        .upsert(cred("kept", "first", None, 3600))
+        .await
+        .unwrap();
+    let reader = store.clone();
+    let original = dir.path().join("original");
+    let result = store
+        .update(|candidate| {
+            candidate.clear();
+            candidate.insert("pending".into(), cred("pending", "second", None, 3600));
+            // Force the final atomic replacement to fail after the store was read.
+            std::fs::rename(&store.path, &original).unwrap();
+            std::fs::create_dir(&store.path).unwrap();
+        })
+        .await;
+    assert!(matches!(result, Err(hermes_core::AgentError::Io(_))));
+    assert_eq!(reader.list_providers().await, ["kept"]);
+    assert!(reader.get("pending").await.is_none());
+    assert_eq!(reader.get("kept").await.unwrap().access_token, "first");
+    assert!(original.is_file());
+    assert!(store.path.is_dir());
+}
+
+#[tokio::test]
 async fn refresh_does_not_overwrite_newer_login_saved_during_exchange() {
     let (dir, store_a) = temp_store().await;
     store_a
@@ -212,8 +238,21 @@ async fn expired_cache_returns_none_when_removed_on_disk_before_refresh() {
     assert!(store_a.get("codex").await.is_none());
 }
 
-#[tokio::test]
-async fn concurrent_expired_refreshes_execute_handler_once() {
+#[test]
+fn concurrent_expired_refreshes_execute_handler_once() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), concurrent_refreshes())
+                .await
+                .expect("a lock waiter must leave the blocking worker free for the refresh");
+        });
+}
+
+async fn concurrent_refreshes() {
     let (dir, store_a) = temp_store().await;
     store_a
         .upsert(cred("codex", "expired-1", Some("single-use-rt"), -10))

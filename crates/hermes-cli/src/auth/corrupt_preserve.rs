@@ -29,19 +29,11 @@ const CORRUPT_TEMP_MARKER: &str = ".corrupt.tmp-";
 
 pub(super) static PRESERVE_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
-/// Returns whether `name` is a preserved corrupt auth store or its staging file.
-pub fn is_corrupt_auth_store_name(name: &str) -> bool {
-    name == "auth.json.corrupt" || name.strip_prefix("auth.json.corrupt.").is_some_and(|tail| {
-        tail.starts_with("tmp-")
-            || matches!(tail.parse::<usize>(), Ok(slot) if (1..MAX_CORRUPT_COPIES).contains(&slot))
-    })
-}
-
-fn slot_paths(target: &Path) -> (PathBuf, String, Vec<PathBuf>) {
+pub(super) fn slot_paths(target: &Path) -> (PathBuf, String, Vec<PathBuf>) {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+        .unwrap_or(Path::new("."))
         .to_path_buf();
     let base = target
         .file_name()
@@ -57,11 +49,11 @@ fn slot_paths(target: &Path) -> (PathBuf, String, Vec<PathBuf>) {
 }
 
 #[cfg(unix)]
-fn open_slot_no_follow(slot: &Path) -> io::Result<Option<File>> {
+pub(super) fn open_slot_no_follow(slot: &Path) -> io::Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
     match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW + libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(slot)
     {
         Ok(file) => Ok(Some(file)),
@@ -74,8 +66,10 @@ fn open_slot_no_follow(slot: &Path) -> io::Result<Option<File>> {
 
 #[cfg(unix)]
 fn is_private_regular_file(_file: &File, meta: &fs::Metadata) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt as _;
-    Ok(meta.is_file() && meta.permissions().mode() & 0o7777 == 0o600)
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(meta.is_file()
+        && meta.uid() == rustix::process::geteuid().as_raw()
+        && meta.mode() & 0o7777 == 0o600)
 }
 
 #[cfg(windows)]
@@ -93,17 +87,16 @@ pub(super) fn existing_slot_matches(
         return Ok(false);
     };
     let meta = file.metadata()?;
+    if meta.len() != bytes.len() as u64 || !is_private_regular_file(&file, &meta)? {
+        return Ok(false);
+    }
     let opened_id = hermes_config::file_identity_from_file(&file);
     let identity_ok = opened_id.is_some_and(|id| {
         id.links == 1
             && target_id.is_none_or(|tid| !id.same_file(&tid))
             && hermes_config::file_identity_no_follow(slot).is_some_and(|cur| cur.same_file(&id))
     });
-    if !meta.is_file()
-        || meta.len() != bytes.len() as u64
-        || !identity_ok
-        || !is_private_regular_file(&file, &meta)?
-    {
+    if !identity_ok {
         return Ok(false);
     }
     let mut existing = Vec::with_capacity(bytes.len());
@@ -240,6 +233,7 @@ where
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AuthStoreForSave {
     #[serde(default = "super::default_auth_store_version")]
     version: u32,
@@ -252,6 +246,15 @@ pub(super) struct AuthStoreForSave {
 }
 
 fn parse_auth_object_bytes(path: &Path, slice: &[u8]) -> Result<AuthStore, AgentError> {
+    // Value would silently keep the last occurrence of a nested key.
+    if !std::str::from_utf8(slice)
+        .is_ok_and(|text| hermes_core::audit_ledger::reject_duplicate_json_keys(text).is_ok())
+    {
+        return Err(AgentError::Config(format!(
+            "parse {}: ambiguous or deeply nested object",
+            path.display()
+        )));
+    }
     serde_json::from_slice::<AuthStoreForSave>(slice)
         .map(|parsed| AuthStore {
             version: parsed.version,

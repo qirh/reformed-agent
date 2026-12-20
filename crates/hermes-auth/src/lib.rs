@@ -144,9 +144,7 @@ impl FileTokenStore {
         let _lock = lock_store_file(&self.path).await?;
         let (mut current, _) = load_token_cache(&self.path, &self.key).await?;
         change(&mut current);
-        register_secrets(&current);
-        *self.cache.write().await = current;
-        self.flush().await
+        self.save(current).await
     }
 
     /// Takes a per-provider cross-process refresh lock beside the resolved store
@@ -163,10 +161,14 @@ impl FileTokenStore {
     ) -> Result<Option<OAuthCredential>, AgentError> {
         let _lock = lock_store_file(&self.path).await?;
         let (current, _) = load_token_cache(&self.path, &self.key).await?;
+        Ok(self.adopt_provider(provider, current).await)
+    }
+
+    async fn adopt_provider(&self, provider: &str, current: TokenCache) -> Option<OAuthCredential> {
         register_secrets(&current);
         let found = current.get(provider).cloned();
         *self.cache.write().await = current;
-        Ok(found)
+        found
     }
 
     /// Commits `replacement` for `provider` under the store lock only if the
@@ -183,29 +185,16 @@ impl FileTokenStore {
     ) -> Result<Option<OAuthCredential>, AgentError> {
         let _lock = lock_store_file(&self.path).await?;
         let (mut current, _) = load_token_cache(&self.path, &self.key).await?;
-        let outcome = match current.get(provider) {
-            Some(on_disk)
-                if on_disk.access_token == expected.access_token
-                    && on_disk.refresh_token == expected.refresh_token =>
-            {
-                current.insert(provider.to_string(), replacement.clone());
-                register_secrets(&current);
-                *self.cache.write().await = current;
-                self.flush().await?;
-                Some(replacement)
-            }
-            Some(newer) => {
-                let kept = newer.clone();
-                register_secrets(&current);
-                *self.cache.write().await = current;
-                Some(kept)
-            }
-            None => {
-                *self.cache.write().await = current;
-                None
-            }
-        };
-        Ok(outcome)
+        if current.get(provider).is_some_and(|on_disk| {
+            on_disk.access_token == expected.access_token
+                && on_disk.refresh_token == expected.refresh_token
+        }) {
+            current.insert(provider.to_string(), replacement.clone());
+            self.save(current).await?;
+            Ok(Some(replacement))
+        } else {
+            Ok(self.adopt_provider(provider, current).await)
+        }
     }
 
     pub async fn list_providers(&self) -> Vec<String> {
@@ -214,13 +203,15 @@ impl FileTokenStore {
         providers
     }
 
-    async fn flush(&self) -> Result<(), AgentError> {
-        let content = {
-            let cache = self.cache.read().await;
-            let envelope = encrypt_token_cache(&self.key, &cache)?;
-            serde_json::to_vec_pretty(&envelope).map_err(|e| AgentError::Config(e.to_string()))?
-        };
-        write_file_private(&self.path, &content).await
+    /// The caller holds the store lock. Readers keep the committed cache if the write fails.
+    async fn save(&self, current: TokenCache) -> Result<(), AgentError> {
+        register_secrets(&current);
+        let envelope = encrypt_token_cache(&self.key, &current)?;
+        let content =
+            serde_json::to_vec_pretty(&envelope).map_err(|e| AgentError::Config(e.to_string()))?;
+        write_file_private(&self.path, &content).await?;
+        *self.cache.write().await = current;
+        Ok(())
     }
 }
 
@@ -282,18 +273,26 @@ pub async fn lock_resolved_store(store: &Path) -> std::io::Result<std::fs::File>
 async fn lock_resolved_with_suffix(store: &Path, suffix: &str) -> std::io::Result<std::fs::File> {
     let mut lock_path = store.as_os_str().to_os_string();
     lock_path.push(suffix);
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::OpenOptions::new()
+    let file = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&lock_path)?;
-        file.lock()?;
-        Ok::<_, std::io::Error>(file)
+            .open(&lock_path)
     })
     .await
-    .map_err(std::io::Error::other)?
+    .map_err(std::io::Error::other)??;
+    // Leave blocking workers free for the lock holder's filesystem calls.
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 /// Fails with the error a save of `path` would hit (unwritable folder, full

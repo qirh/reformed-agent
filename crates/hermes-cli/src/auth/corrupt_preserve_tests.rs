@@ -1,19 +1,45 @@
 use serde_json::json;
 use std::fs;
 
-use super::corrupt_preserve::is_corrupt_auth_store_name;
 use super::{clear_provider_auth_state_at, load_auth_store, save_provider_auth_state_at};
 
 #[test]
-fn corrupt_auth_store_names_recognise_backups_and_staging() {
-    assert!(is_corrupt_auth_store_name("auth.json.corrupt"));
-    assert!(is_corrupt_auth_store_name("auth.json.corrupt.1"));
-    assert!(is_corrupt_auth_store_name("auth.json.corrupt.7"));
-    assert!(is_corrupt_auth_store_name("auth.json.corrupt.tmp-42-0"));
-    assert!(!is_corrupt_auth_store_name("auth.json"));
-    assert!(!is_corrupt_auth_store_name("auth.json.corrupt.0"));
-    assert!(!is_corrupt_auth_store_name("auth.json.corrupt.8"));
-    assert!(!is_corrupt_auth_store_name("auth.json.corrupt.other"));
+fn corrupt_store_slots_use_the_actual_file_name_and_parent() {
+    use std::path::Path;
+    for path in ["custom.json", "profiles/active/login.json"] {
+        let target = Path::new(path);
+        let (parent, name, slots) = super::corrupt_preserve::slot_paths(target);
+        let expected = if path == "custom.json" {
+            Path::new(".")
+        } else {
+            Path::new("profiles/active")
+        };
+        assert_eq!(parent, expected);
+        assert_eq!(name, target.file_name().unwrap().to_str().unwrap());
+        assert_eq!(slots.len(), 8);
+        assert_eq!(slots[0], expected.join(format!("{name}.corrupt")));
+        for (i, slot) in slots.iter().enumerate().skip(1) {
+            assert_eq!(*slot, expected.join(format!("{name}.corrupt.{i}")));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_slot_is_opened_without_following_links_or_blocking() {
+    use super::corrupt_preserve::open_slot_no_follow;
+    use rustix::fs::{fcntl_getfl, OFlags};
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    let root = tempfile::tempdir().unwrap();
+    let independent = root.path().join("copy");
+    fs::write(&independent, b"example").unwrap();
+    fs::set_permissions(&independent, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = root.path().join("slot");
+    symlink(&independent, &link).unwrap();
+    assert!(open_slot_no_follow(&link).unwrap().is_none());
+    let file = open_slot_no_follow(&independent).unwrap().unwrap();
+    assert!(fcntl_getfl(&file).unwrap().contains(OFlags::NONBLOCK));
 }
 
 #[test]
@@ -65,6 +91,9 @@ fn valid_object_with_malformed_or_duplicate_providers_is_refused_untouched() {
     let path = dir.path().join("auth.json");
     for original in [
         br#"{"version":1,"providers":["recoverable"]}"#.as_slice(),
+        br#"{"providers":{"a":{"token":"one","token":"two"}}}"#.as_slice(),
+        br#"{"providers":{"a":[{"name":"one","\u006eame":"two"}]}}"#.as_slice(),
+        br#"{"providers":{},"other":{"token":"keep"}}"#.as_slice(),
         br#"{"version":1,"providers":{"a":{"token":"1"}},"providers":{"b":{"token":"2"}}}"#
             .as_slice(),
         br#"{"version":1,"providers":{"openai":{"token":"1"},"openai":{"token":"2"}}}"#.as_slice(),
