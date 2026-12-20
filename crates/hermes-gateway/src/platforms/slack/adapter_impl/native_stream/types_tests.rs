@@ -131,13 +131,13 @@ fn capability_error_classification_excludes_channel_not_found() {
 }
 
 #[tokio::test]
-async fn bounded_capability_cache_evicts_oldest_channel_without_poisoning_adapter() {
+async fn bounded_capability_cache_evicts_lowest_channel_without_poisoning_adapter() {
     let cache = NativeStreamCapabilityCache::default();
     cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C1", 2)
+        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C2", 2)
         .await;
     cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C2", 2)
+        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C1", 2)
         .await;
     // Duplicate channel insert at cap must not evict sibling entries.
     cache
@@ -146,7 +146,7 @@ async fn bounded_capability_cache_evicts_oldest_channel_without_poisoning_adapte
     assert!(cache.is_unsupported("C1").await);
     assert!(cache.is_unsupported("C2").await);
 
-    // Overflow evicts oldest entry without poisoning unrelated channels.
+    // Overflow evicts the lowest ID without poisoning unrelated channels.
     cache
         .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C3", 2)
         .await;

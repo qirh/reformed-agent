@@ -23,7 +23,10 @@ pub const SLACK_STREAM_DEFAULT_MAX_TOTAL_BYTES: usize = 256 * 1024;
 /// Maximum Slack streaming Web API response body size read into memory (64 KiB).
 pub(super) const MAX_STREAM_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Maximum distinct channel IDs cached before collapsing to adapter-wide fallback.
+/// Maximum serialised Block Kit payload accepted before cloning or sending.
+const MAX_STREAM_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Maximum distinct channel IDs cached before evicting the lowest sorted ID.
 pub(super) const MAX_CACHED_UNSUPPORTED_CHANNELS: usize = 512;
 
 /// Scope at which Slack native streaming is known to be unsupported.
@@ -271,6 +274,7 @@ pub struct SlackNativeStreamHandle {
     /// Optional thread root timestamp when streaming inside a thread.
     pub thread_ts: Option<String>,
     pub(super) streamed_content: String,
+    pub(super) stop_start: Option<usize>,
     pub(super) chunks_sent: usize,
     pub(super) max_chunk_bytes: usize,
     pub(super) max_total_bytes: usize,
@@ -360,6 +364,10 @@ pub(super) fn validate_stop_blocks(blocks: Option<&Value>) -> Result<Option<&Val
     if items.is_empty() {
         return Ok(None);
     }
+    let mut budget = vec![0; MAX_STREAM_BLOCK_BYTES];
+    serde_json::to_writer(&mut budget[..], value).map_err(|_| {
+        GatewayError::SendFailed("Slack stream blocks exceed the 64 KiB limit".into())
+    })?;
     Ok(Some(value))
 }
 

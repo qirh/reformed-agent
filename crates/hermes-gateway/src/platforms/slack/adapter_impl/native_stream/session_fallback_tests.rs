@@ -123,7 +123,7 @@ async fn assert_fallback_case(status: u16, body: &str, expect_other_channel_cach
     assert_eq!(second.mode(), SlackStreamMode::FallbackUpdate);
 }
 
-async fn mount_fallback_overflow_mocks(server: &MockServer, blocks: &BlockKitMessage) {
+async fn mount_unsupported_channel(server: &MockServer) {
     mount_status_post(
         server,
         "/chat.startStream",
@@ -131,6 +131,10 @@ async fn mount_fallback_overflow_mocks(server: &MockServer, blocks: &BlockKitMes
             .set_body_json(json!({"ok": false, "error": "method_not_supported_for_channel_type"})),
     )
     .await;
+}
+
+async fn mount_fallback_overflow_mocks(server: &MockServer, blocks: &BlockKitMessage) {
+    mount_unsupported_channel(server).await;
     mount_json_posts(
         server,
         &[
@@ -287,16 +291,61 @@ async fn fallback_handles_missing_ts_from_post_message() {
 }
 
 #[tokio::test]
+async fn retrying_failed_blocks_does_not_repeat_delivered_text() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    mount_unsupported_channel(&server).await;
+    mount_json_posts(
+        &server,
+        &[(
+            "/chat.postMessage",
+            json!({"channel": "C5", "text": "abcd"}),
+            json!({"ok": true, "ts": "55.1"}),
+        )],
+    )
+    .await;
+    let blocks = BlockKitMessage::new().add_divider();
+    let block_body = json!({"channel": "C5", "thread_ts": "55.1",
+        "text": FALLBACK_BLOCKS_LABEL, "blocks": blocks.to_json()});
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .and(body_json(block_body.clone()))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let req = SlackStartStreamRequest::new("C5")
+        .with_buffer_threshold_bytes(6)
+        .with_max_total_bytes(4);
+    let started = adapter.start_or_fallback_stream(&req).await;
+    let mut session = started.expect("fallback");
+    session.append("ab").await.expect("buffer");
+    let options = SlackStopStreamOptions::new()
+        .with_final_text("cd")
+        .with_block_kit(&blocks);
+    assert!(session.finish(&options).await.is_err());
+    assert_eq!(session.delivered_content(), "abcd");
+    mount_json_posts(
+        &server,
+        &[(
+            "/chat.postMessage",
+            block_body,
+            json!({"ok": true, "ts": "55.2"}),
+        )],
+    )
+    .await;
+    let summary = session.finish(&options).await.expect("retry blocks");
+    assert_eq!(summary.content, "abcd");
+    assert_eq!(summary.chunks_sent, 1);
+    assert_eq!(server.received_requests().await.expect("requests").len(), 4);
+}
+
+#[tokio::test]
 async fn fallback_finish_retry_does_not_duplicate_final_text() {
     let server = MockServer::start().await;
     let adapter = test_slack_adapter(server.uri());
-    mount_status_post(
-        &server,
-        "/chat.startStream",
-        ResponseTemplate::new(200)
-            .set_body_json(json!({"ok": false, "error": "method_not_supported_for_channel_type"})),
-    )
-    .await;
+    mount_unsupported_channel(&server).await;
     Mock::given(method("POST"))
         .and(path("/chat.postMessage"))
         .and(body_json(json!({"channel": "C5", "text": "abcd"})))

@@ -2,7 +2,6 @@
 //! and seamless `chat.postMessage` / `chat.update` fallback delivery.
 
 use std::fmt;
-use std::mem;
 
 use hermes_core::errors::GatewayError;
 use serde_json::Value;
@@ -57,6 +56,7 @@ struct FallbackStreamState {
     active_ts: Option<String>,
     active_message_text: String,
     accumulated: String,
+    stop_start: Option<usize>,
     chunks_sent: usize,
     message_limit_bytes: usize,
 }
@@ -69,6 +69,7 @@ impl FallbackStreamState {
             active_ts: None,
             active_message_text: String::new(),
             accumulated: String::new(),
+            stop_start: None,
             chunks_sent: 0,
             message_limit_bytes,
         }
@@ -290,6 +291,11 @@ impl<'adapter> SlackStreamSession<'adapter> {
         if delta.is_empty() {
             return Ok(());
         }
+        if !self.delivered_final_prefix().is_empty() {
+            return Err(GatewayError::SendFailed(
+                "Slack finish partially delivered. Retry finish.".into(),
+            ));
+        }
         self.ensure_within_budget(delta.len())?;
         self.pending_buffer.push_str(delta);
         if self.pending_buffer.len() >= self.buffer_threshold_bytes {
@@ -304,18 +310,24 @@ impl<'adapter> SlackStreamSession<'adapter> {
         if self.pending_buffer.is_empty() {
             return Ok(());
         }
-        let pending = mem::take(&mut self.pending_buffer);
-        let chunks = split_message(&pending, self.chunk_limit_bytes);
-        for (idx, chunk) in chunks.iter().enumerate() {
-            if let Err(err) = self.deliver_single_chunk(chunk).await {
-                self.pending_buffer = chunks[idx..].concat();
-                return Err(err);
-            }
+        for chunk in split_message(&self.pending_buffer, self.chunk_limit_bytes) {
+            self.deliver_single_chunk(&chunk).await?;
+            // Keep unacknowledged text in the session if the future is dropped.
+            self.pending_buffer.drain(..chunk.len());
         }
         Ok(())
     }
 
+    fn delivered_final_prefix(&self) -> &str {
+        let start = match &self.backend {
+            SessionBackend::Native(handle) => handle.stop_start,
+            SessionBackend::Fallback(fallback) => fallback.stop_start,
+        };
+        start.map_or("", |offset| &self.delivered_content()[offset..])
+    }
+
     /// Finalise the stream, flushing any pending deltas plus optional final text and blocks.
+    /// Retry with the same final text after a partially acknowledged delivery.
     pub async fn finish(
         &mut self,
         options: &SlackStopStreamOptions,
@@ -323,10 +335,15 @@ impl<'adapter> SlackStreamSession<'adapter> {
         self.ensure_active()?;
         let valid_blocks = validate_stop_blocks(options.blocks.as_ref())?.cloned();
         let final_delta = options.final_text.as_deref().unwrap_or_default();
-        if !final_delta.is_empty() {
-            self.ensure_within_budget(final_delta.len())?;
-        }
-        self.finish_backend(final_delta, valid_blocks).await?;
+        let remaining = super::remaining_final_text(final_delta, self.delivered_final_prefix())?;
+        self.ensure_within_budget(remaining.len())?;
+        // Native stop tracks its own prefix for direct API callers as well.
+        let text = if matches!(self.backend, SessionBackend::Native(_)) {
+            final_delta
+        } else {
+            remaining
+        };
+        self.finish_backend(text, valid_blocks).await?;
         self.state = SlackStreamState::Finished;
         Ok(self.build_summary())
     }
@@ -391,17 +408,30 @@ impl<'adapter> SlackStreamSession<'adapter> {
     }
 
     async fn finish_fallback_text(&mut self, final_delta: &str) -> Result<(), GatewayError> {
+        let start = self.delivered_content().len() + self.pending_buffer.len();
         if self.can_coalesce_fallback_finish(final_delta) {
             let combined = format!("{}{final_delta}", self.pending_buffer);
-            self.deliver_single_chunk(&combined).await?;
+            self.deliver_fallback_final(&combined, start).await?;
             self.pending_buffer.clear();
             return Ok(());
         }
         self.flush().await?;
         if !final_delta.is_empty() {
             for chunk in split_message(final_delta, self.chunk_limit_bytes) {
-                self.deliver_single_chunk(&chunk).await?;
+                self.deliver_fallback_final(&chunk, start).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn deliver_fallback_final(
+        &mut self,
+        chunk: &str,
+        start: usize,
+    ) -> Result<(), GatewayError> {
+        self.deliver_single_chunk(chunk).await?;
+        if let SessionBackend::Fallback(fallback) = &mut self.backend {
+            fallback.stop_start.get_or_insert(start);
         }
         Ok(())
     }
@@ -424,14 +454,16 @@ impl<'adapter> SlackStreamSession<'adapter> {
         self.prepare_finish_delivery(final_delta).await?;
         match &mut self.backend {
             SessionBackend::Native(handle) => {
-                let saved_pending = mem::take(&mut self.pending_buffer);
-                let result =
-                    stop_native_handle(self.adapter, handle, &saved_pending, final_delta, blocks)
-                        .await;
-                if result.is_err() {
-                    self.pending_buffer = saved_pending;
-                }
-                result
+                stop_native_handle(
+                    self.adapter,
+                    handle,
+                    &self.pending_buffer,
+                    final_delta,
+                    blocks,
+                )
+                .await?;
+                self.pending_buffer.clear();
+                Ok(())
             }
             SessionBackend::Fallback(fallback) => {
                 if let Some(block_array) = blocks.as_ref() {

@@ -116,6 +116,133 @@ async fn native_test_server(
     (server, adapter)
 }
 
+async fn stall_once(
+    server: &MockServer,
+    endpoint: &str,
+    body: &Value,
+) -> std::sync::Arc<tokio::sync::Notify> {
+    let seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = seen.clone();
+    Mock::given(method("POST"))
+        .and(path(endpoint))
+        .and(body_json(body.clone()))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(503).set_delay(std::time::Duration::from_secs(30))
+        })
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(server)
+        .await;
+    seen
+}
+
+async fn drop_after_request<T>(
+    operation: impl std::future::Future<Output = T>,
+    arrived: &tokio::sync::Notify,
+) {
+    tokio::select! {
+        _ = operation => panic!("request must still be pending"),
+        signal = tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified()) => {
+            signal.expect("request arrived");
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_native_flush_and_stop_retain_only_pending_text() {
+    let (server, adapter) = native_test_server(
+        "C2",
+        "1.0",
+        &[(
+            "/chat.appendStream",
+            json!({"channel":"C2","ts":"1.0","markdown_text":"abcd"}),
+            json!({"ok":true}),
+        )],
+    )
+    .await;
+    let tail = json!({"channel":"C2","ts":"1.0","markdown_text":"ef"});
+    let stalled = stall_once(&server, "/chat.appendStream", &tail).await;
+    let request = SlackStartStreamRequest::new("C2")
+        .with_max_chunk_bytes(4)
+        .with_buffer_threshold_bytes(4);
+    let mut session = adapter
+        .start_or_fallback_stream(&request)
+        .await
+        .expect("start");
+    drop_after_request(session.append("abcdef"), &stalled).await;
+    assert_eq!(session.pending_bytes(), 2);
+    assert_eq!(session.delivered_content(), "abcd");
+    let stop = SlackStopStreamOptions::new();
+    let stalled = stall_once(&server, "/chat.stopStream", &tail).await;
+    drop_after_request(session.finish(&stop), &stalled).await;
+    assert_eq!(session.pending_bytes(), 2);
+    mount_json_posts(&server, &[("/chat.stopStream", tail, json!({"ok":true}))]).await;
+    assert_eq!(
+        session.finish(&stop).await.expect("retry").content,
+        "abcdef"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_fallback_finish_resumes_after_the_first_post() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    mount_json_posts(
+        &server,
+        &[
+            (
+                "/chat.startStream",
+                json!({"channel":"C2"}),
+                json!({"ok":false,"error":"unknown_method"}),
+            ),
+            (
+                "/chat.postMessage",
+                json!({"channel":"C2","text":"abcd"}),
+                json!({"ok":true,"ts":"1.0"}),
+            ),
+        ],
+    )
+    .await;
+    let tail = json!({"channel":"C2","thread_ts":"1.0","text":"ef"});
+    let stalled = stall_once(&server, "/chat.postMessage", &tail).await;
+    let request = SlackStartStreamRequest::new("C2").with_max_chunk_bytes(4);
+    let mut session = adapter
+        .start_or_fallback_stream(&request)
+        .await
+        .expect("start");
+    let stop = SlackStopStreamOptions::new().with_final_text("abcdef");
+    drop_after_request(session.finish(&stop), &stalled).await;
+    assert_eq!(session.delivered_content(), "abcd");
+    mount_json_posts(
+        &server,
+        &[("/chat.postMessage", tail, json!({"ok":true,"ts":"2.0"}))],
+    )
+    .await;
+    assert_eq!(
+        session.finish(&stop).await.expect("retry").content,
+        "abcdef"
+    );
+}
+
+#[tokio::test]
+async fn oversized_serialised_blocks_are_rejected_before_delivery() {
+    let (server, adapter) = native_test_server("C2", "2.0", &[]).await;
+    let request = SlackStartStreamRequest::new("C2");
+    let mut session = adapter
+        .start_or_fallback_stream(&request)
+        .await
+        .expect("start");
+    let stop = SlackStopStreamOptions::new().with_blocks(json!(["\n".repeat(32 * 1024)]));
+    let err = session.finish(&stop).await.expect_err("serialised size");
+    assert!(err.to_string().contains("64 KiB"));
+    let SessionBackend::Native(handle) = &mut session.backend else {
+        panic!("native stream")
+    };
+    assert!(adapter.stop_stream(handle, &stop).await.is_err());
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+}
+
 #[tokio::test]
 async fn native_session_retains_unsent_suffix_when_flush_fails() {
     let (_server, adapter) = native_test_server(
@@ -223,6 +350,53 @@ async fn native_session_restores_pending_buffer_when_stop_fails() {
     let summary = session.finish(&stop_opts).await.expect("retry finish");
     assert_eq!(summary.content, "123");
     assert_eq!(summary.chunks_sent, 1);
+}
+
+#[tokio::test]
+async fn native_finish_retries_only_the_unacknowledged_tail() {
+    let (server, adapter) = native_test_server(
+        "C2",
+        "20.4",
+        &[(
+            "/chat.appendStream",
+            json!({"channel": "C2", "ts": "20.4", "markdown_text": "1234"}),
+            json!({"ok": true}),
+        )],
+    )
+    .await;
+    let stop_body = json!({"channel": "C2", "ts": "20.4", "markdown_text": "56"});
+    Mock::given(method("POST"))
+        .and(path("/chat.stopStream"))
+        .and(body_json(stop_body.clone()))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let req = SlackStartStreamRequest::new("C2")
+        .with_max_chunk_bytes(4)
+        .with_max_total_bytes(6);
+    let mut session = adapter.start_or_fallback_stream(&req).await.expect("start");
+    let options = SlackStopStreamOptions::new().with_final_text("123456");
+    assert!(session.finish(&options).await.is_err());
+    assert_eq!(session.delivered_content(), "1234");
+    assert!(session.append("!").await.is_err());
+    assert!(session
+        .finish(&SlackStopStreamOptions::new().with_final_text("wrong"))
+        .await
+        .is_err());
+    if let SessionBackend::Native(handle) = &mut session.backend {
+        assert!(adapter.append_stream(handle, "!").await.is_err());
+    }
+    mount_json_posts(
+        &server,
+        &[("/chat.stopStream", stop_body, json!({"ok": true}))],
+    )
+    .await;
+    let summary = session.finish(&options).await.expect("retry");
+    assert_eq!(summary.content, "123456");
+    assert_eq!(summary.chunks_sent, 2);
+    assert_eq!(server.received_requests().await.expect("requests").len(), 4);
 }
 
 #[tokio::test]

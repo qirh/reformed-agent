@@ -75,10 +75,19 @@ fn build_native_handle(
         ts,
         thread_ts,
         streamed_content,
+        stop_start: None,
         chunks_sent,
         max_chunk_bytes,
         max_total_bytes: request.effective_max_total_bytes(),
         stopped: false,
+    })
+}
+
+// The API may have acknowledged a prefix of the final text before a later
+// request failed. A retry must agree with that prefix and send only its tail.
+fn remaining_final_text<'a>(text: &'a str, delivered: &str) -> Result<&'a str, GatewayError> {
+    text.strip_prefix(delivered).ok_or_else(|| {
+        GatewayError::SendFailed("Slack finish changed already delivered text".into())
     })
 }
 
@@ -174,6 +183,11 @@ impl SlackAdapter {
         if delta.is_empty() {
             return Ok(());
         }
+        if handle.stop_start.is_some() {
+            return Err(GatewayError::SendFailed(
+                "Slack stop partially delivered. Retry stop instead of appending.".into(),
+            ));
+        }
         ensure_handle_budget(handle, delta.len())?;
         let chunks = split_message(delta, handle.max_chunk_bytes);
         for chunk in chunks {
@@ -261,11 +275,14 @@ impl SlackAdapter {
         let Some(text) = final_text.filter(|value| !value.is_empty()) else {
             return Ok(None);
         };
+        let start = handle.stop_start.unwrap_or(handle.streamed_content.len());
+        let text = remaining_final_text(text, &handle.streamed_content[start..])?;
         ensure_handle_budget(handle, text.len())?;
         let mut chunks = split_message(text, handle.max_chunk_bytes);
         let tail = chunks.pop();
         for chunk in chunks {
             self.append_stream_single_chunk(handle, &chunk).await?;
+            handle.stop_start = Some(start);
         }
         Ok(tail)
     }
