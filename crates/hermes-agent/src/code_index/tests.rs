@@ -230,9 +230,12 @@ fn incremental_refresh_indexes_go_and_evicts_files_over_the_size_limit() {
     assert!(!should_skip_dir(Path::new("/")));
     assert!(!looks_like_identifier(""));
     assert!(!looks_like_identifier("1abc"));
-    assert!(collect_source_files(&root.join("missing"), 5).is_empty());
+    assert!(open_workspace(&root.join("missing")).is_none());
     fs::write(root.join("extra.rs"), "fn extra() {}").unwrap();
-    assert_eq!(collect_source_files(root, 1).len(), 1);
+    assert_eq!(
+        collect_source_files(&open_workspace(&root.canonicalize().unwrap()).unwrap(), 1).len(),
+        1
+    );
 }
 
 /// The repository map and references, to compare an index with a fresh scan.
@@ -297,8 +300,11 @@ fn with_listing_stamp_replaces_read_stamp_with_listing_stamp() {
     let temp = tempfile::tempdir().expect("tempdir");
     let file_path = temp.path().join("a.rs");
     fs::write(&file_path, "fn a() {}\n").expect("write a.rs");
-    let canonical_root = fs::canonicalize(temp.path()).expect("canonical root");
-    let indexed = index_file(&file_path, &canonical_root, 4096).expect("index file");
+    let root = open_workspace(&temp.path().canonicalize().unwrap()).unwrap();
+    let indexed = index_file(Path::new("a.rs"), &root, 4096).expect("index file");
+    let size = fs::metadata(&file_path).unwrap().len() as usize;
+    assert!(index_file(Path::new("a.rs"), &root, size).is_some());
+    assert!(index_file(Path::new("a.rs"), &root, size - 1).is_none());
     let older = Stamp {
         len: 1,
         modified: SystemTime::UNIX_EPOCH,

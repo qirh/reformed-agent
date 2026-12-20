@@ -89,6 +89,9 @@ fn find_references_unicode_boundary_scan_matches_exact_identifiers() {
         "let runé = 4;\n",
         "érun();\n",
         "“run”\n",
+        "run\u{301}\n",
+        "\u{203f}run\n",
+        "run\u{200d}\n",
     );
     fs::write(tmp.path().join("scan.rs"), source).expect("write scan.rs");
 
@@ -113,6 +116,39 @@ fn symbols_helpers_cover_extensions_and_labels() {
     let syms = extract_symbols(Path::new("widget.js"), js);
     let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["Widget", "Id"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_parent_cannot_redirect_the_index_read() {
+    let (_tmp, root, outside, _) = repo_with_outside_source("lib.rs", "fn outside() {}");
+    let src = root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("lib.rs"), "fn inside() {}").unwrap();
+    let workspace = open_workspace(&root.canonicalize().unwrap()).unwrap();
+    let relative = Path::new("src/lib.rs");
+    assert!(index_file(relative, &workspace, 4096).is_some());
+    fs::rename(&src, root.join("old")).unwrap();
+    std::os::unix::fs::symlink(outside, &src).unwrap();
+    assert!(index_file(relative, &workspace, 4096).is_none());
+    assert!(collect_source_files(&workspace, 10)
+        .iter()
+        .all(|(path, _)| path != relative));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_workspace_with_a_link_cannot_retarget_a_refresh() {
+    let (_tmp, root, outside, _) = repo_with_outside_source("lib.rs", "fn outside() {}");
+    fs::write(root.join("lib.rs"), "fn inside() {}").unwrap();
+    let mut index = CodeIndex::new(&root, CodeIndexConfig::default());
+    assert_eq!(index.refresh_full().files_indexed, 1);
+    fs::rename(&root, root.with_file_name("old")).unwrap();
+    std::os::unix::fs::symlink(outside, &root).unwrap();
+    assert!(!index.same_scope(&CodeIndex::new(&root, CodeIndexConfig::default())));
+    index.refresh_paths([PathBuf::from("lib.rs")]);
+    assert!(index.list_file_symbols(Path::new("lib.rs"), 4).is_empty());
+    assert_eq!(index.refresh_full(), IndexStats::default());
 }
 
 #[cfg(unix)]

@@ -51,8 +51,18 @@ fn fusion_trace_redacts_query_and_enforces_size_cap() {
 
     let first_len = std::fs::metadata(&trace_path).expect("first meta").len();
     append_memory_fusion_trace_to(&trace_path, first_len, "capped query", 1, &selected);
+    append_memory_fusion_trace_to(&trace_path, first_len + 1, "too little room", 1, &selected);
     let second_len = std::fs::metadata(&trace_path).expect("second meta").len();
     assert_eq!(second_len, first_len);
+}
+
+#[test]
+fn a_trace_row_must_fit_in_full_including_its_newline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("trace");
+    super::fusion::append_trace_row(&path, 3, "{}\n");
+    super::fusion::append_trace_row(&path, 5, "{}\n");
+    assert_eq!(std::fs::read(path).unwrap(), b"{}\n");
 }
 
 #[test]

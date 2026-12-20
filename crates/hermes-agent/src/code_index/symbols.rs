@@ -186,7 +186,9 @@ pub(super) fn looks_like_identifier(name: &str) -> bool {
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    // Use the same Unicode word class as the original regex boundaries.
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w").expect("valid word class"));
+    WORD.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 pub(super) fn contains_identifier(line: &str, ident: &str) -> bool {

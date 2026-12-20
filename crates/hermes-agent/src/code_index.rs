@@ -6,8 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+
+use hermes_config::pinned_dir::{PinnedDir, PinnedDirOpen, PinnedEntryKind};
 
 mod symbols;
 
@@ -146,6 +148,7 @@ pub struct IndexStats {
 #[derive(Debug, Clone)]
 pub struct CodeIndex {
     workspace_root: PathBuf,
+    canonical_root: PathBuf,
     config: CodeIndexConfig,
     files: HashMap<PathBuf, IndexedFile>,
     last_refresh: Option<Instant>,
@@ -154,8 +157,13 @@ pub struct CodeIndex {
 
 impl CodeIndex {
     pub fn new(workspace_root: impl Into<PathBuf>, config: CodeIndexConfig) -> Self {
+        let workspace_root = workspace_root.into();
+        // Resolve configured aliases once. A later swap must not change the scope of a refresh.
+        let canonical_root =
+            fs::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
         Self {
-            workspace_root: workspace_root.into(),
+            workspace_root,
+            canonical_root,
             config,
             files: HashMap::new(),
             last_refresh: None,
@@ -183,7 +191,9 @@ impl CodeIndex {
     /// Whether `other` indexes the same folder with the same settings, so either can stand in
     /// for the other.
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
-        self.workspace_root == other.workspace_root && self.config == other.config
+        self.workspace_root == other.workspace_root
+            && self.canonical_root == other.canonical_root
+            && self.config == other.config
     }
 
     /// Makes the next [`Self::ensure_fresh`] refresh, however recent the last refresh.
@@ -210,13 +220,13 @@ impl CodeIndex {
             return IndexStats::default();
         }
         let mut stats = IndexStats::default();
-        let Ok(canonical_root) = fs::canonicalize(&self.workspace_root) else {
+        let Some(root) = open_workspace(&self.canonical_root) else {
             self.files.clear();
             self.last_refresh = Some(Instant::now());
             self.last_stats = stats.clone();
             return stats;
         };
-        let candidates = collect_source_files(&self.workspace_root, self.config.max_indexed_files);
+        let candidates = collect_source_files(&root, self.config.max_indexed_files);
         stats.files_scanned = candidates.len();
 
         let mut previous = std::mem::take(&mut self.files);
@@ -230,8 +240,7 @@ impl CodeIndex {
                 Some(file) => file,
                 None => {
                     stats.files_read += 1;
-                    let Some(file) = index_file(&abs, &canonical_root, self.config.max_file_bytes)
-                    else {
+                    let Some(file) = index_file(&path, &root, self.config.max_file_bytes) else {
                         continue;
                     };
                     // The listing's stamp, taken before the read: a change after it shows as
@@ -257,7 +266,8 @@ impl CodeIndex {
         if !self.config.enabled {
             return;
         }
-        let Ok(canonical_root) = fs::canonicalize(&self.workspace_root) else {
+        let Some(root) = open_workspace(&self.canonical_root) else {
+            self.files.clear();
             return;
         };
         for path in paths {
@@ -265,7 +275,11 @@ impl CodeIndex {
             if !is_indexable_source_path(&abs) {
                 continue;
             }
-            if let Some(indexed) = index_file(&abs, &canonical_root, self.config.max_file_bytes) {
+            let indexed = abs
+                .strip_prefix(&self.workspace_root)
+                .ok()
+                .and_then(|relative| index_file(relative, &root, self.config.max_file_bytes));
+            if let Some(indexed) = indexed {
                 self.files.insert(abs, indexed);
             } else {
                 self.files.remove(&abs);
@@ -366,29 +380,58 @@ impl CodeIndex {
     }
 }
 
+fn open_workspace(path: &Path) -> Option<PinnedDir> {
+    let PinnedDirOpen::Opened(root) = PinnedDir::open_existing_checked(path) else {
+        return None;
+    };
+    Some(root)
+}
+
+/// Reopen each component from the pinned workspace, never through a replaceable parent path.
+fn in_directory<T>(
+    root: &PinnedDir,
+    relative: &Path,
+    read: impl FnOnce(&PinnedDir) -> std::io::Result<T>,
+) -> Option<T> {
+    let mut current = None;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let PinnedDirOpen::Opened(dir) = current
+            .as_ref()
+            .unwrap_or(root)
+            .open_child_dir_checked(name)
+        else {
+            return None;
+        };
+        current = Some(dir);
+    }
+    read(current.as_ref().unwrap_or(root)).ok()
+}
+
 /// Up to `max_files` source files under `root`, each with its stamp from the directory listing
 /// (on Windows, without a further system call).
-fn collect_source_files(root: &Path, max_files: usize) -> Vec<(PathBuf, Option<Stamp>)> {
+fn collect_source_files(root: &PinnedDir, max_files: usize) -> Vec<(PathBuf, Option<Stamp>)> {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![PathBuf::new()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let Some(entries) = in_directory(root, &dir, PinnedDir::list_entries_with_stats) else {
             continue;
         };
-        for entry in entries.flatten() {
-            if let Ok(ft) = entry.file_type() {
-                let path = entry.path();
-                if ft.is_dir() {
-                    if should_skip_dir(&path) {
-                        continue;
-                    }
-                    stack.push(path);
-                } else if ft.is_file() && is_indexable_source_path(&path) {
-                    let stamp = entry.metadata().ok().as_ref().and_then(Stamp::of);
-                    out.push((path, stamp));
-                    if out.len() >= max_files {
-                        return out;
-                    }
+        for entry in entries {
+            let path = dir.join(entry.name);
+            if entry.kind == PinnedEntryKind::Directory && !should_skip_dir(&path) {
+                stack.push(path);
+            } else if entry.kind == PinnedEntryKind::RegularFile && is_indexable_source_path(&path)
+            {
+                let stamp = entry.modified.map(|modified| Stamp {
+                    len: entry.len,
+                    modified,
+                });
+                out.push((path, stamp));
+                if out.len() >= max_files {
+                    return out;
                 }
             }
         }
@@ -420,17 +463,6 @@ fn with_listing_stamp(mut file: IndexedFile, stamp: Option<Stamp>) -> IndexedFil
     file
 }
 
-fn open_regular_file_no_follow(path: &Path) -> Option<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    opts.open(path).ok()
-}
-
 fn read_bounded_utf8<R: std::io::Read>(reader: R, max_file_bytes: usize) -> Option<String> {
     use std::io::Read as _;
 
@@ -443,21 +475,13 @@ fn read_bounded_utf8<R: std::io::Read>(reader: R, max_file_bytes: usize) -> Opti
     String::from_utf8(buf).ok()
 }
 
-fn resolve_confined_regular_path(path: &Path, canonical_root: &Path) -> Option<PathBuf> {
-    let link_meta = fs::symlink_metadata(path).ok()?;
-    if !link_meta.file_type().is_file() {
+fn index_file(path: &Path, root: &PinnedDir, max_file_bytes: usize) -> Option<IndexedFile> {
+    let name = path.file_name()?;
+    let file = in_directory(root, path.parent()?, |dir| dir.open_regular_file(name))?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > max_file_bytes as u64 {
         return None;
     }
-    let canonical_path = fs::canonicalize(path).ok()?;
-    canonical_path
-        .starts_with(canonical_root)
-        .then_some(canonical_path)
-}
-
-fn index_file(path: &Path, canonical_root: &Path, max_file_bytes: usize) -> Option<IndexedFile> {
-    let canonical_path = resolve_confined_regular_path(path, canonical_root)?;
-    let file = open_regular_file_no_follow(&canonical_path)?;
-    let meta = file.metadata().ok()?;
     let content = read_bounded_utf8(file, max_file_bytes)?;
     let language = language_for_ext(path).to_string();
     let symbols = extract_symbols(path, &content);

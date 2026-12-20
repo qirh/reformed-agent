@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Maximum size in bytes for `memory-fusion-trace.jsonl` before appends are skipped.
+/// Maximum size in bytes for `memory-fusion-trace.jsonl`, including the final newline.
 const MAX_FUSION_TRACE_BYTES: u64 = 10 * 1024 * 1024;
 
 static ENTITY_RE: LazyLock<Regex> =
@@ -104,20 +104,33 @@ fn ensure_trace_parent(path: &Path) -> Option<()> {
     std::fs::create_dir_all(parent).ok()
 }
 
-fn open_trace_file(path: &Path, max_bytes: u64) -> Option<std::fs::File> {
+fn open_trace_file(path: &Path) -> Option<std::fs::File> {
     if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return None;
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
+    #[cfg(windows)]
+    opts.read(true); // Windows cannot lock an append-only handle.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.len() < max_bytes).then_some(file)
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+pub(super) fn append_trace_row(path: &Path, max_bytes: u64, row: &str) {
+    let Some(mut file) = open_trace_file(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else { return };
+    if meta.is_file() && row.len() as u64 <= max_bytes.saturating_sub(meta.len()) {
+        let _ = file.write_all(row.as_bytes());
+    }
 }
 
 pub(super) fn append_memory_fusion_trace_to(
@@ -130,9 +143,6 @@ pub(super) fn append_memory_fusion_trace_to(
     if ensure_trace_parent(path).is_none() {
         return;
     }
-    let Some(mut file) = open_trace_file(path, max_bytes) else {
-        return;
-    };
     let redacted_query = super::redact_memory_text(query);
     let row = serde_json::json!({
         "ts": hermes_core::time::now_rfc3339(),
@@ -141,7 +151,7 @@ pub(super) fn append_memory_fusion_trace_to(
         "selected": selected,
         "min_confidence": memory_fusion_min_confidence(),
     });
-    let _ = writeln!(file, "{row}");
+    append_trace_row(path, max_bytes, &format!("{row}\n"));
 }
 
 fn append_memory_fusion_trace(query: &str, considered: usize, selected: &[serde_json::Value]) {
