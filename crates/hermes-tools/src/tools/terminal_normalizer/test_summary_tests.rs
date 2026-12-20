@@ -1,6 +1,83 @@
 use super::*;
 
 #[test]
+fn quiet_pytest_reports_failure_without_a_banner() {
+    for summary in [
+        "1 failed, 2 passed in 0.02s",
+        "2 passed, 1 error in 72.00s (0:01:12)",
+    ] {
+        assert!(detect_hidden_test_failure(
+            "pytest -q | tee log",
+            0,
+            summary
+        ));
+        assert_eq!(
+            summarize_diagnostic_header(summary).as_deref(),
+            Some("[tests: 2 passed, 1 failed]")
+        );
+    }
+    for prose in [
+        "2 failed requests in 0.02s",
+        "2 failed in staging",
+        "2 failed in 0.1s on staging",
+        "2 failed in 0.1s (1:2:3:4)",
+        "2 failed in 0.1s (not a clock)",
+        "2 failed in NaNs",
+        "2 failed, 1 passed",
+        "=== retrying 2 failed requests ===",
+    ] {
+        assert!(!detect_hidden_test_failure("pytest -q", 0, prose));
+        assert_eq!(summarize_diagnostic_header(prose), None);
+    }
+}
+
+#[test]
+fn suite_load_failure_survives_passing_test_totals() {
+    let output = "Test Suites: 1 failed, 1 passed, 2 total\nTests: 4 passed, 4 total";
+    assert!(detect_hidden_test_failure("npm test", 0, output));
+    assert_eq!(
+        summarize_diagnostic_header(output).as_deref(),
+        Some("[tests: 4 passed, 0 failed, suites failed: 1]")
+    );
+}
+
+#[test]
+fn js_test_prose_is_not_a_summary() {
+    for line in [
+        "Tests: 1 failed, 1 todo, 2 of 4 total",
+        "Test Files  1 failed | 1 skipped (2)",
+        "Tests\t1 failed.",
+    ] {
+        assert!(detect_hidden_test_failure("npm test", 0, line));
+    }
+    for prose in [
+        "Tests covering 2 failed requests passed",
+        "Tests: 2 failed requests passed",
+        "Test Files  2 passed | 1 failed request recovered (3)",
+        "Test Suites: 1 failed backup restored",
+        "Tests: 1 failed, 2 of many total",
+        "Tests: 1 failed (again)",
+    ] {
+        assert!(!detect_hidden_test_failure("npm test", 0, prose));
+        assert_eq!(summarize_diagnostic_header(prose), None);
+    }
+}
+
+#[test]
+fn pytest_counts_only_reported_failures() {
+    assert_eq!(summarize_diagnostic_header("2 deselected in 0.02s"), None);
+    for line in [
+        "1 failed, 2 skipped, 1 warning, 2 xfailed, 1 xpassed in 1s",
+        "=== 1 failed, 2 skipped, 1 deselected, 1 rerun ===",
+    ] {
+        assert_eq!(
+            summarize_diagnostic_header(line).as_deref(),
+            Some("[tests: 0 passed, 1 failed, 2 skipped]")
+        );
+    }
+}
+
+#[test]
 fn detects_hidden_failures_across_cargo_pytest_and_js_runners() {
     let cases = [
         (

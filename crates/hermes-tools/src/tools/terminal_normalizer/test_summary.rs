@@ -416,18 +416,12 @@ fn cargo_line_failed(trimmed: &str) -> bool {
 }
 
 fn pytest_line_failed(trimmed: &str) -> bool {
-    trimmed.starts_with("===") && {
-        let body = trimmed.trim_matches(|c: char| c == '=' || c.is_ascii_whitespace());
-        count_before_keyword(body, "failed")
-            .saturating_add(count_before_keyword(body, "error"))
-            .saturating_add(count_before_keyword(body, "errors"))
-            > 0
-    }
+    diagnostic_header::pytest_counts(trimmed).is_some_and(|(_, failed, _)| failed > 0)
 }
 
 fn js_line_failed(trimmed: &str) -> bool {
-    strip_label_prefix(trimmed, &["Tests", "Test Suites", "Test Files"])
-        .is_some_and(|rest| count_before_keyword(rest, "failed") > 0)
+    diagnostic_header::js_counts(trimmed, &["Tests", "Test Suites", "Test Files"])
+        .is_some_and(|(_, failed, _)| failed > 0)
 }
 
 fn go_line_failed(trimmed: &str) -> bool {

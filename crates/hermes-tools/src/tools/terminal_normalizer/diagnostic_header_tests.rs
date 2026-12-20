@@ -119,7 +119,7 @@ fn summarizes_js_go_and_unittest_outputs() {
     let jest_suites = "Test Suites: 1 failed, 2 passed, 3 total\nTests:       0 total\n";
     assert_eq!(
         summarize_diagnostic_header(jest_suites),
-        Some("[tests: 2 passed, 1 failed]".to_string())
+        Some("[suites: 2 passed, 1 failed]".to_string())
     );
     let vitest =
         " Test Files  1 failed | 1 passed (2)\n      Tests  2 failed | 8 passed | 1 skipped (11)\n";

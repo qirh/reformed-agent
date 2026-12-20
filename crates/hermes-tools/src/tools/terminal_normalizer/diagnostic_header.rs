@@ -111,6 +111,80 @@ impl DiffTracker {
     }
 }
 
+/// Quiet pytest omits the surrounding equals signs but retains the elapsed time.
+pub(super) fn pytest_counts(line: &str) -> Option<(u64, u64, u64)> {
+    if !line.starts_with("===") && !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let body = line.trim_matches('=').trim();
+    let counts = if let Some((counts, elapsed)) = body.rsplit_once(" in ") {
+        let elapsed = if let Some((seconds, clock)) = elapsed.split_once(" (") {
+            let mut fields = clock.strip_suffix(')')?.split(':');
+            for _ in 0..3 {
+                parse_ascii_u64(fields.next()?)?;
+            }
+            if fields.next().is_some() {
+                return None;
+            }
+            seconds
+        } else {
+            elapsed
+        };
+        let seconds = elapsed.strip_suffix('s')?;
+        if let Some((whole, fraction)) = seconds.split_once('.') {
+            parse_ascii_u64(whole)?;
+            parse_ascii_u64(fraction)?;
+        } else {
+            parse_ascii_u64(seconds)?;
+        }
+        counts
+    } else if line.starts_with("===") && line.ends_with("===") {
+        body
+    } else {
+        return None;
+    };
+    let (mut passed, mut failed, mut skipped) = (0u64, 0u64, 0u64);
+    for item in counts.split(',') {
+        let (number, status) = item.trim().split_once(' ')?;
+        let n = parse_ascii_u64(number)?;
+        match status {
+            "passed" => passed = passed.saturating_add(n),
+            "failed" | "error" | "errors" => failed = failed.saturating_add(n),
+            "skipped" => skipped = skipped.saturating_add(n),
+            "warning" | "warnings" | "deselected" | "xfailed" | "xpassed" | "rerun" | "reruns" => {}
+            _ => return None,
+        }
+    }
+    Some((passed, failed, skipped))
+}
+
+pub(super) fn js_counts(line: &str, labels: &[&str]) -> Option<(u64, u64, u64)> {
+    let rest = strip_label_prefix(line, labels)?
+        .trim()
+        .trim_end_matches('.');
+    let counts = if let Some((counts, total)) = rest.rsplit_once(" (") {
+        parse_ascii_u64(total.strip_suffix(')')?)?;
+        counts
+    } else {
+        rest
+    };
+    let (mut passed, mut failed, mut skipped) = (0u64, 0u64, 0u64);
+    for item in counts.split([',', '|']) {
+        let (number, status) = item.trim().split_once(' ')?;
+        let n = parse_ascii_u64(number)?;
+        match status {
+            "passed" => passed = passed.saturating_add(n),
+            "failed" => failed = failed.saturating_add(n),
+            "skipped" => skipped = skipped.saturating_add(n),
+            "pending" | "todo" | "total" => {}
+            _ => {
+                parse_ascii_u64(status.strip_prefix("of ")?.strip_suffix(" total")?)?;
+            }
+        }
+    }
+    Some((passed, failed, skipped))
+}
+
 #[derive(Debug, Default)]
 struct TestTracker {
     saw_summary: bool,
@@ -155,19 +229,9 @@ impl TestTracker {
             );
             return true;
         }
-        self.feed_pytest_banner(trimmed)
-    }
-
-    fn feed_pytest_banner(&mut self, trimmed: &str) -> bool {
-        if !trimmed.starts_with("===") {
+        let Some((passed, failed, skipped)) = pytest_counts(trimmed) else {
             return false;
-        }
-        let body = trimmed.trim_matches(|c: char| c == '=' || c.is_ascii_whitespace());
-        let passed = count_before_keyword(body, "passed");
-        let failed = count_before_keyword(body, "failed")
-            .saturating_add(count_before_keyword(body, "error"))
-            .saturating_add(count_before_keyword(body, "errors"));
-        let skipped = count_before_keyword(body, "skipped");
+        };
         if passed.saturating_add(failed).saturating_add(skipped) == 0 {
             return false;
         }
@@ -176,22 +240,13 @@ impl TestTracker {
     }
 
     fn feed_js(&mut self, trimmed: &str) -> bool {
-        if let Some(rest) = strip_label_prefix(trimmed, &["Tests"]) {
-            let (p, f, s) = (
-                count_before_keyword(rest, "passed"),
-                count_before_keyword(rest, "failed"),
-                count_before_keyword(rest, "skipped"),
-            );
+        if let Some((p, f, s)) = js_counts(trimmed, &["Tests"]) {
             if p.saturating_add(f).saturating_add(s) > 0 {
                 self.record(p, f, s);
                 return true;
             }
         }
-        if let Some(rest) = strip_label_prefix(trimmed, &["Test Suites", "Test Files"]) {
-            let (p, f) = (
-                count_before_keyword(rest, "passed"),
-                count_before_keyword(rest, "failed"),
-            );
+        if let Some((p, f, _)) = js_counts(trimmed, &["Test Suites", "Test Files"]) {
             if p.saturating_add(f) > 0 {
                 self.js_suites.0 = true;
                 self.js_suites.1 = self.js_suites.1.saturating_add(p);
@@ -260,15 +315,22 @@ impl TestTracker {
         } else if self.go_pkgs.0.saturating_add(self.go_pkgs.1) > 0 {
             (self.go_pkgs.0, self.go_pkgs.1, 0)
         } else if self.js_suites.0 {
-            (self.js_suites.1, self.js_suites.2, 0)
+            return Some(format!(
+                "[suites: {} passed, {} failed]",
+                self.js_suites.1, self.js_suites.2
+            ));
         } else {
             return None;
         };
+        let mut badge = format!("[tests: {p} passed, {f} failed");
         if s > 0 {
-            Some(format!("[tests: {p} passed, {f} failed, {s} skipped]"))
-        } else {
-            Some(format!("[tests: {p} passed, {f} failed]"))
+            badge.push_str(&format!(", {s} skipped"));
         }
+        if self.js_suites.2 > 0 && f == 0 {
+            badge.push_str(&format!(", suites failed: {}", self.js_suites.2));
+        }
+        badge.push(']');
+        Some(badge)
     }
 }
 

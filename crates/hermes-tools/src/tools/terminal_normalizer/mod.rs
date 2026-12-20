@@ -122,13 +122,23 @@ pub fn normalize_terminal_stream_with_command(
     if stream.is_empty() {
         return String::new();
     }
-    let normalized = normalize_terminal_stream(stream, exit_code, already_compressed);
-    if detect_hidden_test_failure(command, exit_code, stream)
-        && !normalized.starts_with(HIDDEN_TEST_FAILURE_BANNER)
-    {
-        return format!("{HIDDEN_TEST_FAILURE_BANNER}\n{normalized}");
-    }
+    let mut normalized = normalize_terminal_stream(stream, exit_code, already_compressed);
+    warn_if_hidden_failure(command, exit_code, stream, &mut normalized);
     normalized
+}
+
+/// Warn once for the whole command, even when both streams report a failure.
+pub(super) fn warn_if_hidden_failure(
+    command: &str,
+    exit_code: i32,
+    stream: &str,
+    display: &mut String,
+) {
+    if !display.starts_with(HIDDEN_TEST_FAILURE_BANNER)
+        && detect_hidden_test_failure(command, exit_code, stream)
+    {
+        display.insert_str(0, &format!("{HIDDEN_TEST_FAILURE_BANNER}\n"));
+    }
 }
 
 fn process_stream_lines(line_slice: &[&str]) -> (Vec<LineItem>, StreamSignals, bool) {
