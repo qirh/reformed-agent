@@ -30,6 +30,13 @@ const ALLOWED_GUARD_ENV_EXACT: &[&str] = &[
     "HOMEDRIVE",
     "HOMEPATH",
     "LANG",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
     "LOCALAPPDATA",
     "LOGNAME",
     "NO_COLOR",
@@ -52,12 +59,16 @@ const ALLOWED_GUARD_ENV_EXACT: &[&str] = &[
     "USERNAME",
     "USERPROFILE",
     "WINDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
 ];
 
-/// Non-secret environment variable prefixes safe to forward to a tool guard hook.
-const ALLOWED_GUARD_ENV_PREFIXES: &[&str] = &["LC_", "XDG_"];
-
-/// Secret-name markers always rejected even under an allowed prefix.
+/// Secret-name markers forbidden even if a matching key is later added to the allowlist.
 const SECRET_ENV_NAME_MARKERS: &[&str] = &[
     "API_KEY",
     "TOKEN",
@@ -92,13 +103,6 @@ fn env_key_eq(key: &str, expected: &str) -> bool {
     }
 }
 
-fn env_key_starts_with(key: &str, prefix: &str) -> bool {
-    let Some(head) = key.get(..prefix.len()) else {
-        return false;
-    };
-    env_key_eq(head, prefix)
-}
-
 fn has_secret_env_marker(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     SECRET_ENV_NAME_MARKERS
@@ -114,9 +118,6 @@ pub(super) fn is_allowed_guard_env_key(key: &str) -> bool {
     ALLOWED_GUARD_ENV_EXACT
         .iter()
         .any(|allowed| env_key_eq(key, allowed))
-        || ALLOWED_GUARD_ENV_PREFIXES
-            .iter()
-            .any(|prefix| env_key_starts_with(key, prefix))
 }
 
 /// Builds a scrubbed child environment from `vars`, keeping only allowlisted
