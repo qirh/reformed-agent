@@ -1,6 +1,8 @@
+use super::*;
+
 const BOOTSTRAP_COMMAND_MAX_BYTES: usize = 2048;
-const BOOTSTRAP_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-const BOOTSTRAP_OUTPUT_MAX_BYTES: usize = 256 * 1024;
+pub(super) const DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub(super) const BOOTSTRAP_OUTPUT_MAX_BYTES: usize = 256 * 1024;
 
 static FORBIDDEN_BOOTSTRAP_SHELL_RE: std::sync::LazyLock<Option<Regex>> =
     std::sync::LazyLock::new(|| Regex::new(r"[`\n\r;]|&&|\|\||\||>>?|<<?|\$\(").ok());
@@ -60,26 +62,34 @@ const EXTRA_SCRUB_SUFFIXES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamCaptureMode {
+pub(super) enum StreamCaptureMode {
     Head,
     Tail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BoundedStreamCapture {
-    bytes: Vec<u8>,
-    truncated: bool,
+pub(super) struct BoundedStreamCapture {
+    pub(super) bytes: Vec<u8>,
+    pub(super) truncated: bool,
 }
 
-struct GuardedCommandOutput {
-    status: std::process::ExitStatus,
-    stdout: BoundedStreamCapture,
-    stderr: BoundedStreamCapture,
+pub(super) struct GuardedCommandOutput {
+    pub(super) status: std::process::ExitStatus,
+    pub(super) stdout: BoundedStreamCapture,
+    pub(super) stderr: BoundedStreamCapture,
 }
 
-enum GuardedCommandError {
-    Io(std::io::Error),
-    TimedOut(Duration),
+/// Skill bootstrap timeout: `HERMES_SKILL_BOOTSTRAP_TIMEOUT_SECS` when it is a
+/// positive whole number of seconds, otherwise 15 minutes.
+pub(super) fn bootstrap_command_timeout() -> Duration {
+    let raw = std::env::var("HERMES_SKILL_BOOTSTRAP_TIMEOUT_SECS").ok();
+    bootstrap_command_timeout_from(raw.as_deref())
+}
+
+pub(super) fn bootstrap_command_timeout_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT, Duration::from_secs)
 }
 
 fn contains_forbidden_bootstrap_shell_syntax(raw: &str) -> bool {
@@ -130,7 +140,9 @@ fn resolve_bootstrap_executable(
     })
 }
 
-fn parse_guarded_bootstrap_command(raw: &str) -> Result<ParsedBootstrapCommand, AgentError> {
+pub(super) fn parse_guarded_bootstrap_command(
+    raw: &str,
+) -> Result<ParsedBootstrapCommand, AgentError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AgentError::Config(
@@ -173,7 +185,9 @@ fn is_scrubbed_subprocess_env_key(key: &str) -> bool {
             .any(|suffix| upper.ends_with(suffix))
 }
 
-fn scrubbed_subprocess_env_from<I, K, V>(vars: I) -> std::collections::BTreeMap<String, String>
+pub(super) fn scrubbed_subprocess_env_from<I, K, V>(
+    vars: I,
+) -> std::collections::BTreeMap<String, String>
 where
     I: IntoIterator<Item = (K, V)>,
     K: Into<String>,
@@ -192,7 +206,7 @@ fn scrubbed_subprocess_env() -> std::collections::BTreeMap<String, String> {
     scrubbed_subprocess_env_from(vars)
 }
 
-fn append_bounded_stream_chunk(
+pub(super) fn append_bounded_stream_chunk(
     buf: &mut Vec<u8>,
     slice: &[u8],
     max_bytes: usize,
@@ -226,7 +240,7 @@ fn append_bounded_stream_chunk(
     }
 }
 
-async fn read_bounded_async_stream<R>(
+pub(super) async fn read_bounded_async_stream<R>(
     mut reader: R,
     max_bytes: usize,
     mode: StreamCaptureMode,
@@ -251,7 +265,7 @@ where
     })
 }
 
-async fn read_optional_bounded_stream<R>(
+pub(super) async fn read_optional_bounded_stream<R>(
     pipe: Option<R>,
     max_bytes: usize,
     mode: StreamCaptureMode,
@@ -268,39 +282,28 @@ where
     }
 }
 
-async fn run_scrubbed_bounded_command(
+/// Runs `cmd` with stdin closed and each output stream capped at
+/// `max_output_bytes`. The environment is left as the caller set it. Wrap the
+/// call in a timeout: dropping the future kills the child (`kill_on_drop`).
+pub(super) async fn run_bounded_command(
     cmd: &mut tokio::process::Command,
-    timeout: Duration,
     max_output_bytes: usize,
     mode: StreamCaptureMode,
-) -> Result<GuardedCommandOutput, GuardedCommandError> {
-    cmd.env_clear()
-        .envs(scrubbed_subprocess_env())
-        .stdin(Stdio::null())
+) -> std::io::Result<GuardedCommandOutput> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .suppress_windows_console()
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(GuardedCommandError::Io)?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let run = async {
-        let stdout_fut = read_optional_bounded_stream(stdout_pipe, max_output_bytes, mode);
-        let stderr_fut = read_optional_bounded_stream(stderr_pipe, max_output_bytes, mode);
-        let (status, stdout, stderr) = tokio::try_join!(child.wait(), stdout_fut, stderr_fut)?;
-        Ok::<_, std::io::Error>(GuardedCommandOutput {
-            status,
-            stdout,
-            stderr,
-        })
-    };
-    match tokio::time::timeout(timeout, run).await {
-        Ok(result) => result.map_err(GuardedCommandError::Io),
-        Err(_) => {
-            let _ = child.start_kill();
-            Err(GuardedCommandError::TimedOut(timeout))
-        }
-    }
+    let mut child = cmd.spawn()?;
+    let stdout_fut = read_optional_bounded_stream(child.stdout.take(), max_output_bytes, mode);
+    let stderr_fut = read_optional_bounded_stream(child.stderr.take(), max_output_bytes, mode);
+    let (status, stdout, stderr) = tokio::try_join!(child.wait(), stdout_fut, stderr_fut)?;
+    Ok(GuardedCommandOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn format_captured_stream(capture: &BoundedStreamCapture) -> String {
@@ -321,7 +324,9 @@ fn format_bootstrap_failure_body(stdout: String, stderr: String) -> (&'static st
     }
 }
 
-async fn execute_bootstrap_command_with_limits(
+/// Runs a skill's bootstrap command (third-party code) with secrets removed
+/// from its environment, its output capped and a timeout.
+pub(super) async fn execute_bootstrap_command_with_limits(
     skill_dir: &Path,
     command: &ParsedBootstrapCommand,
     timeout: Duration,
@@ -333,25 +338,27 @@ async fn execute_bootstrap_command_with_limits(
         PathBuf::from(&command.executable)
     };
     let mut process = tokio::process::Command::new(&exec_path);
-    process.args(&command.args).current_dir(skill_dir);
-    let output = run_scrubbed_bounded_command(
-        &mut process,
-        timeout,
-        max_output_bytes,
-        StreamCaptureMode::Head,
-    )
-    .await
-    .map_err(|err| match err {
-        GuardedCommandError::Io(io_err) => AgentError::Io(format!(
-            "Failed to execute bootstrap command '{}': {io_err}",
-            command.display
-        )),
-        GuardedCommandError::TimedOut(elapsed) => AgentError::Io(format!(
-            "Bootstrap command timed out after {}ms: {}",
-            elapsed.as_millis(),
-            command.display
-        )),
-    })?;
+    process
+        .args(&command.args)
+        .current_dir(skill_dir)
+        .env_clear()
+        .envs(scrubbed_subprocess_env());
+    let run = run_bounded_command(&mut process, max_output_bytes, StreamCaptureMode::Head);
+    let output = tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| {
+            AgentError::Io(format!(
+                "Bootstrap command timed out after {}ms: {}",
+                timeout.as_millis(),
+                command.display
+            ))
+        })?
+        .map_err(|io_err| {
+            AgentError::Io(format!(
+                "Failed to execute bootstrap command '{}': {io_err}",
+                command.display
+            ))
+        })?;
     let stdout = format_captured_stream(&output.stdout);
     let stderr = format_captured_stream(&output.stderr);
     if output.status.success() {

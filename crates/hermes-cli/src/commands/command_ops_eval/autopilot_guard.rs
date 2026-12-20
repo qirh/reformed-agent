@@ -1,16 +1,19 @@
+use super::*;
+
 const AUTOPILOT_PROBE_STREAM_MAX_BYTES: usize = 256 * 1024;
 const CONTEXTLATTICE_PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTEXTLATTICE_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONTEXTLATTICE_PREFLIGHT_MAX_JSON_BYTES: usize = 1024 * 1024;
+pub(super) const CONTEXTLATTICE_PREFLIGHT_MAX_JSON_BYTES: usize = 1024 * 1024;
 const CONTEXTLATTICE_LOOPBACK_ADDRS: [std::net::SocketAddr; 2] = [
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
     std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ValidatedContextLatticeBase {
-    base_url: String,
-    is_loopback: bool,
+pub(super) struct ValidatedContextLatticeBase {
+    pub(super) base_url: String,
+    pub(super) is_https: bool,
+    pub(super) is_loopback: bool,
 }
 
 fn autopilot_probe_report(
@@ -34,70 +37,63 @@ fn autopilot_probe_report(
     })
 }
 
-#[cfg(windows)]
-fn resolve_autopilot_bash_from_path(path_var: Option<&std::ffi::OsStr>) -> PathBuf {
-    path_var
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| dir.join("bash.exe"))
-        .find(|candidate| {
-            !candidate
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("\\system32\\")
-                && candidate.is_file()
-        })
-        .unwrap_or_else(|| PathBuf::from("bash"))
+/// Calls `shell` on a thread of its own: unlike `spawn_blocking`, a lookup
+/// still blocked when the probe times out does not hold up runtime shutdown.
+async fn lookup_shell_on_own_thread(shell: fn() -> String) -> std::io::Result<String> {
+    let (shell_tx, shell_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("shell-lookup".to_string())
+        .spawn(move || shell_tx.send(shell()))?;
+    shell_rx
+        .await
+        .map_err(|_| std::io::Error::other("shell lookup panicked"))
 }
 
-fn autopilot_probe_shell_program() -> PathBuf {
-    #[cfg(windows)]
-    {
-        resolve_autopilot_bash_from_path(std::env::var_os("PATH").as_deref())
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from("bash")
-    }
-}
-
-async fn run_guarded_autopilot_probe_command(
+/// Runs `command` under the `bash` that `shell` names. `shell` can stat slow
+/// `PATH` entries, so it runs off the async worker and within `timeout`. The
+/// command keeps the caller's environment: probe, SLO check and rollback
+/// commands are the operator's own and may need credentials.
+pub(super) async fn run_autopilot_probe_with_shell(
     command: &str,
     cwd: &Path,
     max_tail: usize,
     timeout: Duration,
+    shell: fn() -> String,
+) -> serde_json::Value {
+    let max_stream_bytes = AUTOPILOT_PROBE_STREAM_MAX_BYTES;
+    run_autopilot_probe_capped(command, cwd, max_tail, timeout, shell, max_stream_bytes).await
+}
+
+pub(super) async fn run_autopilot_probe_capped(
+    command: &str,
+    cwd: &Path,
+    max_tail: usize,
+    timeout: Duration,
+    shell: fn() -> String,
     max_stream_bytes: usize,
 ) -> serde_json::Value {
     let started = jiff::Timestamp::now();
-    let mut child = tokio::process::Command::new(autopilot_probe_shell_program());
-    child.arg("-lc").arg(command).current_dir(cwd);
-    let result = run_scrubbed_bounded_command(
-        &mut child,
-        timeout,
-        max_stream_bytes,
-        StreamCaptureMode::Tail,
-    )
+    let output = tokio::time::timeout(timeout, async {
+        let shell = lookup_shell_on_own_thread(shell).await?;
+        let mut child = tokio::process::Command::new(shell);
+        child.arg("-lc").arg(command).current_dir(cwd);
+        run_bounded_command(&mut child, max_stream_bytes, StreamCaptureMode::Tail).await
+    })
     .await;
     let finished = jiff::Timestamp::now();
-    let (exit_code, ok, stdout_tail, stderr_tail) = match result {
-        Ok(output) => {
-            let stdout_text = String::from_utf8_lossy(&output.stdout.bytes);
-            let stderr_text = String::from_utf8_lossy(&output.stderr.bytes);
-            (
-                output.status.code().unwrap_or(-1),
-                output.status.success(),
-                tail_chars(&stdout_text, max_tail),
-                tail_chars(&stderr_text, max_tail),
-            )
-        }
-        Err(GuardedCommandError::Io(err)) => {
-            (-1, false, String::new(), format!("spawn failed: {err}"))
-        }
-        Err(GuardedCommandError::TimedOut(elapsed)) => (
+    let (exit_code, ok, stdout_tail, stderr_tail) = match output {
+        Ok(Ok(output)) => (
+            output.status.code().unwrap_or(-1),
+            output.status.success(),
+            tail_chars(&String::from_utf8_lossy(&output.stdout.bytes), max_tail),
+            tail_chars(&String::from_utf8_lossy(&output.stderr.bytes), max_tail),
+        ),
+        Ok(Err(err)) => (-1, false, String::new(), format!("spawn failed: {err}")),
+        Err(_) => (
             -1,
             false,
             String::new(),
-            format!("timed out after {}ms", elapsed.as_millis()),
+            format!("timed out after {}ms", timeout.as_millis()),
         ),
     };
     autopilot_probe_report(
@@ -196,7 +192,7 @@ fn has_disallowed_contextlattice_url_chars(raw: &str, trimmed: &str) -> bool {
 
 fn parse_contextlattice_scheme(trimmed: &str) -> Result<(bool, &str), String> {
     let Some((scheme, after)) = trimmed.split_once("://") else {
-        return Err("ContextLattice URL must use https:// or canonical loopback http://".into());
+        return Err("ContextLattice URL must use http:// or https://".into());
     };
     if scheme.eq_ignore_ascii_case("https") {
         Ok((true, after))
@@ -204,12 +200,12 @@ fn parse_contextlattice_scheme(trimmed: &str) -> Result<(bool, &str), String> {
         Ok((false, after))
     } else {
         Err(format!(
-            "ContextLattice URL scheme '{scheme}' is disallowed; use https:// or loopback http://"
+            "ContextLattice URL scheme '{scheme}' is disallowed; use http:// or https://"
         ))
     }
 }
 
-fn validate_contextlattice_authority(after_scheme: &str, is_https: bool) -> Result<bool, String> {
+fn validate_contextlattice_authority(after_scheme: &str) -> Result<bool, String> {
     if after_scheme.contains(['?', '#']) {
         return Err("ContextLattice URL must not contain query or fragment components".into());
     }
@@ -219,20 +215,18 @@ fn validate_contextlattice_authority(after_scheme: &str, is_https: bool) -> Resu
             "ContextLattice URL must specify a valid host without embedded credentials".into(),
         );
     };
-    let raw_is_loopback = is_raw_canonical_loopback_host(raw_host, is_v6);
-    if !is_https && !raw_is_loopback {
-        return Err("ContextLattice HTTP URL must target canonical loopback".into());
-    }
-    Ok(raw_is_loopback)
+    Ok(is_raw_canonical_loopback_host(raw_host, is_v6))
 }
 
-fn validate_contextlattice_base_url(raw: &str) -> Result<ValidatedContextLatticeBase, String> {
+pub(super) fn validate_contextlattice_base_url(
+    raw: &str,
+) -> Result<ValidatedContextLatticeBase, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if has_disallowed_contextlattice_url_chars(raw, trimmed) {
         return Err("ContextLattice URL contains empty or disallowed characters".into());
     }
     let (is_https, after_scheme) = parse_contextlattice_scheme(trimmed)?;
-    let raw_is_loopback = validate_contextlattice_authority(after_scheme, is_https)?;
+    let raw_is_loopback = validate_contextlattice_authority(after_scheme)?;
     let parsed =
         reqwest::Url::parse(trimmed).map_err(|err| format!("Invalid ContextLattice URL: {err}"))?;
     let parsed_host = parsed.host_str().unwrap_or("");
@@ -241,11 +235,14 @@ fn validate_contextlattice_base_url(raw: &str) -> Result<ValidatedContextLattice
     }
     Ok(ValidatedContextLatticeBase {
         base_url: trimmed.to_string(),
+        is_https,
         is_loopback: raw_is_loopback,
     })
 }
 
-fn build_contextlattice_http_client(is_loopback: bool) -> Result<reqwest::Client, reqwest::Error> {
+pub(super) fn build_contextlattice_http_client(
+    is_loopback: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(CONTEXTLATTICE_PREFLIGHT_CONNECT_TIMEOUT)
         .timeout(CONTEXTLATTICE_PREFLIGHT_TIMEOUT)
@@ -409,6 +406,23 @@ async fn run_contextlattice_preflight_with_validated_base<E: std::fmt::Display>(
     )
 }
 
+/// Plain HTTP to a host other than loopback is what the agent itself uses for
+/// such a URL, so the preflight neither fails nor sends anything: it reports a
+/// skipped, passing section with a warning.
+fn skipped_contextlattice_preflight(base: &str, started: jiff::Timestamp) -> serde_json::Value {
+    let mut report = autopilot_probe_report(
+        "ContextLattice preflight (skipped)",
+        0,
+        true,
+        started,
+        jiff::Timestamp::now(),
+        String::new(),
+        format!("warning: preflight skipped for non-loopback plain-HTTP URL {base}"),
+    );
+    report["skipped"] = serde_json::Value::from("non-loopback http");
+    report
+}
+
 async fn run_contextlattice_preflight_with_builder<E, F>(
     raw_base: &str,
     build_client: F,
@@ -432,6 +446,9 @@ where
             );
         }
     };
+    if !validated.is_https && !validated.is_loopback {
+        return skipped_contextlattice_preflight(&validated.base_url, started);
+    }
     run_contextlattice_preflight_with_validated_base(
         &validated.base_url,
         build_client(validated.is_loopback),
@@ -440,16 +457,16 @@ where
     .await
 }
 
-async fn run_contextlattice_preflight_for_url(raw_base: &str) -> serde_json::Value {
+pub(super) async fn run_contextlattice_preflight_for_url(raw_base: &str) -> serde_json::Value {
     run_contextlattice_preflight_with_builder(raw_base, build_contextlattice_http_client).await
 }
 
-async fn run_contextlattice_preflight_section() -> serde_json::Value {
+pub(super) async fn run_contextlattice_preflight_section() -> serde_json::Value {
     run_contextlattice_preflight_for_url(&contextlattice_orchestrator_url()).await
 }
 
 #[cfg(test)]
-async fn run_contextlattice_preflight_with_client<E: std::fmt::Display>(
+pub(super) async fn run_contextlattice_preflight_with_client<E: std::fmt::Display>(
     client_result: Result<reqwest::Client, E>,
 ) -> serde_json::Value {
     run_contextlattice_preflight_with_builder(&contextlattice_orchestrator_url(), |_| client_result)

@@ -395,7 +395,7 @@ async fn execute_bootstrap_command(
     execute_bootstrap_command_with_limits(
         skill_dir,
         command,
-        BOOTSTRAP_COMMAND_TIMEOUT,
+        bootstrap_command_timeout(),
         BOOTSTRAP_OUTPUT_MAX_BYTES,
     )
     .await

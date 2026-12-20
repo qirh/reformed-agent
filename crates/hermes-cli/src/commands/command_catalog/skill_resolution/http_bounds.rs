@@ -1,18 +1,19 @@
-const REGISTRY_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
-const REGISTRY_MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
-const REGISTRY_SKILL_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const REGISTRY_ARCHIVE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const REGISTRY_PREALLOC_CAP_BYTES: usize = 64 * 1024;
-const REGISTRY_DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
+use super::*;
+
+pub(super) const REGISTRY_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+pub(super) const REGISTRY_MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const REGISTRY_SKILL_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const REGISTRY_ARCHIVE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const REGISTRY_DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 const REGISTRY_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(40);
 
-struct GitHubSkillFetchEndpoints<'a> {
-    raw_base: &'a str,
-    api_base: &'a str,
-    api_request: fn(&reqwest::Client, &str, &str) -> reqwest::RequestBuilder,
+pub(super) struct GitHubSkillFetchEndpoints<'a> {
+    pub(super) raw_base: &'a str,
+    pub(super) api_base: &'a str,
+    pub(super) api_request: fn(&reqwest::Client, &str, &str) -> reqwest::RequestBuilder,
 }
 
-async fn read_bounded_http_bytes_raw(
+pub(super) async fn read_bounded_http_bytes_raw(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Bytes, String> {
@@ -24,11 +25,7 @@ async fn read_bounded_http_bytes_raw(
             "response exceeded maximum size of {max_bytes} bytes"
         ));
     }
-    let initial_cap = resp
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(REGISTRY_PREALLOC_CAP_BYTES).min(max_bytes));
-    let mut body = Vec::with_capacity(initial_cap);
+    let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|err| err.to_string())? {
         if chunk.len() > max_bytes.saturating_sub(body.len()) {
             return Err(format!(
@@ -40,7 +37,7 @@ async fn read_bounded_http_bytes_raw(
     Ok(Bytes::from(body))
 }
 
-async fn read_bounded_http_json_raw<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_bounded_http_json_raw<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<T, String> {
@@ -58,7 +55,7 @@ async fn read_bounded_registry_bytes(
         .map_err(|err| AgentError::Config(format!("{err_prefix}: {err}")))
 }
 
-async fn read_bounded_registry_json<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_bounded_registry_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     max_bytes: usize,
     err_prefix: &str,
@@ -68,7 +65,10 @@ async fn read_bounded_registry_json<T: serde::de::DeserializeOwned>(
         .map_err(|err| AgentError::Config(format!("{err_prefix}: {err}")))
 }
 
-async fn read_bounded_http_error_body(mut resp: reqwest::Response, max_bytes: usize) -> String {
+pub(super) async fn read_bounded_http_error_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> String {
     let mut buf = Vec::new();
     let mut truncated = false;
     while let Ok(Some(chunk)) = resp.chunk().await {
@@ -87,7 +87,7 @@ async fn read_bounded_http_error_body(mut resp: reqwest::Response, max_bytes: us
     text
 }
 
-async fn fetch_github_skill_file(
+pub(super) async fn fetch_github_skill_file(
     client: &reqwest::Client,
     source: &ResolvedSkillSource,
     endpoints: &GitHubSkillFetchEndpoints<'_>,
@@ -167,7 +167,7 @@ fn resolve_clawhub_version_tag(
     )))
 }
 
-async fn fetch_clawhub_version(
+pub(super) async fn fetch_clawhub_version(
     client: &reqwest::Client,
     registry: &str,
     slug: &str,
@@ -198,7 +198,7 @@ async fn fetch_clawhub_version(
     resolve_clawhub_version_tag(version_hint, &payload.latest_version.version, slug)
 }
 
-async fn download_clawhub_archive_attempt(
+pub(super) async fn download_clawhub_archive_attempt(
     client: &reqwest::Client,
     download_url: &str,
     slug: &str,
@@ -257,7 +257,7 @@ fn format_marketplace_suggestions(mut candidates: Vec<String>) -> String {
     }
 }
 
-fn select_claude_marketplace_skill(
+pub(super) fn select_claude_marketplace_skill(
     manifest: ClaudeMarketplaceManifest,
     requested: &str,
 ) -> Result<ResolvedSkillSource, AgentError> {

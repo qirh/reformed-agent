@@ -1,67 +1,16 @@
 use super::*;
 
+use super::http_test_fixtures::{
+    chunked_http_response, closed_loopback_base_url, raw_http_body, raw_http_declared_len,
+    spawn_raw_http_responses,
+};
+
 fn loopback_test_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("build loopback client")
-}
-
-pub(super) async fn closed_loopback_base_url() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind port");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
-    format!("http://{addr}")
-}
-
-pub(super) async fn spawn_raw_http_responses(
-    responses: Vec<Vec<u8>>,
-) -> (String, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind raw listener");
-    let base = format!("http://{}", listener.local_addr().expect("addr"));
-    let task = tokio::spawn(async move {
-        for payload in responses {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut req_buf = [0u8; 2048];
-            let _ = stream.read(&mut req_buf).await;
-            let _ = stream.write_all(&payload).await;
-            let _ = stream.shutdown().await;
-        }
-    });
-    (base, task)
-}
-
-pub(super) fn raw_http_header_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
-    let mut out = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes();
-    out.extend_from_slice(body);
-    out
-}
-
-pub(super) fn raw_http_body(status: &str, body: &[u8]) -> Vec<u8> {
-    raw_http_header_response(status, &format!("Content-Length: {}\r\n", body.len()), body)
-}
-
-pub(super) fn raw_http_declared_len(status: &str, declared_len: usize, body: &[u8]) -> Vec<u8> {
-    raw_http_header_response(status, &format!("Content-Length: {declared_len}\r\n"), body)
-}
-
-pub(super) fn chunked_http_response(status: &str, chunks: &[&[u8]]) -> Vec<u8> {
-    let head =
-        format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    let mut out = head.into_bytes();
-    for chunk in chunks {
-        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
-        out.extend_from_slice(chunk);
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"0\r\n\r\n");
-    out
 }
 
 fn minimal_skill_zip() -> Vec<u8> {
@@ -460,4 +409,66 @@ async fn bootstrap_exec_caps_output_reports_failures_and_times_out() {
         .expect_err("to")
         .to_string();
     assert!(m5.contains("timed out after"));
+}
+
+#[tokio::test]
+async fn bounded_http_reader_accepts_bodies_of_exactly_the_limit() {
+    let client = loopback_test_client();
+    let resps = vec![
+        raw_http_body("200 OK", b"0123456789"),
+        chunked_http_response("200 OK", &[b"01234", b"56789"]),
+        raw_http_body("500 Internal Server Error", b"eeeeeeee"),
+    ];
+    let (base, task) = spawn_raw_http_responses(resps).await;
+    for label in ["content-length", "chunked"] {
+        let r = client.get(&base).send().await.expect(label);
+        let body = read_bounded_http_bytes_raw(r, 10).await.expect(label);
+        assert_eq!(&body[..], &b"0123456789"[..], "{label}");
+    }
+    let r = client.get(&base).send().await.expect("error body");
+    assert_eq!(read_bounded_http_error_body(r, 8).await, "eeeeeeee");
+    task.await.expect("task");
+}
+
+#[test]
+fn bootstrap_timeout_defaults_to_15_minutes_and_honours_positive_override() {
+    assert_eq!(DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT, Duration::from_secs(900));
+    for (raw, secs) in [
+        (None, 900),
+        (Some(""), 900),
+        (Some("abc"), 900),
+        (Some("0"), 900),
+        (Some("-5"), 900),
+        (Some(" 1 "), 1),
+        (Some("7200"), 7200),
+    ] {
+        assert_eq!(
+            bootstrap_command_timeout_from(raw),
+            Duration::from_secs(secs),
+            "{raw:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_exec_uses_the_timeout_override() {
+    let dir = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .expect("j")
+        .expect("dir");
+    let _lock = crate::test_env_lock::lock_async().await;
+    let _guard = crate::test_env_lock::EnvGuard::capture(&["HERMES_SKILL_BOOTSTRAP_TIMEOUT_SECS"]);
+    std::env::remove_var("HERMES_SKILL_BOOTSTRAP_TIMEOUT_SECS");
+    assert_eq!(
+        bootstrap_command_timeout(),
+        DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT
+    );
+    std::env::set_var("HERMES_SKILL_BOOTSTRAP_TIMEOUT_SECS", "1");
+    assert_eq!(bootstrap_command_timeout(), Duration::from_secs(1));
+    let slow = shell_cmd("sleep 2", "ping -n 3 127.0.0.1 >nul");
+    let msg = execute_bootstrap_command(dir.path(), &slow)
+        .await
+        .expect_err("override")
+        .to_string();
+    assert!(msg.contains("timed out after 1000ms"), "{msg}");
 }

@@ -117,6 +117,18 @@ pub mod mcp_auth;
 mod review_command;
 mod settings_commands;
 
+#[path = "command_ops_eval/autopilot_guard.rs"]
+mod autopilot_guard;
+use autopilot_guard::*;
+#[path = "command_catalog/skill_resolution/bootstrap_exec.rs"]
+mod skill_bootstrap_exec;
+use skill_bootstrap_exec::*;
+#[path = "command_catalog/skill_resolution/http_bounds.rs"]
+mod skill_http_bounds;
+use skill_http_bounds::*;
+#[cfg(test)]
+mod http_test_fixtures;
+
 // The command surface is intentionally split by subsystem. These files are
 // included in the original item order so this refactor changes layout only;
 // follow-up passes can promote stable shards into stricter Rust submodules.

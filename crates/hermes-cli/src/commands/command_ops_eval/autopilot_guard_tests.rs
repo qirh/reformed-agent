@@ -1,27 +1,31 @@
 use super::*;
 
-use super::skill_resolution_sec_tests::{
+use super::http_test_fixtures::{
     chunked_http_response, closed_loopback_base_url, raw_http_body, raw_http_declared_len,
     raw_http_header_response, spawn_raw_http_responses,
 };
 
 #[test]
-fn contextlattice_url_validation_accepts_https_and_canonical_loopback() {
-    for (raw, expected_loopback) in [
-        ("http://127.0.0.1:8075", true),
-        ("http://127.0.0.2:8075/", true),
-        ("http://localhost:8075", true),
-        ("http://LOCALHOST:8075", true),
-        ("http://[::1]:8075", true),
-        ("http://[::1]", true),
-        ("https://127.0.0.1:8443", true),
-        ("https://cl.example.com", false),
-        ("https://cl.example.com/v1", false),
-        ("https://192.0.2.1:8443", false),
-        ("https://[2001:db8::1]:8443", false),
+fn contextlattice_url_validation_accepts_https_http_and_canonical_loopback() {
+    for (raw, expected_https, expected_loopback) in [
+        ("http://127.0.0.1:8075", false, true),
+        ("http://127.0.0.2:8075/", false, true),
+        ("http://localhost:8075", false, true),
+        ("http://LOCALHOST:8075", false, true),
+        ("http://[::1]:8075", false, true),
+        ("http://[::1]", false, true),
+        ("http://contextlattice:8075", false, false),
+        ("http://example.com:8075", false, false),
+        ("http://169.254.169.254", false, false),
+        ("https://127.0.0.1:8443", true, true),
+        ("https://cl.example.com", true, false),
+        ("https://cl.example.com/v1", true, false),
+        ("https://192.0.2.1:8443", true, false),
+        ("https://[2001:db8::1]:8443", true, false),
     ] {
         let validated = validate_contextlattice_base_url(raw)
             .unwrap_or_else(|e| panic!("expected valid url {raw}: {e}"));
+        assert_eq!(validated.is_https, expected_https, "{raw}");
         assert_eq!(validated.is_loopback, expected_loopback, "{raw}");
     }
     assert!(build_contextlattice_http_client(true).is_ok());
@@ -53,8 +57,6 @@ fn contextlattice_url_validation_rejects_bad_schemes_userinfo_and_aliases() {
         "http://127.0.0.1:0",
         "http://127.0.0.1:abc",
         "http://:8075",
-        "http://example.com:8075",
-        "http://169.254.169.254",
         "https://[not-ipv6]",
         "http://0177.0.0.1:8075",
         "http://2130706433:8075",
@@ -104,6 +106,20 @@ async fn contextlattice_preflight_blocks_redirects_and_rejected_urls() {
     assert_eq!(rejected["ok"], false);
     assert_eq!(rejected["exit_code"], -1);
     assert!(!rejected.to_string().contains("demo-token"));
+}
+
+#[tokio::test]
+async fn contextlattice_preflight_skips_non_loopback_plain_http_without_failing() {
+    let sec = run_contextlattice_preflight_for_url("http://contextlattice:8075").await;
+    assert_eq!(sec["ok"], true);
+    assert_eq!(sec["exit_code"], 0);
+    assert_eq!(sec["skipped"], "non-loopback http");
+    assert_eq!(sec["stdout_tail"], "");
+    assert!(sec["stderr_tail"]
+        .as_str()
+        .expect("stderr")
+        .contains("http://contextlattice:8075"));
+    assert!(autopilot_section_ok(&sec));
 }
 
 #[tokio::test]
@@ -162,7 +178,7 @@ async fn contextlattice_preflight_covers_healthy_invalid_json_and_client_err() {
 }
 
 #[tokio::test]
-async fn autopilot_probe_scrubs_secrets_and_caps_streams() {
+async fn autopilot_probe_keeps_operator_credentials_and_caps_streams() {
     let dir = tokio::task::spawn_blocking(tempfile::tempdir)
         .await
         .expect("join")
@@ -182,16 +198,16 @@ async fn autopilot_probe_scrubs_secrets_and_caps_streams() {
             Duration::from_secs(10),
         )
         .await;
+        assert_eq!(report["ok"], true);
         let out = report["stdout_tail"].as_str().expect("stdout");
-        assert!(
-            report["ok"] == true && out.contains("K=probe-kept") && !out.contains("probe-secret")
-        );
+        assert!(out.contains("K=probe-kept S=probe-secret"), "{out}");
     }
-    let capped = run_guarded_autopilot_probe_command(
+    let capped = run_autopilot_probe_capped(
         "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaTAIL_OK'",
         dir.path(),
         32,
         Duration::from_secs(10),
+        hermes_tools::tools::code_execution::host_bash,
         16,
     )
     .await;
@@ -231,11 +247,6 @@ async fn autopilot_probe_reports_spawn_error_and_timeout() {
         .as_str()
         .expect("timeout stderr")
         .contains("timed out after"));
-    #[cfg(windows)]
-    assert_eq!(
-        resolve_autopilot_bash_from_path(None),
-        PathBuf::from("bash")
-    );
 }
 
 #[test]
@@ -282,6 +293,17 @@ async fn bounded_stream_reader_supports_head_tail_none_and_io_error() {
     let mut trunc = false;
     append_bounded_stream_chunk(&mut buf, b"efg", 5, StreamCaptureMode::Tail, &mut trunc);
     assert_eq!((buf.as_slice(), trunc), (&b"cdefg"[..], true));
+    for (start, chunk, mode) in [
+        (&b""[..], &b"abcde"[..], StreamCaptureMode::Head),
+        (&b"ab"[..], &b"cde"[..], StreamCaptureMode::Head),
+        (&b""[..], &b"abcde"[..], StreamCaptureMode::Tail),
+        (&b"ab"[..], &b"cde"[..], StreamCaptureMode::Tail),
+    ] {
+        let mut buf = start.to_vec();
+        let mut trunc = false;
+        append_bounded_stream_chunk(&mut buf, chunk, 5, mode, &mut trunc);
+        assert_eq!((buf.as_slice(), trunc), (&b"abcde"[..], false), "{mode:?}");
+    }
     let none = read_optional_bounded_stream::<&[u8]>(None, 16, StreamCaptureMode::Head)
         .await
         .expect("none");
