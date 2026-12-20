@@ -165,7 +165,7 @@ fn git_bash_paths_become_drive_paths_on_windows_only() {
 async fn fixture_app(tmp: &Path) -> App {
     use clap::Parser;
     let cfg = tmp.join("config");
-    std::fs::create_dir_all(&cfg).unwrap();
+    tokio::fs::create_dir_all(&cfg).await.unwrap();
     let cli = crate::cli::Cli::try_parse_from([
         "hermes",
         "-C",
@@ -273,7 +273,9 @@ async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
         .content
         .as_deref()
         .is_some_and(|text| text.contains("only-in-linked-tree"))));
-    std::fs::write(wt.join("AGENTS.md"), "linked project instructions").unwrap();
+    tokio::fs::write(wt.join("AGENTS.md"), "linked project instructions")
+        .await
+        .unwrap();
     super::super::super::handle_slash_command(&mut app, "/init", &[])
         .await
         .unwrap();
