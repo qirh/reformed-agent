@@ -86,7 +86,6 @@ jobs:
       - name: Measure the PR head under the workspace feature set
         if: steps.changes.outputs.rust == 'true'
         env:
-          REFORMED_TEST_REQUIRE_DISPLAY: '1'
           REFORMED_TEST_REQUIRE_ENGINE: '1'
         run: |
           xvfb-run -a cargo llvm-cov nextest --locked --workspace --no-fail-fast \

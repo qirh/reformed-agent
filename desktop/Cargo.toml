@@ -11,7 +11,7 @@ description = "Reformed Agent Desktop: Tauri v2 desktop shell for Reformed Agent
 publish = false
 
 [[bin]]
-name = "reformed-desktop-tauri"
+name = "reformed-desktop"
 path = "src/main.rs"
 
 [dependencies]
