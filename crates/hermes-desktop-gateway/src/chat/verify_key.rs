@@ -434,6 +434,22 @@ mod sec_tests {
         assert_eq!(cl_err.0, PROVIDER_ERROR);
         assert!(cl_err.1.contains("size limit"));
 
+        // A body of exactly the limit is read.
+        let (exact_port, exact_task) = serve_raw_once(
+            "127.0.0.1:0",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"models\":[]}",
+        )
+        .await
+        .expect("bind ipv4 exact");
+        let exact = probe_unauthenticated_local_ollama_with_limit(
+            &format!("http://127.0.0.1:{exact_port}/v1"),
+            13,
+        )
+        .await
+        .expect("a body of exactly the limit should be read");
+        let _ = exact_task.await;
+        assert_eq!(exact, json!({ "valid": true }));
+
         let (chunked_port, chunked_task) = serve_raw_once(
             "127.0.0.1:0",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"models\":[]}\r\n0\r\n\r\n",
@@ -453,20 +469,25 @@ mod sec_tests {
 
     #[tokio::test]
     async fn ollama_probe_pins_ipv6_localhost() {
-        if let Some((v6_port, v6_task)) = serve_raw_once(
+        let (v6_port, v6_task) = serve_raw_once(
             "[::1]:0",
             b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"models\":[]}",
         )
         .await
-        {
-            let ok = probe_unauthenticated_local_ollama_with_limit(
-                &format!("http://localhost:{v6_port}/v1"),
-                1024,
-            )
-            .await
-            .expect("ipv6 localhost probe should succeed");
-            let _ = v6_task.await;
-            assert_eq!(ok, json!({ "valid": true }));
-        }
+        .expect("this test needs an IPv6 loopback address (::1)");
+        // Hold the same port on 127.0.0.1 without listening, so the probe's IPv4 attempt is
+        // refused and only the IPv6 server can answer.
+        let v4_hold = tokio::net::TcpSocket::new_v4().expect("ipv4 socket");
+        v4_hold
+            .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v6_port))
+            .expect("hold the same port on 127.0.0.1");
+        let ok = probe_unauthenticated_local_ollama_with_limit(
+            &format!("http://localhost:{v6_port}/v1"),
+            1024,
+        )
+        .await
+        .expect("ipv6 localhost probe should succeed");
+        let _ = v6_task.await;
+        assert_eq!(ok, json!({ "valid": true }));
     }
 }
