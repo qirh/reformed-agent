@@ -133,6 +133,37 @@ async fn conflict_backup_obstruction_fails_without_modifying_conflict_file() {
     );
 }
 
+#[tokio::test]
+async fn resolving_away_a_secret_keeps_the_old_text_in_the_backup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let conflict_file = tmp.path().join("merge.txt");
+    let secret = format!("sk-{}", "a".repeat(24));
+    let original = format!("<<<<<<< ours\n{secret}\n=======\nright\n>>>>>>> theirs\ntail\n");
+    tokio::fs::write(&conflict_file, &original)
+        .await
+        .expect("write conflict");
+
+    resolve_conflict(json!({
+        "action": "resolve",
+        "path": conflict_file,
+        "index": 0,
+        "choice": "theirs"
+    }))
+    .await
+    .expect("resolution that removes a secret succeeds");
+    assert_eq!(
+        tokio::fs::read_to_string(&conflict_file)
+            .await
+            .expect("resolved"),
+        "right\ntail\n"
+    );
+    let backup = conflict_file.with_extension("hermes-conflict-backup");
+    assert_eq!(
+        tokio::fs::read_to_string(&backup).await.expect("backup"),
+        original
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn conflict_backup_and_hash_edit_refuse_symlinks() {

@@ -73,46 +73,116 @@ async fn export_recursively_redacts_nested_secrets() {
     }
     assert!(disk.contains("api_key=<redacted>"), "{disk}");
     assert!(disk.contains("Bearer=<redacted>"), "{disk}");
-    assert!(disk.contains("password=<redacted>"), "{disk}");
+    assert!(disk.contains("[REDACTED_PASSWORD]"), "{disk}");
+}
+
+#[tokio::test]
+async fn export_redacts_env_json_flag_and_key_named_secrets() {
+    let (dir, _registry, handler) = temp_handler();
+    let outputs = [
+        "OPENAI_API_KEY=sk-abcdefghijklmnop",
+        "export GITHUB_TOKEN=ghp_abcdefghijkl",
+        r#"{"api_key": "abcdefghijkl"}"#,
+        "aws_secret_access_key=abcdEFGH1234",
+        "run --token abcdefghijklmn",
+        "password=abc+defghijklm",
+    ];
+    let mut rows: Vec<String> = outputs
+        .iter()
+        .map(|output| json!({"tool": "terminal", "output": output}).to_string())
+        .collect();
+    rows.push(
+        json!({"tool": "terminal", "params": {"api_key": 12345678, "access_token": "plainvalue123"}})
+            .to_string(),
+    );
+    tokio::fs::write(dir.path().join("raw.jsonl"), rows.join("\n"))
+        .await
+        .expect("write raw log");
+
+    let exported: Value = serde_json::from_str(
+        &handler
+            .execute(json!({"action": "export", "stream": "raw", "limit": 10}))
+            .await
+            .expect("export"),
+    )
+    .expect("export response json");
+    assert_eq!(exported["rows"], 7);
+    let disk = tokio::fs::read_to_string(exported["output"].as_str().expect("output path"))
+        .await
+        .expect("read exported file");
+    for leaked in [
+        "sk-abcdefghijklmnop",
+        "abcdefghijkl",
+        "abcdEFGH1234",
+        "abc+defghijklm",
+        "12345678",
+        "plainvalue123",
+    ] {
+        assert!(!disk.contains(leaked), "{leaked} leaked: {disk}");
+    }
+    assert!(disk.contains("terminal"), "{disk}");
 }
 
 #[test]
-fn streaming_log_reader_enforces_line_size_utf8_and_io_bounds() {
+fn streaming_log_reader_skips_over_long_lines_and_enforces_utf8_and_io_bounds() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sample = dir.path().join("bounded.jsonl");
-    let line_err = io::for_each_log_line_from_reader(
-        std::io::BufReader::new(b"12345678901\n".as_slice()),
-        &sample,
-        1024,
-        10,
-        |_| {},
-    )
-    .expect_err("oversized line must fail");
-    assert!(line_err.to_string().contains("line exceeds maximum length"));
-
-    let file_err = io::for_each_log_line_from_reader(
-        std::io::BufReader::new(b"12345\n67890\n".as_slice()),
-        &sample,
-        8,
-        16,
-        |_| {},
-    )
-    .expect_err("oversized log must fail");
-    assert!(file_err.to_string().contains("log exceeds maximum size"));
+    let collect = |input: &[u8]| {
+        let mut lines = Vec::new();
+        let bytes = io::for_each_log_line_from_reader(
+            std::io::BufReader::new(input),
+            &sample,
+            10,
+            |line| lines.push(line.map(str::to_owned)),
+        )
+        .expect("read lines");
+        (lines, bytes)
+    };
+    // Exactly at the cap (newline included) is kept.
+    assert_eq!(
+        collect(b"123456789\n".as_slice()),
+        (vec![Some("123456789".to_owned())], 10)
+    );
+    // One byte over, and a line far over the cap, are skipped whole.
+    assert_eq!(
+        collect(b"1234567890\nok\n123456789012345\nend".as_slice()),
+        (
+            vec![None, Some("ok".to_owned()), None, Some("end".to_owned())],
+            33
+        )
+    );
 
     let utf8_err = io::for_each_log_line_from_reader(
         std::io::BufReader::new([0xffu8, 0xfeu8, b'\n'].as_slice()),
         &sample,
-        64,
         16,
         |_| {},
     )
     .expect_err("invalid utf8 must fail");
     assert!(utf8_err.to_string().contains("invalid UTF-8"));
 
-    let io_err = io::for_each_log_line_from_reader(FailingBufReader, &sample, 64, 16, |_| {})
+    let io_err = io::for_each_log_line_from_reader(FailingBufReader, &sample, 16, |_| {})
         .expect_err("reader error must propagate");
     assert!(io_err.to_string().contains("simulated stream read error"));
+}
+
+#[test]
+fn tail_and_verify_skip_an_over_long_line_and_strip_crlf() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("raw.jsonl");
+    let mut body = format!("{{\"output\":\"{}\"}}\n", "x".repeat(1024 * 1024));
+    body.push_str("{\"ts\":\"t1\"}\r\n{\"ts\":\"t2\"}\r\nnot-json\r\n");
+    std::fs::write(&log, body).expect("write log");
+
+    let rows = tail_log_rows(&log, 5).expect("tail survives an over-long line");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["ts"], "t1");
+    assert_eq!(rows[1]["ts"], "t2");
+    assert_eq!(rows[2]["preview"], "not-json");
+
+    let summary = verify_log(&log).expect("verify survives an over-long line");
+    assert_eq!(summary.entries, 4);
+    assert_eq!(summary.parse_errors, 2);
 }
 
 #[test]
@@ -220,6 +290,22 @@ fn export_refuses_symlinks_and_writes_owner_only_permissions() {
         std::fs::read_to_string(&victim).expect("victim"),
         "untouched"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn export_follows_a_symlinked_log_dir_and_stays_inside_it() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real-logs");
+    std::fs::create_dir_all(&real).expect("mkdir real");
+    let linked = dir.path().join("linked-logs");
+    symlink(&real, &linked).expect("symlink log dir");
+
+    let out = export_path(&linked, &json!({"output_path": "ok.json"}), StreamKind::Raw)
+        .expect("linked log dir is accepted");
+    export_rows(&linked.join("raw.jsonl"), &out, StreamKind::Raw, 5).expect("write export");
+    assert!(real.join("exports").join("ok.json").is_file());
 }
 
 #[cfg(unix)]

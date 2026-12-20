@@ -99,7 +99,7 @@ impl PatchResult {
 // Parser
 // ---------------------------------------------------------------------------
 
-fn static_regex(pattern: &str) -> Regex {
+pub(crate) fn static_regex(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|e| panic!("invalid static regex: {e}"))
 }
 

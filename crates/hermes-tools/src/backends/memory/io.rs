@@ -56,14 +56,13 @@ pub(super) fn write_drift_backup_sync(
             bak_path.display()
         ))
     };
+    // The memories folder is the user's own store and may be linked
+    // elsewhere; only the backup file itself must not be a link.
     let parent = bak_path.parent().unwrap_or_else(|| Path::new("."));
-    let meta = std::fs::symlink_metadata(parent).map_err(|e| err(&e))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(err(&"backup parent is a symlink or not a directory"));
+    if !std::fs::metadata(parent).map_err(|e| err(&e))?.is_dir() {
+        return Err(err(&"backup parent is not a directory"));
     }
-    if std::fs::symlink_metadata(bak_path)
-        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
-    {
+    if std::fs::symlink_metadata(bak_path).is_ok_and(|meta| !meta.is_file()) {
         return Err(err(&"refusing symlink or non-regular backup path"));
     }
     hermes_config::atomic_write_owner_only(bak_path, raw.as_bytes()).map_err(|e| err(&e))

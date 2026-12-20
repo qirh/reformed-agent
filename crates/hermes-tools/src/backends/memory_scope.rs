@@ -118,10 +118,10 @@ pub fn ensure_private_project_memory_dir(binding: &WorkspaceBinding) -> Result<P
 fn validate_opened_regular(file: &File, path: &Path) -> Result<(), ToolError> {
     let meta = file
         .metadata()
-        .map_err(|e| io_err("Failed to stat opened memory file", path, e))?;
+        .map_err(|e| io_err("Failed to stat opened file", path, e))?;
     if !meta.is_file() {
         return Err(io_err(
-            "Opened memory path is not a regular file",
+            "Opened path is not a regular file",
             path,
             "invalid type",
         ));
@@ -133,23 +133,21 @@ fn map_open_error(path: &Path, err: std::io::Error) -> Result<Option<File>, Tool
     if err.kind() == std::io::ErrorKind::NotFound {
         Ok(None)
     } else {
-        Err(io_err("Failed to open memory file", path, err))
+        Err(io_err("Failed to open file", path, err))
     }
 }
 
 fn check_regular_metadata_nofollow(path: &Path) -> Result<bool, ToolError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            Err(io_err("Refusing symlinked memory file", path, "symlink"))
+            Err(io_err("Refusing symlinked file", path, "symlink"))
         }
-        Ok(meta) if !meta.is_file() => Err(io_err(
-            "Memory path is not a regular file",
-            path,
-            "invalid type",
-        )),
+        Ok(meta) if !meta.is_file() => {
+            Err(io_err("Path is not a regular file", path, "invalid type"))
+        }
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_err("Failed to inspect memory file", path, e)),
+        Err(e) => Err(io_err("Failed to inspect file", path, e)),
     }
 }
 
@@ -218,7 +216,7 @@ pub(crate) fn read_regular_string_nofollow_bounded(
     };
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|e| io_err("Failed to read memory file", path, e))
+        .map_err(|e| io_err("Failed to read file", path, e))
 }
 
 /// Reads `path` as UTF-8 only if it is a regular non-symlink file within the default size cap,
@@ -366,7 +364,8 @@ impl ProvenanceKey {
         {
             Some(raw) => raw.try_into().map_err(|raw: Vec<u8>| {
                 ToolError::ExecutionFailed(format!(
-                    "Corrupt provenance key '{}' (expected 32 bytes, found {})",
+                    "Corrupt provenance key '{}' (expected 32 bytes, found {}); delete or move it \
+                     to create a new key (existing provenance digests will no longer verify)",
                     key_path.display(),
                     raw.len()
                 ))

@@ -23,8 +23,9 @@ pub(super) async fn hash_edit(params: Value) -> Result<String, ToolError> {
     let new_string = params
         .get("new_string")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    if content_looks_like_internal_read_status(new_string) {
+        .unwrap_or("")
+        .to_owned();
+    if content_looks_like_internal_read_status(&new_string) {
         return Err(ToolError::ExecutionFailed(
             "hash_edit denied: replacement appears to be internal status text".into(),
         ));
@@ -33,7 +34,15 @@ pub(super) async fn hash_edit(params: Value) -> Result<String, ToolError> {
     // writes the whole file, so edits to one file take turns.
     let edit_lock = file_edit_lock(&path).await;
     let _turn = edit_lock.lock().await;
-    let content = read_edit_text(&path, "read hash_edit file")?;
+    // The read, change and write (up to 16 MiB plus fsync) block, so they
+    // run off the async workers whilst this edit holds the file's turn.
+    tokio::task::spawn_blocking(move || hash_edit_locked(&path, &params, &new_string))
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+fn hash_edit_locked(path: &Path, params: &Value, new_string: &str) -> Result<String, ToolError> {
+    let content = read_edit_text(path, "read hash_edit file")?;
     let old_hash = sha256_hex(&content);
     if let Some(expected) = params.get("expected_hash").and_then(Value::as_str) {
         if !expected.trim().is_empty() && !old_hash.starts_with(expected.trim()) {
@@ -45,16 +54,16 @@ pub(super) async fn hash_edit(params: Value) -> Result<String, ToolError> {
             &content,
             old,
             new_string,
-            bool_param(&params, "replace_all", false),
+            bool_param(params, "replace_all", false),
         )?
     } else {
-        replace_line_range(&content, &params, new_string)?
+        replace_line_range(&content, params, new_string)?
     };
     let new_hash = sha256_hex(&edit.content);
-    let dry_run = bool_param(&params, "dry_run", false);
+    let dry_run = bool_param(params, "dry_run", false);
     if !dry_run {
-        CredentialGuard::new().check_write_access(&path, &edit.content)?;
-        write_no_follow(&path, edit.content.as_bytes(), "write hash_edit file")?;
+        CredentialGuard::new().check_write_access(path, &edit.content)?;
+        write_no_follow(path, edit.content.as_bytes(), "write hash_edit file")?;
     }
     Ok(json!({
         "applied": !dry_run,
@@ -329,10 +338,8 @@ fn resolve_conflict_hunk(path: &Path, params: &Value) -> Result<String, ToolErro
     }
     next.push_str(&content[b..]);
     if !dry_run {
-        let guard = CredentialGuard::new();
-        guard.check_write_access(&conflict.path, &next)?;
+        CredentialGuard::new().check_write_access(&conflict.path, &next)?;
         let backup = conflict.path.with_extension("hermes-conflict-backup");
-        guard.check_write_access(&backup, &content)?;
         write_no_follow(&backup, content.as_bytes(), "write conflict backup")?;
         write_no_follow(&conflict.path, next.as_bytes(), "write conflict resolution")?;
     }
@@ -423,9 +430,7 @@ fn transaction_path(state: &UltraFeatureState, id: &str) -> PathBuf {
 
 fn write_transaction(state: &UltraFeatureState, txn: &PreviewTransaction) -> Result<(), ToolError> {
     let path = transaction_path(state, &txn.id);
-    if fs::symlink_metadata(&path)
-        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
-    {
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
         return Err(ToolError::ExecutionFailed(format!(
             "write transaction: refusing symlink or non-regular file {}",
             path.display()

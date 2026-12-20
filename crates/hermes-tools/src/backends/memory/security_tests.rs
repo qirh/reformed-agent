@@ -62,6 +62,21 @@ fn drift_backup_refuses_symlink_and_writes_owner_only_permissions() {
     assert!(err.to_string().contains("symlink"), "{err}");
     assert_eq!(std::fs::read_to_string(&outside).expect("outside"), "keep");
 
+    let real_memories = temp.path().join("real-memories");
+    std::fs::create_dir(&real_memories).expect("mkdir real memories");
+    let linked_memories = temp.path().join("memories");
+    symlink(&real_memories, &linked_memories).expect("symlink memories");
+    io::write_drift_backup_sync(
+        &linked_memories.join("MEMORY.md"),
+        &linked_memories.join("MEMORY.md.bak.1"),
+        "linked drift",
+    )
+    .expect("backup through a linked memories folder");
+    assert_eq!(
+        std::fs::read_to_string(real_memories.join("MEMORY.md.bak.1")).expect("read bak"),
+        "linked drift"
+    );
+
     let owner_bak = temp.path().join("MEMORY.md.bak.ok");
     io::write_drift_backup_sync(&mem_path, &owner_bak, "private drift")
         .expect("write owner-only backup");

@@ -89,6 +89,10 @@ fn provenance_key_uses_256_bit_csprng_and_rejects_corrupt_or_oversized_files() {
         .err()
         .expect("corrupt length must fail");
     assert!(short_err.to_string().contains("Corrupt provenance key"));
+    assert!(
+        short_err.to_string().contains("delete or move it"),
+        "{short_err}"
+    );
     assert_eq!(std::fs::read(&short_path).expect("preserved"), b"too-short");
 
     let huge_dir = tempfile::tempdir().expect("huge_dir");
