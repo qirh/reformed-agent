@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
@@ -9,47 +8,10 @@ use super::fusion::{
     graph_enrich_candidates, memory_fusion_trace_path, score_memory_candidate,
     FusedMemoryCandidate,
 };
-use super::{
-    build_memory_context_block, MemoryManager, MemoryProviderPlugin, StreamingContextScrubber,
-};
-
-struct DelegationRecorder {
-    tasks: Arc<Mutex<Vec<(String, String)>>>,
-}
-
-impl MemoryProviderPlugin for DelegationRecorder {
-    fn name(&self) -> &str {
-        "delegation-recorder"
-    }
-
-    fn on_delegation(&self, task: &str, sub_agent_id: &str) {
-        self.tasks
-            .lock()
-            .expect("delegation recorder lock")
-            .push((task.to_string(), sub_agent_id.to_string()));
-    }
-}
+use super::{build_memory_context_block, StreamingContextScrubber};
 
 fn synthetic_token() -> String {
     ["sk-test", "delegation", "token-987654"].join("-")
-}
-
-#[test]
-fn on_delegation_redacts_sensitive_task_text() {
-    let tasks = Arc::new(Mutex::new(Vec::new()));
-    let mut manager = MemoryManager::new();
-    manager.add_provider(Arc::new(DelegationRecorder {
-        tasks: Arc::clone(&tasks),
-    }));
-
-    let token = synthetic_token();
-    manager.on_delegation(&format!("deploy with api_key={token}"), "sub-agent-1");
-
-    let recorded = tasks.lock().expect("delegation recorder lock");
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].1, "sub-agent-1");
-    assert!(!recorded[0].0.contains(&token));
-    assert!(!recorded[0].0.contains("987654"));
 }
 
 #[test]

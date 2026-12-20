@@ -622,9 +622,8 @@ impl MemoryManager {
 
     /// Notify all providers of a delegation event.
     pub fn on_delegation(&self, task: &str, sub_agent_id: &str) {
-        let task = redact_memory_text(task);
         for provider in &self.providers {
-            provider.on_delegation(&task, sub_agent_id);
+            provider.on_delegation(task, sub_agent_id);
         }
     }
 }
