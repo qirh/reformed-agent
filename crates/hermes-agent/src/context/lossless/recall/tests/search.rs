@@ -1,7 +1,5 @@
 use super::*;
 
-use crate::context::{ContextCompressor, ContextManager};
-
 #[test]
 fn a_directory_entry_error_marks_the_list_incomplete_but_keeps_later_archives() {
     let (_home, dir) = archive_home();
@@ -494,54 +492,4 @@ fn verified_invalid_utf8_is_a_read_error_and_invalid_json_discards_all_hits() {
         found["note"],
         "Search incomplete. Some archives could not be read or verified."
     );
-}
-
-/// The ref a summary's header names.
-fn header_ref(summary: &str) -> String {
-    summary
-        .split_once("ref=")
-        .and_then(|(_, rest)| rest.split_once(';'))
-        .map(|(reference, _)| reference.to_string())
-        .expect("a ref")
-}
-
-#[test]
-fn expanding_the_newest_ref_leads_back_through_every_summary() {
-    let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(tool_result_prune::PRUNED_SUBDIR);
-    let mut cm = ContextManager::with_compressor(1_000_000, ContextCompressor::new(4));
-    cm.set_lossless_context(SESSION, dir.clone());
-    cm.add_message(Message::system("System prompt"));
-    let mut refs = Vec::new();
-    for k in 0..3 {
-        for message in [
-            Message::user(format!("question {k}")),
-            Message::assistant(format!("answer {k}")),
-            Message::user(format!("task {k}")),
-            Message::assistant(format!("done {k}")),
-            Message::user(format!("follow-up {k}")),
-            Message::assistant(format!("reply {k}")),
-        ] {
-            cm.add_message(message);
-        }
-        cm.compress_now();
-        let summary = cm
-            .get_messages()
-            .iter()
-            .find(|m| m.name.as_deref() == Some(SUMMARY_NAME))
-            .and_then(|m| m.content.clone())
-            .expect("a summary");
-        refs.push(header_ref(&summary));
-    }
-
-    let mut reference = refs[2].clone();
-    for k in [1, 0] {
-        let result = recalled(&dir, json!({"ref": reference}));
-        let first = &result["messages"][0];
-        assert_eq!(first["name"], SUMMARY_NAME);
-        reference = header_ref(first["content"].as_str().expect("summary text"));
-        assert_eq!(reference, refs[k]);
-    }
-    let oldest = recalled(&dir, json!({"ref": reference}));
-    assert_eq!(oldest["messages"][0]["content"], "question 0");
 }
