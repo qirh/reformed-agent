@@ -73,13 +73,25 @@ async fn a_rebuilt_orchestrator_for_the_same_session_lists_the_child_in_start_or
     let held = gate.clone();
     let provider = Script::new(move |_| held.hold(Message::assistant("done")));
     let mut first = fixture(None, "m", provider.clone(), ToolRegistry::new());
-    let rebuilt = fixture(
-        Some(&first.session.clone()),
+    let rebuilt = fixture(Some(&first), "m", provider, ToolRegistry::new());
+    let (older, _) = spawn(&first.orch, request("older", true)).await;
+    let mut foreign = fixture(
+        None,
         "m",
-        provider,
+        Script::new(|_| text("unused")),
         ToolRegistry::new(),
     );
-    let (older, _) = spawn(&first.orch, request("older", true)).await;
+    let other = Arc::get_mut(&mut foreign.orch).unwrap();
+    other.cfg.parent_session_id = Some(first.session.clone());
+    other.owner = super::super::owner_for(foreign.home.path(), Some(&first.session));
+    let list = act(&foreign.orch, json!({"action": "list"})).await.unwrap();
+    assert!(listed_ids(&list).is_empty());
+    assert!(act(
+        &foreign.orch,
+        json!({"action": "stop", "subagent_id": older})
+    )
+    .await
+    .is_err());
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (newer, _) = spawn(&first.orch, request("newer", true)).await;
     let list = act(&rebuilt.orch, json!({"action": "list"})).await.unwrap();

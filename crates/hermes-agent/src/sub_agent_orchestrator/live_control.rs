@@ -3,7 +3,7 @@
 //! or `continue` a finished one with a follow-up.
 //!
 //! Children live in one process-wide registry keyed by sub-agent id, so an
-//! orchestrator rebuilt for the same session (a model switch, a narrowed tool
+//! orchestrator rebuilt for the same home and session (a model switch, a narrowed tool
 //! surface) still reaches them. Each entry names its owner: the parent session
 //! id or, without one, the orchestrator that spawned it. Every action refuses
 //! an id the caller does not own, with the same text as an unknown id.
@@ -31,9 +31,9 @@ mod tests;
 
 /// The owner an orchestrator's children are registered under: its parent
 /// session or, without one, that orchestrator alone.
-pub(super) fn owner_for(parent_session_id: Option<&str>) -> String {
+pub(super) fn owner_for(home: &std::path::Path, parent_session_id: Option<&str>) -> String {
     super::clean_config_string(parent_session_id).map_or_else(
         || format!("orchestrator-{}", uuid::Uuid::new_v4()),
-        str::to_string,
+        |session| format!("session-{home:?}-{session}"),
     )
 }

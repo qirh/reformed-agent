@@ -175,7 +175,10 @@ pub(super) fn recover(
         lines.push(format!(
             "- [{status}] {} ({}): {}",
             defang(&record.task),
-            record.sub_agent_id,
+            record
+                .sub_agent_id
+                .split_once(".run-")
+                .map_or(record.sub_agent_id.as_str(), |(id, _)| id),
             defang(&outcome)
         ));
         ids.push(record.sub_agent_id);

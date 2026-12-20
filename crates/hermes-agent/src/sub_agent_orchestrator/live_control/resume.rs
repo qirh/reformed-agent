@@ -158,6 +158,7 @@ fn rerun(
     child.started = Instant::now();
     LiveRun {
         id: id.to_string(),
+        record_id: format!("{id}.run-{}", uuid::Uuid::new_v4()),
         interrupt,
         retained,
         finished: false,

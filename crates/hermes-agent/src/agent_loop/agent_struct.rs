@@ -44,6 +44,8 @@ pub struct AgentLoop {
     /// Dropped when the last clone of this parent loop goes away, so detached
     /// subagents observe parent drop and terminate.
     pub(crate) liveness: Arc<()>,
+    /// Rapid-refill guard over automatic compaction (per agent, so a rebuilt agent starts unarmed).
+    compaction_refill_watch: Mutex<RefillWatch>,
 }
 
 #[derive(Debug, Clone)]

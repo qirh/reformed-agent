@@ -36,7 +36,7 @@ fn an_orchestrator_without_a_session_owns_only_its_own_children() {
     let (first, second) = (unnamed(None), unnamed(Some("  ")));
     assert!(first.starts_with("orchestrator-"));
     assert_ne!(first, second);
-    assert_eq!(unnamed(Some(" s1 ")), "s1");
+    assert_eq!(unnamed(Some(" s1 ")), unnamed(Some("s1")));
 }
 
 #[test]

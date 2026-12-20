@@ -24,6 +24,14 @@ async fn continue_resumes_a_finished_child_on_its_own_conversation() {
     assert_eq!(out["status"], "completed");
     assert_eq!(out["task"], "add the totals");
     assert_eq!(out["result"], "second answer");
+    let dir = fx.home.path().join("subagents");
+    let original = std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap();
+    assert!(original.contains("first answer"));
+    let records = fx.orch.handed.lock().unwrap().clone();
+    assert_eq!(records.len(), 2);
+    let next = records.iter().find(|record| **record != id).unwrap();
+    let result = std::fs::read_to_string(dir.join(format!("{next}.json"))).unwrap();
+    assert!(result.contains("second answer"));
     let (messages, _) = provider.seen(1);
     assert_eq!(messages[0].role, MessageRole::System);
     assert_eq!(
@@ -290,12 +298,7 @@ async fn continue_refuses_a_child_whose_model_route_the_session_dropped() {
     let provider = Script::new(|_| text("done"));
     let before = fixture(None, "alpha", provider.clone(), ToolRegistry::new());
     let (id, _) = spawn(&before.orch, request("task", false)).await;
-    let switched = fixture(
-        Some(&before.session.clone()),
-        "beta",
-        provider.clone(),
-        ToolRegistry::new(),
-    );
+    let switched = fixture(Some(&before), "beta", provider.clone(), ToolRegistry::new());
     assert_eq!(
         act(
             &switched.orch,
@@ -308,12 +311,7 @@ async fn continue_refuses_a_child_whose_model_route_the_session_dropped() {
         ))
     );
     // A refused continue leaves the child continuable where its route still is.
-    let same = fixture(
-        Some(&before.session.clone()),
-        "alpha",
-        provider,
-        ToolRegistry::new(),
-    );
+    let same = fixture(Some(&before), "alpha", provider, ToolRegistry::new());
     assert!(act(
         &same.orch,
         json!({"action": "continue", "subagent_id": id, "message": "go"})
@@ -372,7 +370,7 @@ fn delegating(call: usize) -> Reply {
 /// A parent whose children may delegate to `max_delegate_depth`, with a
 /// `delegate_task` that reports it ran.
 fn depth_fixture(
-    session: Option<&str>,
+    session: Option<&Fixture>,
     max_delegate_depth: u32,
     provider: Arc<dyn LlmProvider>,
 ) -> Fixture {
@@ -406,7 +404,7 @@ fn a_continued_child_enforces_a_depth_the_parent_lowered() {
     let provider = Script::new(delegating);
     let offered = [delegate_tool()];
     let spawned = depth_fixture(None, 4, provider.clone());
-    let lowered = depth_fixture(Some(&spawned.session.clone()), 1, provider.clone());
+    let lowered = depth_fixture(Some(&spawned), 1, provider.clone());
     runtime.block_on(async {
         let (id, _) = spawn(&spawned.orch, request("plan", false)).await;
         let go = json!({"action": "continue", "subagent_id": id, "message": "delegate"});

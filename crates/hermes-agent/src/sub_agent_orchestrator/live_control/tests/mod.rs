@@ -192,11 +192,11 @@ struct Fixture {
     orch: Arc<SubAgentOrchestrator>,
     session: String,
     completions: mpsc::UnboundedReceiver<String>,
-    home: tempfile::TempDir,
+    home: Arc<tempfile::TempDir>,
 }
 
 fn fixture(
-    session: Option<&str>,
+    session: Option<&Fixture>,
     model: &str,
     provider: Arc<dyn LlmProvider>,
     registry: ToolRegistry,
@@ -205,7 +205,7 @@ fn fixture(
 }
 
 fn timed_fixture(
-    session: Option<&str>,
+    session: Option<&Fixture>,
     model: &str,
     provider: Arc<dyn LlmProvider>,
     registry: ToolRegistry,
@@ -221,16 +221,19 @@ fn timed_fixture(
 }
 
 fn configured_fixture(
-    session: Option<&str>,
+    session: Option<&Fixture>,
     parent_config: AgentConfig,
     provider: Arc<dyn LlmProvider>,
     registry: ToolRegistry,
     timeout: Duration,
 ) -> Fixture {
+    let home = session.map_or_else(
+        || Arc::new(tempfile::tempdir().unwrap()),
+        |fx| fx.home.clone(),
+    );
     let session = session
-        .map(str::to_string)
+        .map(|fx| fx.session.clone())
         .unwrap_or_else(|| format!("live-{}", uuid::Uuid::new_v4()));
-    let home = tempfile::tempdir().unwrap();
     let (completed, completions) = mpsc::unbounded_channel();
     let orch = Arc::new(SubAgentOrchestrator::new(SubAgentOrchestratorConfig {
         parent_config,

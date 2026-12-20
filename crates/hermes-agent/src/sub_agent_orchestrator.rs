@@ -183,7 +183,7 @@ const MAX_FAILED_RECOVERIES: u32 = 2;
 impl SubAgentOrchestrator {
     pub fn new(cfg: SubAgentOrchestratorConfig) -> Self {
         Self {
-            owner: live_control::owner_for(cfg.parent_session_id.as_deref()),
+            owner: live_control::owner_for(&cfg.hermes_home, cfg.parent_session_id.as_deref()),
             cfg,
             handed: Mutex::default(),
             recovering: AtomicBool::new(false),
@@ -199,6 +199,7 @@ impl SubAgentOrchestrator {
     /// actively running child.
     pub fn from_parent(parent: &AgentLoop, hermes_home: PathBuf) -> Self {
         Self {
+            owner: live_control::owner_for(&hermes_home, parent.config.session_id.as_deref()),
             cfg: SubAgentOrchestratorConfig {
                 parent_config: parent.config.clone(),
                 tool_registry: parent.tool_registry.clone(),
@@ -218,7 +219,6 @@ impl SubAgentOrchestrator {
             handed: Mutex::default(),
             recovering: AtomicBool::new(false),
             failed_recoveries: AtomicU32::new(0),
-            owner: live_control::owner_for(parent.config.session_id.as_deref()),
             parent_liveness: Some(Arc::downgrade(&parent.liveness)),
         }
     }
@@ -256,11 +256,8 @@ impl SubAgentOrchestrator {
         if req.background {
             self.dispatch_background(req, sub_agent_id, live)
         } else {
-            let out = self
-                .clone()
-                .execute_inner(req, sub_agent_id.clone(), live)
-                .await;
-            self.note_handed([sub_agent_id]);
+            let (out, record) = self.clone().execute_inner(req, sub_agent_id, live).await;
+            self.note_handed([record]);
             out
         }
     }
@@ -281,14 +278,14 @@ impl SubAgentOrchestrator {
         let worker = self.clone();
         let worker_sub_agent_id = sub_agent_id.clone();
         tokio::spawn(async move {
-            let output = worker
+            let (output, record) = worker
                 .clone()
-                .execute_inner(req, worker_sub_agent_id.clone(), live)
+                .execute_inner(req, worker_sub_agent_id, live)
                 .await;
             if let Some(callback) = callback {
                 let summary = format_background_delegation_notification(&output);
                 callback(&summary);
-                recovery::mark_one_delivered(&worker.cfg.hermes_home, &worker_sub_agent_id);
+                recovery::mark_one_delivered(&worker.cfg.hermes_home, &record);
             }
         });
 
@@ -311,8 +308,8 @@ impl SubAgentOrchestrator {
         req: SubAgentRequest,
         sub_agent_id: String,
         mut live: live_control::LiveRun,
-    ) -> String {
-        let mut lineage = self.started_lineage(&req, &sub_agent_id);
+    ) -> (String, String) {
+        let mut lineage = self.started_lineage(&req, &live.record_id);
         // Best-effort lineage persistence — failures must never break delegation.
         self.persist_lineage(&lineage).await;
 
@@ -327,7 +324,7 @@ impl SubAgentOrchestrator {
         if let Some(text) = missed_steer {
             output["missed_steer"] = json!(text);
         }
-        output.to_string()
+        (output.to_string(), lineage.sub_agent_id)
     }
 
     /// The lineage record of a run that starts now.

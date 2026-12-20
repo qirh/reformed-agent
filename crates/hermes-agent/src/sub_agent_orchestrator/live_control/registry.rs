@@ -109,6 +109,8 @@ impl Retained {
 /// continue.
 pub(in crate::sub_agent_orchestrator) struct LiveRun {
     pub(super) id: String,
+    /// A continuation keeps its public id but never overwrites an earlier result.
+    pub(in crate::sub_agent_orchestrator) record_id: String,
     pub(in crate::sub_agent_orchestrator) interrupt: InterruptController,
     pub(in crate::sub_agent_orchestrator) retained: Retained,
     pub(super) finished: bool,
@@ -139,6 +141,7 @@ impl LiveRun {
         );
         Self {
             id: id.to_string(),
+            record_id: id.to_string(),
             interrupt,
             retained,
             finished: false,
