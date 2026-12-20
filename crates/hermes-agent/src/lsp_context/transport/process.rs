@@ -200,6 +200,24 @@ impl Drop for SpawnedChild {
     }
 }
 
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn dropping_child_stops_stderr_capture_even_if_the_pipe_stays_open() {
+    let (reader, mut pipe) = tokio::io::duplex(64);
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+    let task = tokio::spawn(drain_stderr_bounded(reader, Arc::clone(&stderr_tail)));
+    drop(SpawnedChild {
+        child: Mutex::new(None),
+        stderr_task: Mutex::new(Some(task)),
+        stderr_tail,
+    });
+    let n = tokio::time::timeout(Duration::from_secs(1), pipe.read(&mut [0]))
+        .await
+        .expect("stderr task is still holding its pipe")
+        .expect("read stderr pipe");
+    assert_eq!(n, 0);
+}
+
 pub(in super::super) fn push_stderr_line(tail: &mut VecDeque<String>, line: &str) {
     let bounded: String = line.chars().take(MAX_STDERR_LINE_CHARS).collect();
     if tail.len() >= MAX_STDERR_LINES {

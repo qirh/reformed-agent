@@ -74,6 +74,25 @@ async fn cancelling_partial_write_closes_stream_and_removes_request() {
 }
 
 #[tokio::test]
+async fn cancelling_after_a_complete_write_removes_only_the_waiter() {
+    let (_server, reader) = tokio::io::duplex(4096);
+    let (mut sink, writer) = tokio::io::duplex(4096);
+    let transport = RpcTransport::start(reader, writer);
+    {
+        let request = transport.request("pending", Value::Null, Duration::from_secs(5));
+        tokio::pin!(request);
+        let mut frames = FrameReader::new(&mut sink);
+        tokio::select! {
+            result = &mut request => panic!("unexpected result: {result:?}"),
+            frame = frames.read_frame() => assert!(matches!(frame, Ok(Frame::Body(_)))),
+        }
+        assert_eq!(transport.pending.lock().unwrap().len(), 1);
+    }
+    assert!(!transport.is_dead());
+    assert!(transport.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn malformed_replies_are_not_null_successes() {
     for reply in [
         json!({"id":1}),
@@ -281,7 +300,7 @@ fn diag_note(uri: &str, version: i32, msg: &str) -> Value {
     )
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn diagnostics_waits_after_prior_sync_and_rejects_other_or_stale_versions() {
     let dir = tempfile::tempdir().expect("ws");
     let file_a = dir.path().join("a.rs");
@@ -369,7 +388,9 @@ async fn diagnostics_waits_after_prior_sync_and_rejects_other_or_stale_versions(
     assert_eq!(d1[0].message, "fresh-v1");
 
     std::fs::write(&file_a, "fn a_v2() {}\n").expect("write a v2");
+    let started = tokio::time::Instant::now();
     let d2 = client.diagnostics("a.rs").await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(d2.len(), 1);
     assert_eq!(d2[0].message, "fresh-v2");
 
@@ -444,6 +465,16 @@ async fn live_context_note_preserves_rename_references() {
         "{note}"
     );
     assert!(note.contains("b.rs"), "{note}");
+
+    let no_refs = LspContextConfig {
+        references_on_rename: false,
+        ..cfg
+    };
+    let note = build_lsp_context_note_with_client(&calls, &results, &mut index, &no_refs, &client)
+        .await
+        .expect("live diagnostics without references");
+    assert!(note.contains("lsp:"), "{note}");
+    assert!(!note.contains("References before rename"), "{note}");
 
     client.shutdown().await.unwrap();
     server.await.expect("server");

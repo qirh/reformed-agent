@@ -135,10 +135,16 @@ fn uri_protocol_tool_and_argv_boundary_mutants() {
         reply_for_server_request(json!(1), "workspace/configuration", &json!({}))["result"],
         json!([])
     );
-    assert_eq!(
-        reply_for_server_request(json!(2), "client/registerCapability", &json!({}))["result"],
-        Value::Null
-    );
+    for method in [
+        "client/registerCapability",
+        "client/unregisterCapability",
+        "window/workDoneProgress/create",
+    ] {
+        assert_eq!(
+            reply_for_server_request(json!(2), method, &json!({})),
+            json!({"jsonrpc": "2.0", "id": 2, "result": null})
+        );
+    }
     assert_eq!(
         reply_for_server_request(json!(3), "other/method", &json!({}))["error"]["code"],
         json!(METHOD_NOT_FOUND)

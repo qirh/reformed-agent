@@ -70,7 +70,7 @@ async fn handle_mock_init<W: AsyncWrite + Unpin>(writer: &mut W, id: Value, opts
     let caps = if opts.pull_diagnostics {
         json!({"diagnosticProvider": {"interFileDependencies": false}})
     } else {
-        json!({})
+        json!({"diagnosticProvider": false})
     };
     let _ = tokio::io::AsyncWriteExt::write_all(writer, b"BadHeader\r\n\r\n").await;
     let _ = write_frame(writer, b"not-json").await;
@@ -344,6 +344,10 @@ async fn lsp_tool_rejects_invalid_args_and_handles_timeouts_and_remote_errors() 
         .await
         .expect_err("remote error");
     assert!(matches!(ref_err, ToolError::ExecutionFailed(_)));
+    assert!(matches!(
+        client.references("app.rs", 0, 0, true).await,
+        Err(LspError::Remote { code: -32603, message }) if message == "ref failure"
+    ));
 
     // Concurrent shutdown wakes a stalled request immediately via pending.clear().
     let stalled_client = Arc::clone(&client);
@@ -365,7 +369,7 @@ async fn lsp_context_note_with_client_covers_diagnostics_hover_and_fallbacks() {
 
     let (client, server) = connect_mock(dir.path(), MockServerOpts::default()).await;
     let mut index = CodeIndex::new(dir.path(), CodeIndexConfig::default());
-    index.refresh_full();
+    assert!(index.list_file_symbols(&file, 10).is_empty());
     let cfg = LspContextConfig::default();
 
     let calls = [
@@ -389,6 +393,22 @@ async fn lsp_context_note_with_client_covers_diagnostics_hover_and_fallbacks() {
         .await
         .expect("live note");
     assert!(note.contains("unused helper") && note.contains("fn target() -> i32"));
+    assert!(!index.list_file_symbols(&file, 10).is_empty());
+
+    let no_sections = LspContextConfig {
+        diagnostics_on_write: false,
+        hover_on_read: false,
+        ..cfg.clone()
+    };
+    assert!(build_lsp_context_note_with_client(
+        &calls,
+        &results,
+        &mut index,
+        &no_sections,
+        &client
+    )
+    .await
+    .is_none());
 
     let disabled = LspContextConfig {
         enabled: false,
