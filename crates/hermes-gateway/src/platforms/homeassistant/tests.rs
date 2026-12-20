@@ -198,6 +198,7 @@ fn http_guard_rejects_malformed_authority_port_and_non_canonical_loopback() {
         "http://",
         "http:///missing-host",
         "https://example.com%20/",
+        "https://ex%61mple.com",
         "https://@example.com",
         cred_http.as_str(),
         "http://[::1",

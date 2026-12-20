@@ -460,3 +460,20 @@ async fn open_connection_and_session_webhook_bound_oversized_responses() {
     assert!(wh_err.to_string().ends_with("...[truncated]"), "{wh_err}");
     wh_srv.await.expect("wh srv");
 }
+
+#[tokio::test]
+async fn open_connection_reads_a_json_reply_well_under_the_size_limit() {
+    let pad = "p".repeat(1_500_000);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/gateway/connections/open"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "endpoint": "wss://example.com", "ticket": "t", "pad": pad
+        })))
+        .mount(&server)
+        .await;
+    let value = DingTalkAdapter::open_connection(&adapter_at(server.uri()).test_inner())
+        .await
+        .expect("reply under the 2 MiB limit must be read");
+    assert_eq!(value["pad"].as_str().map(str::len), Some(1_500_000));
+}
