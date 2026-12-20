@@ -230,7 +230,12 @@ async fn a_read_the_budget_cuts_does_not_bless_the_next_write() {
     // refusal whole.
     let content = "a line long enough for the result budget to cut it short\n".repeat(90);
 
-    let nested = home.path().join("nested");
+    let root = if cfg!(unix) {
+        home.path().canonicalize().unwrap()
+    } else {
+        home.path().to_owned()
+    };
+    let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(
         nested.join("AGENTS.md"),
