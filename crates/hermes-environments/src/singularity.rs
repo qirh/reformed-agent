@@ -182,7 +182,7 @@ impl TerminalBackend for SingularityBackend {
         bounded(self.default_timeout, "Singularity read_file", async {
             let output = env_guard::run_bounded_output(
                 &mut command,
-                stdout_limit,
+                stdout_limit.saturating_add(1),
                 env_guard::MAX_DIAG_OUTPUT_BYTES,
             )
             .await
@@ -196,6 +196,11 @@ impl TerminalBackend for SingularityBackend {
                 )));
             }
 
+            if output.stdout.len() > stdout_limit {
+                return Err(AgentError::Io(format!(
+                    "Singularity read exceeded {stdout_limit} bytes. Request fewer lines."
+                )));
+            }
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         })
         .await
@@ -456,6 +461,25 @@ exec /bin/sh -c "$command"
                 "{path}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_rejects_overflow_instead_of_returning_a_prefix() {
+        let (root, backend) = stand_in_backend();
+        let limit = env_guard::MAX_READ_FILE_BYTES;
+        let mut bytes = vec![b'a'; limit];
+        let path = root.path().join("boundary.txt");
+        std::fs::write(&path, &bytes).unwrap();
+        let full = backend.read_file("boundary.txt", None, None).await.unwrap();
+        assert_eq!(full.len(), limit);
+        bytes.push(b'Z');
+        std::fs::write(path, bytes).unwrap();
+        let error = backend
+            .read_file("boundary.txt", None, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("read exceeded"));
     }
 
     #[cfg(unix)]
