@@ -111,15 +111,25 @@ async fn saved_rows(chat: &Arc<Chat>, id: &str) -> Result<Vec<Value>, RpcError> 
     }
 }
 
+async fn has_saved_rows(chat: &Chat, id: &str) -> Result<bool, RpcError> {
+    if !super::valid_session_id(id) {
+        return Err((RESUME_NOT_FOUND, "session not found".into()));
+    }
+    let lookup = id.to_string();
+    chat.with_store(move |store| store.has_chat_messages(&lookup))
+        .await
+        .and_then(|read| read.map_err(|e| e.to_string()))
+        .map_err(|e| (RESUME_STORAGE, e))
+}
+
 async fn resolve_resume_session(chat: &Arc<Chat>, id: &str) -> Result<Arc<LiveSession>, RpcError> {
     if let Some(session) = chat.lock_sessions().get(id).cloned() {
         return Ok(session);
     }
-    // Not live: its saved rows decide whether it can be resumed.
-    let rows = saved_rows(chat, id).await?;
+    let saved = has_saved_rows(chat, id).await?;
     // One made live during the read is taken as it is.
     let mut sessions = chat.lock_sessions();
-    if rows.is_empty() && !sessions.contains_key(id) {
+    if !saved && !sessions.contains_key(id) {
         return Err((RESUME_NOT_FOUND, "session not found".into()));
     }
     Ok(Arc::clone(
@@ -235,6 +245,10 @@ fn clean_title(title: &str) -> Result<String, RpcError> {
     }
     Ok(cleaned)
 }
+
+#[cfg(test)]
+#[path = "cold_resume_tests.rs"]
+mod cold_resume_tests;
 
 #[cfg(test)]
 mod tests {
