@@ -4,6 +4,40 @@ use tokio::time::Instant;
 
 use super::*;
 
+#[test]
+fn reason_conversion_panic_releases_guard_and_blocks_replay() {
+    struct BadReason;
+    impl From<BadReason> for String {
+        fn from(_: BadReason) -> String {
+            panic!("reason conversion failed")
+        }
+    }
+    for bad_id in [true, false] {
+        let direct = HostedEffectLease::new(Duration::from_secs(30));
+        assert!(std::panic::catch_unwind(|| {
+            if bad_id {
+                direct.mark_unconfirmed(BadReason, "timeout")
+            } else {
+                direct.mark_unconfirmed("charge", BadReason)
+            }
+        })
+        .is_err());
+        assert!(matches!(
+            direct.begin_effect("charge"),
+            Err(HostedEffectError::Unconfirmed { .. })
+        ));
+    }
+    let lease = HostedEffectLease::new(Duration::from_secs(30));
+    let guard = lease.begin_effect("charge").expect("first admission");
+    assert!(std::panic::catch_unwind(move || guard.mark_unconfirmed(BadReason)).is_err());
+    assert_eq!(lease.in_flight(), 0);
+    assert!(matches!(
+        lease.begin_effect("charge"),
+        Err(HostedEffectError::Unconfirmed { effect_id, .. }) if effect_id == "charge"
+    ));
+    assert_eq!(lease.in_flight(), 0);
+}
+
 #[tokio::test]
 async fn task_local_scope_binds_lease_and_confirmed_guard_stays_clean() {
     assert!(

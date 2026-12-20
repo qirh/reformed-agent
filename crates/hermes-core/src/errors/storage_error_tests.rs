@@ -103,6 +103,8 @@ fn classify_io_error_detects_platform_codes_error_kinds_and_text_fallbacks() {
         (2, None),
     ];
     for (code, expected) in os_cases {
+        #[cfg(unix)]
+        assert_eq!(classify_unix_os_error(code), expected);
         let err = io::Error::from_raw_os_error(code);
         assert_eq!(
             classify_io_error(&err),
@@ -111,6 +113,11 @@ fn classify_io_error_detects_platform_codes_error_kinds_and_text_fallbacks() {
         );
     }
 
+    let quota = io::Error::new(io::ErrorKind::QuotaExceeded, "opaque write failure");
+    assert_eq!(
+        classify_io_error(&quota),
+        Some(StorageFailureKind::DiskFull)
+    );
     let storage_full = io::Error::new(io::ErrorKind::StorageFull, "opaque write failure");
     assert_eq!(
         classify_io_error(&storage_full),
@@ -131,6 +138,8 @@ fn classify_io_error_detects_platform_codes_error_kinds_and_text_fallbacks() {
 fn classify_error_text_matches_storage_causes_and_precedence() {
     let cases = [
         ("No space left on device", StorageFailureKind::DiskFull),
+        ("No space left on disk", StorageFailureKind::DiskFull),
+        ("Disk full", StorageFailureKind::DiskFull),
         (
             "There is not enough space on the disk.",
             StorageFailureKind::DiskFull,
@@ -184,6 +193,8 @@ fn classify_error_text_rejects_false_positive_fullness_and_unrelated_errors() {
         "   \t\n ",
         "buffer is full",
         "queue is full",
+        "no space in queue",
+        "disk writer queue is full",
         "channel is full",
         "ring buffer full while flushing",
         "invalid config: no spaces allowed",

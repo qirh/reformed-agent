@@ -282,6 +282,8 @@ impl HostedEffectLease {
         effect_id: impl Into<String>,
         reason: impl Into<String>,
     ) -> HostedEffectError {
+        // Caller-provided conversions can unwind before the details are recorded.
+        self.inner.tainted.store(true, Ordering::Release);
         let effect_id = normalize_or_default(&effect_id.into(), UNNAMED_EFFECT_ID);
         let reason = normalize_or_default(&reason.into(), DEFAULT_UNCONFIRMED_REASON);
         self.inner
@@ -292,7 +294,8 @@ impl HostedEffectLease {
     /// Acquires an RAII guard for a single hosted side effect.
     ///
     /// Refuses new side effects when the lease is draining (`Draining`), when its
-    /// monotonic deadline has passed (`DeadlineExceeded`), or when `effect_id` is empty.
+    /// deadline has passed (`DeadlineExceeded`), a previous outcome is unconfirmed
+    /// or `effect_id` is empty.
     pub fn begin_effect(
         &self,
         effect_id: impl Into<String>,
@@ -311,6 +314,10 @@ impl HostedEffectLease {
         if self.is_expired() {
             self.inner.release_in_flight();
             return Err(HostedEffectError::DeadlineExceeded);
+        }
+        if let Err(error) = self.ensure_untainted() {
+            self.inner.release_in_flight();
+            return Err(error);
         }
         Ok(HostedEffectGuard {
             inner: Arc::clone(&self.inner),
@@ -359,9 +366,9 @@ impl HostedEffectGuard {
 
     /// Explicitly marks the guarded effect as unconfirmed, tainting the owning lease.
     pub fn mark_unconfirmed(mut self, reason: impl Into<String>) -> HostedEffectOutcome {
+        let reason = normalize_or_default(&reason.into(), DEFAULT_UNCONFIRMED_REASON);
         self.settled = true;
         let effect_id = mem::take(&mut self.effect_id);
-        let reason = normalize_or_default(&reason.into(), DEFAULT_UNCONFIRMED_REASON);
         self.inner
             .record_unconfirmed(effect_id.clone(), reason.clone());
         self.inner.release_in_flight();

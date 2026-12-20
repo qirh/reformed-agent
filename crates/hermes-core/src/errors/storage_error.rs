@@ -14,7 +14,11 @@ use serde::Serialize;
 
 /// Unix `ENOSPC` (No space left on device).
 pub const UNIX_ENOSPC: i32 = 28;
-/// Linux `EDQUOT` (Disk quota exceeded).
+/// Native Unix `EDQUOT` (Disk quota exceeded).
+#[cfg(unix)]
+pub const UNIX_EDQUOT: i32 = libc::EDQUOT;
+/// Linux `EDQUOT` for callers decoding Unix diagnostics on other platforms.
+#[cfg(not(unix))]
 pub const UNIX_EDQUOT: i32 = 122;
 /// Unix `EROFS` (Read-only file system).
 pub const UNIX_EROFS: i32 = 30;
@@ -26,7 +30,11 @@ pub const WINDOWS_ERROR_DISK_FULL: i32 = 112;
 pub const WINDOWS_ERROR_DISK_QUOTA_EXCEEDED: i32 = 1295;
 
 const DISK_FULL_PHRASES: &[&str] = &[
-    "no space",
+    "no space left on device",
+    "no space left on disk",
+    "disk full",
+    "disk is full",
+    "disk_full",
     "not enough space on the disk",
     "disk quota exceeded",
     "disc quota exceeded",
@@ -149,7 +157,9 @@ const fn classify_platform_os_error(_code: i32) -> Option<StorageFailureKind> {
 
 const fn classify_io_error_kind(kind: io::ErrorKind) -> Option<StorageFailureKind> {
     match kind {
-        io::ErrorKind::StorageFull => Some(StorageFailureKind::DiskFull),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            Some(StorageFailureKind::DiskFull)
+        }
         io::ErrorKind::ReadOnlyFilesystem => Some(StorageFailureKind::ReadOnly),
         _ => None,
     }
@@ -179,7 +189,6 @@ fn contains_any_phrase(haystack: &str, phrases: &[&str]) -> bool {
 
 fn is_disk_full_text(lower: &str) -> bool {
     contains_any_phrase(lower, DISK_FULL_PHRASES)
-        || (contains_ascii_phrase(lower, "disk") && contains_ascii_phrase(lower, "full"))
 }
 
 /// Classifies a storage error message string into a [`StorageFailureKind`].
