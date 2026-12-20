@@ -219,6 +219,7 @@ fn optional_path(params: &Value, key: &str) -> Option<PathBuf> {
 fn resolve_cwd(cwd: Option<&Path>) -> PathBuf {
     let raw = cwd
         .map(Path::to_path_buf)
+        .or_else(hermes_core::traits::tool_worktree)
         .or_else(|| std::env::var_os("TERMINAL_CWD").map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));

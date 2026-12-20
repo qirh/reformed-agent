@@ -147,8 +147,26 @@ fn not_made_here(
     tree: &Path,
     branch: Option<&str>,
 ) -> Option<&'static str> {
-    let made = admin_dir(admins, tree)
-        .and_then(|admin| std::fs::read_to_string(admin.join(OWNER_MARK)).ok());
+    let Some(admin) = admin_dir(admins, tree) else {
+        return Some("not made by /worktree new");
+    };
+    // Even a clean, merged HEAD can have work in the linked Git directory.
+    if [
+        "MERGE_HEAD",
+        "BISECT_START",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+        "rebase-merge",
+        "rebase-apply",
+        "index.lock",
+    ]
+    .iter()
+    .any(|marker| admin.join(marker).try_exists().unwrap_or(true))
+    {
+        return Some("Git operation in progress");
+    }
+    let made = std::fs::read_to_string(admin.join(OWNER_MARK)).ok();
     match made {
         None => Some("not made by /worktree new"),
         Some(made) if Some(made.trim_end()) != branch => {

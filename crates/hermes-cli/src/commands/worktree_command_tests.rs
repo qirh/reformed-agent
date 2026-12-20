@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use super::*;
-use crate::test_env_lock::{self, EnvGuard};
+use crate::test_env_lock;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -29,9 +29,12 @@ fn repo() -> (tempfile::TempDir, PathBuf) {
     let root = tmp.path().join("proj");
     std::fs::create_dir(&root).unwrap();
     run_git(&root, &["init", "-q", "-b", "main"]);
+    run_git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("a.txt"), "hello\n").unwrap();
     run_git(&root, &["add", "-A"]);
     run_git(&root, &["commit", "-q", "-m", "init"]);
+    // Git for Windows rejects verbatim paths such as `\\?\C:\...` in add.
+    #[cfg(not(windows))]
     let root = root.canonicalize().unwrap();
     (tmp, root)
 }
@@ -124,7 +127,7 @@ fn new_creates_a_named_tree_on_a_hermes_branch_and_ignores_the_folder() {
         std::fs::read_to_string(root.join(".gitignore")).unwrap(),
         "target\n.worktrees/\n"
     );
-    // Replaced by rename, with no temporary file left behind.
+    // No temporary file left behind.
     let names: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -142,6 +145,27 @@ fn new_creates_a_named_tree_on_a_hermes_branch_and_ignores_the_folder() {
         listed.contains("fix-login") && listed.contains("second"),
         "{listed}"
     );
+}
+
+#[test]
+fn ignore_append_keeps_the_open_file_and_pending_edits() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".gitignore");
+    std::fs::write(&path, "local\r\npending").unwrap();
+    let mut editor = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    ignore_worktrees(tmp.path()).unwrap();
+    editor.write_all(b"later\r\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "local\r\npending\r\n.worktrees/\r\nlater\r\n"
+    );
+    editor.try_lock().unwrap();
+    assert!(ignore_worktrees(tmp.path()).is_err());
 }
 
 #[test]
@@ -229,7 +253,6 @@ fn a_linked_worktrees_folder_or_gitignore_is_not_followed() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_gitignore_with_another_hard_link_or_that_is_no_file_is_left_alone() {
     let (tmp, root) = repo();

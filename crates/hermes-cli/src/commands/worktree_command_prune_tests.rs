@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn prune_preserves_a_clean_unfinished_merge() {
+    let (_tmp, root) = repo();
+    let tree = new_tree(&root, "merging");
+    run_git(&root, &["commit", "--allow-empty", "-m", "empty"]);
+    run_git(&tree.path, &["merge", "--no-ff", "--no-commit", "main"]);
+    assert_eq!(run_git(&tree.path, &["status", "--porcelain"]), "");
+    for args in [&["prune", "--dry-run"][..], &["prune"]] {
+        let result = text(args, &root, None);
+        assert!(result.contains("Git operation in progress"), "{result}");
+        assert_eq!(
+            run_git(&tree.path, &["rev-parse", "MERGE_HEAD"]),
+            run_git(&root, &["rev-parse", "HEAD"])
+        );
+    }
+}
+
+#[test]
 fn prune_preserves_edits_hidden_by_index_flags() {
     let (_tmp, root) = repo();
     for flag in ["--assume-unchanged", "--skip-worktree"] {
@@ -100,6 +117,7 @@ fn a_failed_create_forces_nothing_away() {
 
     let err = create(&root, "gone").unwrap_err();
 
+    assert!(!root.join(".gitignore").exists());
     assert!(err.contains("Failed to create worktree"), "{err}");
     let listed = run_git(&root, &["worktree", "list", "--porcelain"]);
     assert!(listed.contains(".worktrees/gone"), "{listed}");
@@ -144,49 +162,9 @@ fn git_bash_paths_become_drive_paths_on_windows_only() {
     assert_eq!(git_bash_path("/c/x", false), PathBuf::from("/c/x"));
 }
 
-#[test]
-fn entering_a_tree_moves_the_process_or_reports_why_not() {
-    let _lock = test_env_lock::lock();
-    let _env = EnvGuard::capture(&["TERMINAL_CWD"]);
-    let before = std::env::current_dir().unwrap();
-    let (tmp, root) = repo();
-    let mut active = None;
-
-    let missing = Active {
-        path: tmp.path().join("gone"),
-        branch: "hermes/gone".into(),
-    };
-    let out = enter(&mut active, missing, "made".into());
-    assert!(
-        out.starts_with("made\n  ⚠ Created worktree but could not enter it:"),
-        "{out}"
-    );
-    assert!(active.is_none());
-
-    let tree = Active {
-        path: root.clone(),
-        branch: "hermes/here".into(),
-    };
-    let out = enter(&mut active, tree.clone(), "made".into());
-    let moved = std::env::current_dir().unwrap();
-    std::env::set_current_dir(&before).unwrap();
-    assert!(out.contains("✅ Worktree ready:") && out.contains("Terminal and file tools"));
-    assert_eq!(moved.canonicalize().unwrap(), root);
-    assert_eq!(
-        std::env::var_os("TERMINAL_CWD"),
-        Some(root.into_os_string())
-    );
-    assert_eq!(active, Some(tree));
-}
-
-#[tokio::test]
-async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
+async fn fixture_app(tmp: &Path) -> App {
     use clap::Parser;
-    let _lock = test_env_lock::lock_async().await;
-    let _env = EnvGuard::capture(&["TERMINAL_CWD"]);
-    let before = std::env::current_dir().unwrap();
-    let (tmp, root) = repo();
-    let cfg = tmp.path().join("config");
+    let cfg = tmp.join("config");
     std::fs::create_dir_all(&cfg).unwrap();
     let cli = crate::cli::Cli::try_parse_from([
         "hermes",
@@ -199,7 +177,53 @@ async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
     let mut app = App::new(cli).await.unwrap();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_stream_handle(Some(tx.into()));
-    std::env::set_var("TERMINAL_CWD", &root);
+    app
+}
+
+#[tokio::test]
+async fn entering_a_tree_preserves_the_previous_selection_on_failure() {
+    let _lock = test_env_lock::lock_async().await;
+    let (tmp, root) = repo();
+    let mut app = fixture_app(tmp.path()).await;
+    let tree = Active {
+        path: root,
+        branch: "hermes/here".into(),
+    };
+    let missing = Active {
+        path: tmp.path().join("gone"),
+        branch: "hermes/gone".into(),
+    };
+    let out = enter(&mut app, missing, "made".into());
+    assert!(
+        out.starts_with("made\n  ⚠ Created worktree but could not enter it:"),
+        "{out}"
+    );
+    assert!(app.active_worktree.is_none());
+    let out = enter(&mut app, tree.clone(), "made".into());
+    assert!(out.contains("✅ Worktree ready:") && out.contains("Terminal and file tools"));
+    app.force_model_rebuild_failure_for_test(&app.current_model.clone());
+    assert!(app
+        .enter_worktree(Active {
+            path: tmp.path().into(),
+            branch: "other".into()
+        })
+        .is_err());
+    assert_eq!(app.active_worktree, Some(tree));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
+    let _lock = test_env_lock::lock_async().await;
+    let before = std::env::current_dir().unwrap();
+    let env_before = std::env::var_os("TERMINAL_CWD");
+    let (tmp, root) = repo();
+    let mut app = fixture_app(tmp.path()).await;
+    let other = app.clone();
+    app.enter_worktree(Active {
+        path: root.clone(),
+        branch: "main".into(),
+    })
+    .unwrap();
 
     super::super::super::handle_slash_command(&mut app, "/worktree", &["new", "e2e"])
         .await
@@ -208,11 +232,18 @@ async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
         .await
         .unwrap();
     let moved = std::env::current_dir().unwrap();
-    std::env::set_current_dir(&before).unwrap();
-    let active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let active = app.active_worktree.clone();
 
     let wt = root.join(".worktrees").join("e2e");
-    assert_eq!(moved.canonicalize().unwrap(), wt);
+    assert_eq!(moved, before);
+    assert_eq!(std::env::var_os("TERMINAL_CWD"), env_before);
+    assert!(other.active_worktree.is_none());
+    assert_eq!(app.agent.config.workspace_dir.as_ref(), Some(&wt));
+    assert_eq!(
+        super::super::super::diff_command::session_cwd(&app).unwrap(),
+        wt
+    );
+    assert_eq!(active.as_ref().unwrap().path, wt);
     assert_eq!(
         active.map(|tree| tree.branch).as_deref(),
         Some("hermes/e2e")
@@ -233,4 +264,61 @@ async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
     assert!(super::super::super::SLASH_COMMANDS
         .iter()
         .any(|(name, _)| *name == "/worktree"));
+    assert_worktree_tools(&app, &wt, &root);
+    super::super::super::handle_slash_command(&mut app, "/diff", &["a.txt"])
+        .await
+        .unwrap();
+    assert!(app.ui_messages.iter().any(|m| m
+        .message
+        .content
+        .as_deref()
+        .is_some_and(|text| text.contains("only-in-linked-tree"))));
+    std::fs::write(wt.join("AGENTS.md"), "linked project instructions").unwrap();
+    super::super::super::handle_slash_command(&mut app, "/init", &[])
+        .await
+        .unwrap();
+    assert!(app
+        .take_pending_agent_seed()
+        .unwrap()
+        .contains("linked project instructions"));
+    let mut failed = app.clone();
+    failed.force_model_rebuild_failure_for_test(&failed.current_model.clone());
+    failed.resume_session_id("failed".into());
+    assert!(failed.check_tool_snapshot_sync(true).is_err());
+    app.resume_session_id("fresh".into());
+    assert!(app.active_worktree.is_none());
+    assert!(app.agent.config.workspace_dir.is_none());
+}
+
+fn assert_worktree_tools(app: &App, wt: &Path, root: &Path) {
+    use serde_json::json;
+    let call = |name: &str, params| {
+        let entry = app.agent.tool_registry.get(name).expect(name);
+        (entry.handler)(params).unwrap()
+    };
+    std::fs::write(wt.join("a.txt"), "only-in-linked-tree\n").unwrap();
+    let read = call("read_file", json!({"path": "a.txt"}));
+    assert!(read.contains("only-in-linked-tree"), "{read}");
+    let denied = call("read_file", json!({"path": ".env"}));
+    assert!(denied.to_lowercase().contains("denied"), "{denied}");
+    let search = call("search_files", json!({"pattern": "only-in-linked-tree"}));
+    assert!(search.contains("a.txt"), "{search}");
+    let files = call(
+        "search_files",
+        json!({"pattern": "a.txt", "target": "files"}),
+    );
+    assert!(files.contains("a.txt"), "{files}");
+    let shell = call("terminal", json!({"command": "git branch --show-current"}));
+    assert!(shell.contains("hermes/e2e"), "{shell}");
+    let wrote = call(
+        "write_file",
+        json!({"path":"worktree-only.txt","content":"new"}),
+    );
+    assert!(wt.join("worktree-only.txt").exists(), "{wrote}");
+    assert!(!root.join("worktree-only.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(hermes_core::traits::tool_worktree().is_none());
 }

@@ -3,8 +3,7 @@
 //! `worktree_gc` pruner).
 //!
 //! `new [name]` adds `<repo>/.worktrees/<name>` on branch `hermes/<name>`
-//! from HEAD and moves this session there: the process folder and
-//! `TERMINAL_CWD`, which the terminal and file tools and `/diff` read.
+//! from HEAD and moves this session's local tools and commands there.
 //! `prune [--dry-run]` removes only trees `new` made, inside the real
 //! `.worktrees/` folder, with no changed, untracked or ignored file, no lock
 //! and no commit beyond the trunk, through git's own `worktree remove` and
@@ -17,19 +16,16 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use hermes_core::git::{GitRead, WorktreeOp};
 
 use super::{emit_command_output, AgentError, App, CommandResult};
 
-/// The tree `new` moved this process into (upstream `_active_worktree`).
-static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
-
+/// The tree selected for one interactive session.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Active {
-    path: PathBuf,
+pub(crate) struct Active {
+    pub(crate) path: PathBuf,
     branch: String,
 }
 
@@ -58,17 +54,22 @@ pub(super) async fn handle_worktree_command(
     args: &[&str],
 ) -> Result<CommandResult, AgentError> {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let text = tokio::task::spawn_blocking(move || {
-        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
-        let cwd = super::diff_command::diff_cwd(std::env::var_os("TERMINAL_CWD"))?;
-        match worktree(&args, &cwd, active.as_ref())? {
-            Outcome::Text(text) => Ok(text),
-            Outcome::Enter(tree, created) => Ok(enter(&mut active, tree, created)),
+    let active = app.active_worktree.clone();
+    let cwd = super::diff_command::session_cwd(app);
+    let local = app.config.terminal.backend == hermes_config::TerminalBackendType::Local
+        && hermes_tools::terminal_requirements::non_local_terminal_backend().is_none();
+    let result = tokio::task::spawn_blocking(move || {
+        if !local {
+            return Err("/worktree requires a local terminal.".into());
         }
+        worktree(&args, &cwd?, active.as_ref())
     })
     .await
-    .unwrap_or_else(|err| Err(format!("/worktree stopped: {err}")))
-    .unwrap_or_else(|reason| reason);
+    .unwrap_or_else(|err| Err(format!("/worktree stopped: {err}")));
+    let text = match result {
+        Ok(Outcome::Text(text)) | Err(text) => text,
+        Ok(Outcome::Enter(tree, created)) => enter(app, tree, created),
+    };
     emit_command_output(app, text);
     Ok(CommandResult::Handled)
 }
@@ -140,21 +141,15 @@ fn status(active: Option<&Active>, in_repo: bool) -> String {
     lines.join("\n")
 }
 
-/// Moves this process into `tree`, as upstream's `move_cli_workspace` does
-/// for a local session; a refused move leaves the folder and the active tree
-/// as they were.
-fn enter(active: &mut Option<Active>, tree: Active, created: String) -> String {
-    if let Err(err) = std::env::set_current_dir(&tree.path) {
+fn enter(app: &mut App, tree: Active, created: String) -> String {
+    if let Err(err) = app.enter_worktree(tree.clone()) {
         return format!("{created}\n  ⚠ Created worktree but could not enter it: {err}");
     }
-    std::env::set_var("TERMINAL_CWD", &tree.path);
-    let text = format!(
+    format!(
         "{created}\n  ✅ Worktree ready: {}\n  Branch: {}\n  Terminal and file tools now operate in the worktree.",
         tree.path.display(),
         tree.branch
-    );
-    *active = Some(tree);
-    text
+    )
 }
 
 const UNSAFE: &str = "git could not be run safely here: it is missing, older than 2.39.1, or this repository's configuration could not be read or names a user.";
@@ -283,7 +278,6 @@ fn create(root: &Path, raw: &str) -> Result<(Active, String), String> {
             dir.display()
         ));
     }
-    ignore_worktrees(root);
     let add = WorktreeOp::Add {
         branch: &branch,
         path: &path,
@@ -295,12 +289,15 @@ fn create(root: &Path, raw: &str) -> Result<(Active, String), String> {
             path.display()
         ));
     }
-    let note = match mark(root, &path, &branch) {
+    let mut note = match mark(root, &path, &branch) {
         Ok(()) => String::new(),
         Err(err) => format!(
             "\n  ⚠ Could not mark it as this command's, so /worktree prune will keep it: {err}"
         ),
     };
+    if let Err(err) = ignore_worktrees(root) {
+        note.push_str(&format!("\n  ⚠ Could not update .gitignore: {err}"));
+    }
     Ok((Active { path, branch }, note))
 }
 
@@ -398,60 +395,46 @@ fn copied_config_is_safe(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds `.worktrees/` to the repository's `.gitignore` when missing, as
-/// upstream does. Best effort: a link, a file that is not a regular one or
-/// one with other hard links is left alone, and the new text replaces the
-/// file by rename, so no other file changes and no reader sees half of it.
-fn ignore_worktrees(root: &Path) {
-    use std::io::Write;
-    let file = root.join(".gitignore");
-    let meta = file.symlink_metadata();
-    let existing = match &meta {
-        Ok(meta) if !meta.is_file() || hard_links(meta) > 1 => return,
-        Ok(_) => match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(_) => return,
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return,
-    };
-    let lines = existing.trim_start_matches('\u{feff}');
-    if lines.lines().any(|line| line == ".worktrees/") {
-        return;
+/// Append only after Git succeeds. Never replace a user's ignore file with
+/// an earlier snapshot, even when another editor saves it during creation.
+fn ignore_worktrees(root: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let path = root.join(".gitignore");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(&path)?;
+    file.try_lock()?;
+    let mut text = String::new();
+    if !file.metadata()?.is_file() || !path.symlink_metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    file.read_to_string(&mut text)?;
+    let lines = text.trim_start_matches('\u{feff}');
+    if lines.lines().any(|line| line == ".worktrees/") {
+        return Ok(());
+    }
+    let id = hermes_config::file_identity_from_file(&file);
+    if !id.is_some_and(|id| id.links == 1 && Some(id) == hermes_config::file_identity(&path)) {
+        return Err(std::io::Error::other("file replaced or hard-linked"));
+    }
+    let newline = if lines.contains("\r\n") { "\r\n" } else { "\n" };
     let sep = if lines.is_empty() || lines.ends_with('\n') {
         ""
     } else {
-        "\n"
+        newline
     };
-    let tmp = root.join(format!(".gitignore.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            writeln!(f, "{existing}{sep}.worktrees/")?;
-            if let Ok(meta) = &meta {
-                f.set_permissions(meta.permissions())?;
-            }
-            f.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&tmp, &file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-#[cfg(unix)]
-fn hard_links(meta: &std::fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::nlink(meta)
-}
-
-/// Stable Rust cannot read the count on Windows; the rename still leaves any
-/// other link's file as it was.
-#[cfg(not(unix))]
-fn hard_links(_: &std::fs::Metadata) -> u64 {
-    1
+    file.write_all(format!("{sep}.worktrees/{newline}").as_bytes())
 }
 
 #[path = "worktree_command_prune.rs"]

@@ -1933,6 +1933,7 @@ fn test_unknown_personality_name_does_not_add_overlay_block() {
 
 #[test]
 fn test_build_system_prompt_includes_workspace_project_memory_snapshot() {
+    let _lock = env_test_lock();
     let home = tempfile::tempdir().expect("tempdir");
     let ws = tempfile::tempdir().expect("workspace");
     let pm_dir = ws.path().join(".hermes").join("project-memory");
@@ -1950,6 +1951,24 @@ fn test_build_system_prompt_includes_workspace_project_memory_snapshot() {
     );
     let prompt = agent.build_system_prompt("", &[], "gpt-4o");
     assert!(prompt.contains("Project invariant alpha"));
+
+    let selected = tempfile::tempdir().unwrap();
+    let memory = selected.path().join(".hermes/project-memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("MEMORY.md"), "Worktree invariant beta").unwrap();
+    let mut config = agent.config.clone();
+    config.workspace_dir = Some(selected.path().to_owned());
+    config.code_index_enabled = true;
+    let mut scoped = AgentLoop::new(
+        config,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(DummyProvider),
+    );
+    let index = scoped.reuse_code_index(None).unwrap();
+    assert_eq!(index.lock().unwrap().workspace_root(), selected.path());
+    let prompt = scoped.build_system_prompt("", &[], "gpt-4o");
+    assert!(prompt.contains("Worktree invariant beta"));
+    assert!(!prompt.contains("Project invariant alpha"));
 }
 
 #[test]
