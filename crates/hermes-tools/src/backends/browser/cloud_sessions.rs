@@ -1,9 +1,7 @@
 impl BrowserbaseBrowserBackend {
     pub fn new(config: BrowserbaseConfig) -> Self {
-        let client = http_guard::build_infallible_api_client(
-            &config.base_url,
-            http_guard::DEFAULT_REQUEST_TIMEOUT,
-        );
+        let client =
+            http_guard::build_api_client(&config.base_url, http_guard::DEFAULT_REQUEST_TIMEOUT);
         Self {
             config,
             client,
@@ -81,7 +79,7 @@ impl BrowserbaseBrowserBackend {
         omit_proxies: bool,
     ) -> Result<reqwest::Response, ToolError> {
         http_guard::validated_cloud_base_url("Browserbase", &self.config.base_url)?;
-        self.client
+        http_guard::require_client(&self.client)?
             .post(format!("{}/v1/sessions", self.config.base_url))
             .header("Content-Type", "application/json")
             .header("X-BB-API-Key", &self.config.api_key)
@@ -103,7 +101,12 @@ impl BrowserbaseBrowserBackend {
         let Some(session) = guard.take() else {
             return Ok(false);
         };
-        Self::request_close(&self.client, &self.config, &session.bb_session_id).await
+        Self::request_close(
+            http_guard::require_client(&self.client)?,
+            &self.config,
+            &session.bb_session_id,
+        )
+        .await
     }
 
     async fn request_close(
@@ -113,7 +116,8 @@ impl BrowserbaseBrowserBackend {
     ) -> Result<bool, ToolError> {
         let validated = http_guard::validated_cloud_base_url("Browserbase", &config.base_url)?;
         let close_client =
-            http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT);
+            http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT)
+                .map_err(ToolError::ExecutionFailed)?;
         let request = close_client
             .post(format!(
                 "{}/v1/sessions/{}",
@@ -148,10 +152,8 @@ impl CloudBrowserSession for BrowserbaseBrowserBackend {
 
 impl BrowserUseBrowserBackend {
     pub fn new(config: BrowserUseConfig) -> Self {
-        let client = http_guard::build_infallible_api_client(
-            &config.base_url,
-            http_guard::DEFAULT_REQUEST_TIMEOUT,
-        );
+        let client =
+            http_guard::build_api_client(&config.base_url, http_guard::DEFAULT_REQUEST_TIMEOUT);
         Self {
             config,
             client,
@@ -243,8 +245,7 @@ impl BrowserUseBrowserBackend {
         idempotency_key: Option<&str>,
     ) -> Result<reqwest::Response, ToolError> {
         http_guard::validated_cloud_base_url("Browser Use", &self.config.base_url)?;
-        let mut request = self
-            .client
+        let mut request = http_guard::require_client(&self.client)?
             .post(format!("{}/browsers", self.config.base_url))
             .json(&browser_use_session_payload(self.config.managed_mode));
         for (name, value) in browser_use_headers(&self.config, idempotency_key) {
@@ -276,7 +277,12 @@ impl BrowserUseBrowserBackend {
         let Some(session) = guard.take() else {
             return Ok(false);
         };
-        Self::request_close(&self.client, &self.config, &session.bb_session_id).await
+        Self::request_close(
+            http_guard::require_client(&self.client)?,
+            &self.config,
+            &session.bb_session_id,
+        )
+        .await
     }
 
     async fn request_close(
@@ -286,7 +292,8 @@ impl BrowserUseBrowserBackend {
     ) -> Result<bool, ToolError> {
         let validated = http_guard::validated_cloud_base_url("Browser Use", &config.base_url)?;
         let close_client =
-            http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT);
+            http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT)
+                .map_err(ToolError::ExecutionFailed)?;
         let mut request = close_client
             .patch(format!(
                 "{}/browsers/{}",
@@ -319,10 +326,8 @@ impl CloudBrowserSession for BrowserUseBrowserBackend {
 
 impl FirecrawlBrowserBackend {
     pub fn new(config: FirecrawlBrowserConfig) -> Self {
-        let client = http_guard::build_infallible_api_client(
-            &config.base_url,
-            http_guard::DEFAULT_REQUEST_TIMEOUT,
-        );
+        let client =
+            http_guard::build_api_client(&config.base_url, http_guard::DEFAULT_REQUEST_TIMEOUT);
         Self {
             config,
             client,
@@ -376,7 +381,7 @@ impl FirecrawlBrowserBackend {
 
     async fn post_session(&self) -> Result<reqwest::Response, ToolError> {
         http_guard::validated_cloud_base_url("Firecrawl browser", &self.config.base_url)?;
-        self.client
+        http_guard::require_client(&self.client)?
             .post(format!("{}/v2/browser", self.config.base_url))
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {}", self.config.api_key))
@@ -394,7 +399,12 @@ impl FirecrawlBrowserBackend {
         let Some(session) = guard.take() else {
             return Ok(false);
         };
-        Self::request_close(&self.client, &self.config, &session.bb_session_id).await
+        Self::request_close(
+            http_guard::require_client(&self.client)?,
+            &self.config,
+            &session.bb_session_id,
+        )
+        .await
     }
 
     async fn request_close(
@@ -405,7 +415,8 @@ impl FirecrawlBrowserBackend {
         let validated =
             http_guard::validated_cloud_base_url("Firecrawl browser", &config.base_url)?;
         let close_client =
-            http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT);
+            http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT)
+                .map_err(ToolError::ExecutionFailed)?;
         let request = close_client
             .delete(format!(
                 "{}/v2/browser/{}",

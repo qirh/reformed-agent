@@ -35,6 +35,8 @@ async fn cloud_session_backends_reject_untrusted_base_urls_before_network() {
     let user = "bb_user";
     let pass = "bb_pass";
     let userinfo_url = format!("https://{user}:{pass}@api.browserbase.com");
+    let valid = bb_backend("http://127.0.0.1:9");
+    let client = valid.client.as_ref().unwrap();
     for bad in [
         "http://api.browserbase.com",
         "ftp://127.0.0.1:9",
@@ -43,21 +45,21 @@ async fn cloud_session_backends_reject_untrusted_base_urls_before_network() {
         let bb = bb_backend(bad);
         assert_blocked(bb.create_session().await, "bb create");
         assert_blocked(
-            BrowserbaseBrowserBackend::request_close(&bb.client, &bb.config, "s1").await,
+            BrowserbaseBrowserBackend::request_close(client, &bb.config, "s1").await,
             "bb close",
         );
 
         let bu = bu_backend(bad);
         assert_blocked(bu.create_session().await, "bu create");
         assert_blocked(
-            BrowserUseBrowserBackend::request_close(&bu.client, &bu.config, "s1").await,
+            BrowserUseBrowserBackend::request_close(client, &bu.config, "s1").await,
             "bu close",
         );
 
         let fc = fc_backend(bad);
         assert_blocked(fc.create_session().await, "fc create");
         assert_blocked(
-            FirecrawlBrowserBackend::request_close(&fc.client, &fc.config, "s1").await,
+            FirecrawlBrowserBackend::request_close(client, &fc.config, "s1").await,
             "fc close",
         );
     }
@@ -92,9 +94,10 @@ async fn cloud_session_backends_block_redirects_without_leaking_credentials() {
     let fc_err = fc.create_session().await.expect_err("fc 302 rejected");
     assert!(fc_err.to_string().contains("302"), "{fc_err}");
 
-    let closed = BrowserbaseBrowserBackend::request_close(&bb.client, &bb.config, "s1")
-        .await
-        .expect("302 close returns false");
+    let closed =
+        BrowserbaseBrowserBackend::request_close(bb.client.as_ref().unwrap(), &bb.config, "s1")
+            .await
+            .expect("302 close returns false");
     assert!(!closed);
 
     assert_eq!(server.await.expect("server join"), 4);

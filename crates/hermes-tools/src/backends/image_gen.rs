@@ -334,7 +334,7 @@ pub struct KreaImageGenConfig {
 /// `image_generation` tool.
 #[derive(Debug)]
 pub struct OpenAICodexImageGenBackend {
-    client: Client,
+    client: Result<Client, String>,
     config: OpenAICodexImageGenConfig,
 }
 
@@ -342,7 +342,7 @@ pub struct OpenAICodexImageGenBackend {
 /// `/images/edits`.
 #[derive(Debug)]
 pub struct OpenAiImageGenBackend {
-    client: Client,
+    client: Result<Client, String>,
     config: OpenAiImageGenConfig,
 }
 
@@ -353,7 +353,7 @@ pub struct OpenAiImageGenBackend {
 /// generated image URLs under `choices[].message.images`.
 #[derive(Debug)]
 pub struct OpenRouterCompatImageGenBackend {
-    client: Client,
+    client: Result<Client, String>,
     config: OpenRouterCompatImageGenConfig,
 }
 
@@ -362,7 +362,7 @@ pub struct OpenRouterCompatImageGenBackend {
 /// behind the synchronous `ImageGenBackend::generate` contract.
 #[derive(Debug)]
 pub struct KreaImageGenBackend {
-    client: Client,
+    client: Result<Client, String>,
     config: KreaImageGenConfig,
 }
 
@@ -370,7 +370,7 @@ pub struct KreaImageGenBackend {
 /// `/images/edits`.
 #[derive(Debug)]
 pub struct XaiImageGenBackend {
-    client: Client,
+    client: Result<Client, String>,
     config: XaiImageGenConfig,
 }
 
@@ -389,7 +389,7 @@ pub struct XaiImageGenConfig {
 /// gateway).
 #[derive(Debug)]
 pub struct FalImageGenBackend {
-    client: Client,
+    client: Result<Client, String>,
     transport: FalTransport,
     model_path: String,
 }

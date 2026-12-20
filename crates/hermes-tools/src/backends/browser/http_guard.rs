@@ -201,25 +201,22 @@ pub(crate) fn finalize_client(builder: ClientBuilder) -> Result<Client, String> 
     builder.build().map_err(|err| err.to_string())
 }
 
-pub(crate) fn finalize_infallible_client(builder: ClientBuilder) -> Client {
-    match finalize_client(builder) {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::error!("HTTP client setup failed: {err}");
-            Client::default()
-        }
-    }
+pub(crate) fn require_client(client: &Result<Client, String>) -> Result<&Client, ToolError> {
+    client
+        .as_ref()
+        .map_err(|err| ToolError::ExecutionFailed(format!("HTTP client setup failed: {err}")))
 }
 
-pub(crate) fn build_infallible_api_client(base_url: &str, request_timeout: Duration) -> Client {
-    let loopback = validate_endpoint_url(base_url, false)
-        .map(|endpoint| endpoint.loopback)
-        .unwrap_or(LoopbackTarget::REMOTE);
-    finalize_infallible_client(configure_api_client_builder(loopback, request_timeout))
+pub(crate) fn build_api_client(
+    base_url: &str,
+    request_timeout: Duration,
+) -> Result<Client, String> {
+    let loopback = validate_endpoint_url(base_url, false)?.loopback;
+    finalize_client(configure_api_client_builder(loopback, request_timeout))
 }
 
-pub(crate) fn default_api_client() -> Client {
-    finalize_infallible_client(configure_api_client_builder(
+pub(crate) fn default_api_client() -> Result<Client, String> {
+    finalize_client(configure_api_client_builder(
         LoopbackTarget::REMOTE,
         DEFAULT_REQUEST_TIMEOUT,
     ))
@@ -256,12 +253,12 @@ fn image_download_redirect_policy(origin_is_loopback: bool) -> Policy {
 pub(crate) fn build_image_download_client(
     endpoint: &ValidatedEndpoint,
     request_timeout: Duration,
-) -> Client {
+) -> Result<Client, String> {
     let policy = image_download_redirect_policy(endpoint.loopback.is_loopback);
     let connect_timeout = DEFAULT_CONNECT_TIMEOUT.min(request_timeout);
     let builder =
         configure_client_builder(endpoint.loopback, connect_timeout, request_timeout, policy);
-    finalize_infallible_client(builder)
+    finalize_client(builder)
 }
 
 fn oversize_error(prefix: &str, limit: usize) -> String {
@@ -345,14 +342,14 @@ pub(crate) fn cloud_close_client(
     client: &Client,
     validated: &ValidatedEndpoint,
     attempt_timeout: Duration,
-) -> Client {
+) -> Result<Client, String> {
     if validated.loopback.is_loopback {
-        finalize_infallible_client(configure_api_client_builder(
+        finalize_client(configure_api_client_builder(
             validated.loopback,
             attempt_timeout,
         ))
     } else {
-        client.clone()
+        Ok(client.clone())
     }
 }
 

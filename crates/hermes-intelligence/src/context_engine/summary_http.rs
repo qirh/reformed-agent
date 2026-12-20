@@ -8,7 +8,6 @@ use reqwest::{Client, ClientBuilder, Response, Url};
 use serde_json::{json, Value};
 
 pub(super) const MAX_SUMMARY_JSON_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_SUMMARY_ERROR_BYTES: usize = 64 * 1024;
 const MAX_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,25 +126,6 @@ pub(super) fn summary_client_builder(
     builder
 }
 
-async fn read_error_snippet(mut response: Response, max_bytes: usize) -> String {
-    let mut bytes = Vec::with_capacity(max_bytes.min(1024));
-    let mut truncated = false;
-    while let Ok(Some(chunk)) = response.chunk().await {
-        let take = chunk.len().min(max_bytes.saturating_sub(bytes.len()));
-        bytes.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
-            truncated = true;
-            break;
-        }
-    }
-    let body = String::from_utf8_lossy(&bytes);
-    if truncated {
-        format!("{body}...[truncated]")
-    } else {
-        body.into_owned()
-    }
-}
-
 async fn read_json_payload_bounded(mut response: Response, max_bytes: usize) -> Option<Value> {
     if response
         .content_length()
@@ -177,7 +157,6 @@ pub(super) async fn request_summary_with_limits(
     payload: &Value,
     timeout: Duration,
     max_json_bytes: usize,
-    max_err_bytes: usize,
 ) -> Option<String> {
     let endpoint = match validate_summary_endpoint(endpoint_raw) {
         Ok(endpoint) => endpoint,
@@ -190,8 +169,7 @@ pub(super) async fn request_summary_with_limits(
     let response = client.post(endpoint.url).json(payload).send().await.ok()?;
     let status = response.status();
     if !status.is_success() {
-        let snippet = read_error_snippet(response, max_err_bytes).await;
-        tracing::warn!("context summary endpoint returned {status}: {snippet}");
+        tracing::warn!("context summary endpoint returned {status}");
         return None;
     }
     let value = read_json_payload_bounded(response, max_json_bytes).await?;
@@ -224,7 +202,6 @@ pub(super) async fn request_summary_from_env(
         &payload,
         Duration::from_secs(timeout_secs),
         MAX_SUMMARY_JSON_BYTES,
-        MAX_SUMMARY_ERROR_BYTES,
     )
     .await
 }

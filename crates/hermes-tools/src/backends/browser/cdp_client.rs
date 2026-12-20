@@ -296,7 +296,7 @@ impl CdpConnection {
 struct CloudCdpConnection {
     connection: Mutex<Option<CdpConnection>>,
     /// Client for CDP discovery requests.
-    client: reqwest::Client,
+    client: Result<reqwest::Client, String>,
 }
 
 impl Default for CloudCdpConnection {
@@ -313,8 +313,18 @@ impl CloudCdpConnection {
     async fn connect(&self, cdp_url: &str, timeout: Duration) -> Result<(), CdpFailure> {
         let mut guard = self.connection.lock().await;
         if guard.is_none() {
-            *guard =
-                Some(within(timeout, CdpConnection::open_attached(&self.client, cdp_url)).await?);
+            *guard = Some(
+                within(
+                    timeout,
+                    CdpConnection::open_attached(
+                        self.client
+                            .as_ref()
+                            .map_err(|err| CdpFailure::Lost(err.clone()))?,
+                        cdp_url,
+                    ),
+                )
+                .await?,
+            );
         }
         Ok(())
     }
@@ -334,7 +344,15 @@ impl CloudCdpConnection {
             // Taken out so that a failure or timeout drops it.
             let mut connection = match guard.take() {
                 Some(connection) => connection,
-                None => CdpConnection::open_attached(&self.client, cdp_url).await?,
+                None => {
+                    CdpConnection::open_attached(
+                        self.client
+                            .as_ref()
+                            .map_err(|err| CdpFailure::Lost(err.clone()))?,
+                        cdp_url,
+                    )
+                    .await?
+                }
             };
             let outcome = connection.call(method, params, collect).await;
             if !matches!(outcome, Err(CdpFailure::Lost(_))) {
@@ -468,12 +486,12 @@ fn release_on_drop_with_timeout<F>(
                     .build()
                     .map_err(|e| ToolError::ExecutionFailed(format!("no runtime: {e}")))?;
                 runtime.block_on(async {
-                    let client = http_guard::finalize_infallible_client(
-                        http_guard::configure_api_client_builder(
+                    let client =
+                        http_guard::finalize_client(http_guard::configure_api_client_builder(
                             http_guard::LoopbackTarget::REMOTE,
                             timeout,
-                        ),
-                    );
+                        ))
+                        .map_err(ToolError::ExecutionFailed)?;
                     tokio::time::timeout(timeout, close(client))
                         .await
                         .unwrap_or_else(|_| {

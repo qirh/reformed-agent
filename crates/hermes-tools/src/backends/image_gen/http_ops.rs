@@ -29,8 +29,8 @@ pub(super) struct DownloadedImage {
     pub(super) filename: String,
 }
 
-pub(super) fn build_image_api_client(base_url: &str, timeout_secs: u64) -> Client {
-    http_guard::build_infallible_api_client(base_url, Duration::from_secs(timeout_secs))
+pub(super) fn build_image_api_client(base_url: &str, timeout_secs: u64) -> Result<Client, String> {
+    http_guard::build_api_client(base_url, Duration::from_secs(timeout_secs))
 }
 
 pub(super) fn require_image_prompt(request: &ImageGenerateRequest) -> Result<&str, ToolError> {
@@ -129,13 +129,13 @@ pub(super) async fn download_bounded_image(
     download_err_prefix: &str,
     read_err_prefix: &str,
 ) -> Result<DownloadedImage, ToolError> {
-    let validated = http_guard::validate_endpoint_url(image_url, true).map_err(|err| {
-        ToolError::ExecutionFailed(format!("{download_err_prefix} {image_url}: {err}"))
-    })?;
+    let validated = http_guard::validate_endpoint_url(image_url, true)
+        .map_err(|err| ToolError::ExecutionFailed(format!("{download_err_prefix}: {err}")))?;
     let filename = image_filename_or_default(Path::new(validated.url.path()));
-    let client = http_guard::build_image_download_client(&validated, IMAGE_DOWNLOAD_TIMEOUT);
+    let client = http_guard::build_image_download_client(&validated, IMAGE_DOWNLOAD_TIMEOUT)
+        .map_err(ToolError::ExecutionFailed)?;
     let resp = client.get(validated.url).send().await.map_err(|err| {
-        ToolError::ExecutionFailed(format!("{download_err_prefix} {image_url}: {err}"))
+        ToolError::ExecutionFailed(format!("{download_err_prefix}: {}", err.without_url()))
     })?;
     let status = resp.status();
     let content_type = resp
@@ -145,11 +145,11 @@ pub(super) async fn download_bounded_image(
         .map(ToOwned::to_owned);
     if !status.is_success() {
         return Err(ToolError::ExecutionFailed(format!(
-            "{download_err_prefix} {image_url}: HTTP {status}"
+            "{download_err_prefix}: HTTP {status}"
         )));
     }
-    let read_prefix = format!("{read_err_prefix} {image_url}");
-    let bytes = http_guard::read_bounded_bytes(resp, max_bytes, &read_prefix)
+
+    let bytes = http_guard::read_bounded_bytes(resp, max_bytes, read_err_prefix)
         .await
         .map_err(ToolError::ExecutionFailed)?;
     Ok(DownloadedImage {

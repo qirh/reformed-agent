@@ -228,12 +228,22 @@ async fn remote_image_downloads_follow_valid_hop_and_cap_sizes() {
         .to_string();
     assert!(cl_err.contains("exceeded"), "{cl_err}");
 
-    let chunked = format!("http://{addr}/chunked.png");
+    let chunked = format!("http://{addr}/chunked.png?signature=private-fixture");
     let chunk_err = http_ops::download_bounded_image(&chunked, 16, "dl", "read")
         .await
         .expect_err("chunked overflow rejected")
         .to_string();
     assert!(chunk_err.contains("exceeded 16-byte limit"), "{chunk_err}");
+    assert!(!chunk_err.contains("private-fixture"));
+    let rejected = http_ops::download_bounded_image(
+        "https://private-fixture@example.com/image.png",
+        16,
+        "dl",
+        "read",
+    )
+    .await
+    .unwrap_err();
+    assert!(!rejected.to_string().contains("private-fixture"));
     assert_eq!(server.await.expect("server join"), 4);
 }
 

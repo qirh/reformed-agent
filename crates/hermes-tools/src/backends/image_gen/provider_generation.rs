@@ -6,8 +6,7 @@ impl ImageGenBackend for FalImageGenBackend {
         let url = http_ops::validate_image_api_url(&raw_url, "fal.ai API request failed")?;
         let (auth_name, auth_value) = self.transport.auth_header();
 
-        let resp = self
-            .client
+        let resp = crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header(auth_name, auth_value)
             .header("Content-Type", "application/json")
@@ -111,8 +110,7 @@ impl OpenAICodexImageGenBackend {
             &self.responses_url(),
             "Codex image generation request failed",
         )?;
-        let mut req = self
-            .client
+        let mut req = crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header("Accept", "text/event-stream")
             .header("Authorization", format!("Bearer {token}"))
@@ -175,7 +173,7 @@ impl ImageGenBackend for OpenAiImageGenBackend {
             .and_then(|items| items.first())
             .ok_or_else(|| ToolError::ExecutionFailed("OpenAI returned no image data".into()))?;
         let image_path = save_provider_image_from_response(
-            &self.client,
+            crate::backends::browser::http_guard::require_client(&self.client)?,
             first,
             &self.config.output_dir,
             "openai",
@@ -219,7 +217,7 @@ impl OpenAiImageGenBackend {
             "OpenAI image generation failed",
         )?;
         let body = openai_image_generation_payload(prompt, size, self.config.quality.as_str());
-        self.client
+        crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
@@ -245,14 +243,14 @@ impl OpenAiImageGenBackend {
     ) -> Result<reqwest::Response, ToolError> {
         let url = http_ops::validate_image_api_url(&self.edits_url(), "OpenAI image edit failed")?;
         let form = openai_image_edit_form(
-            &self.client,
+            crate::backends::browser::http_guard::require_client(&self.client)?,
             source_images,
             prompt,
             size,
             self.config.quality.as_str(),
         )
         .await?;
-        self.client
+        crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header("Authorization", format!("Bearer {token}"))
             .multipart(form)
@@ -302,7 +300,7 @@ impl ImageGenBackend for OpenRouterCompatImageGenBackend {
             ))
         })?;
         let image_path = save_openrouter_compat_generated_image(
-            &self.client,
+            crate::backends::browser::http_guard::require_client(&self.client)?,
             first,
             &self.config.output_dir,
             self.config.provider.provider_id(),
@@ -341,8 +339,7 @@ impl OpenRouterCompatImageGenBackend {
         let req_prefix = format!("{display} image generation request failed");
         let url = http_ops::validate_image_api_url(&self.chat_completions_url(), &req_prefix)?;
         let conn_prefix = format!("{display} image generation connection error");
-        let resp = self
-            .client
+        let resp = crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
@@ -491,8 +488,7 @@ impl XaiImageGenBackend {
         body: &Value,
     ) -> Result<Value, ToolError> {
         let url = http_ops::validate_image_api_url(raw_url, "xAI image generation failed")?;
-        let response = self
-            .client
+        let response = crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
@@ -534,12 +530,15 @@ impl XaiImageGenBackend {
         {
             return Ok(public_url.to_string());
         }
-        Ok(
-            save_provider_image_from_response(&self.client, first, &self.config.output_dir, "xai")
-                .await?
-                .to_string_lossy()
-                .to_string(),
+        Ok(save_provider_image_from_response(
+            crate::backends::browser::http_guard::require_client(&self.client)?,
+            first,
+            &self.config.output_dir,
+            "xai",
         )
+        .await?
+        .to_string_lossy()
+        .to_string())
     }
 }
 
@@ -608,8 +607,7 @@ impl KreaImageGenBackend {
             "Krea image generation request failed",
         )?;
         let body = krea_submit_payload(prompt, krea_aspect, &self.config.creativity, references);
-        let mut submit = self
-            .client
+        let mut submit = crate::backends::browser::http_guard::require_client(&self.client)?
             .post(url)
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
@@ -630,8 +628,11 @@ impl KreaImageGenBackend {
     }
 
     async fn cache_krea_image(&self, result_image_url: &str) -> String {
+        let Ok(client) = &self.client else {
+            return result_image_url.to_string();
+        };
         match save_openrouter_compat_generated_image(
-            &self.client,
+            client,
             result_image_url,
             &self.config.output_dir,
             "krea",
@@ -640,7 +641,7 @@ impl KreaImageGenBackend {
         {
             Ok(path) => path.to_string_lossy().to_string(),
             Err(err) => {
-                tracing::warn!("Krea image URL {result_image_url} could not be cached ({err})");
+                tracing::warn!("Krea image could not be cached ({err})");
                 result_image_url.to_string()
             }
         }
@@ -725,8 +726,7 @@ impl KreaImageGenBackend {
         token: &str,
         deadline: Instant,
     ) -> Result<Option<reqwest::Response>, ToolError> {
-        match self
-            .client
+        match crate::backends::browser::http_guard::require_client(&self.client)?
             .get(job_url)
             .header("Authorization", format!("Bearer {token}"))
             .header("User-Agent", "Hermes-Agent/1.0 (krea-image-gen)")

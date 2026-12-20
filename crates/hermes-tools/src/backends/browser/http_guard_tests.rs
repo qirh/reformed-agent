@@ -155,17 +155,17 @@ fn inspect_cdp_discovery_url_handles_valid_and_rejected_forms() {
 
 #[test]
 fn client_builders_and_redirect_policy_enforce_invariants() {
-    assert!(http_guard::finalize_client(Client::builder().user_agent("\n")).is_err());
-    let _fallback = http_guard::finalize_infallible_client(Client::builder().user_agent("\n"));
-    let _api = http_guard::build_infallible_api_client("ftp://bad", Duration::from_secs(2));
-    let _default = http_guard::default_api_client();
+    let failed = http_guard::finalize_client(Client::builder().user_agent("\n"));
+    assert!(http_guard::require_client(&failed).is_err());
+    assert!(http_guard::build_api_client("ftp://bad", Duration::from_secs(2)).is_err());
+    let _default = http_guard::default_api_client().unwrap();
 
     let remote = http_guard::validate_endpoint_url("https://api.example.com", false)
         .expect("remote endpoint");
     let loopback = http_guard::validate_endpoint_url("http://127.0.0.1:9999", false)
         .expect("loopback endpoint");
-    let _r = http_guard::cloud_close_client(&_default, &remote, Duration::from_secs(2));
-    let _l = http_guard::cloud_close_client(&_default, &loopback, Duration::from_secs(2));
+    let _r = http_guard::cloud_close_client(&_default, &remote, Duration::from_secs(2)).unwrap();
+    let _l = http_guard::cloud_close_client(&_default, &loopback, Duration::from_secs(2)).unwrap();
 
     assert!(
         http_guard::check_image_redirect_target(0, false, "https://cdn.example.com/pic.png")
@@ -195,7 +195,7 @@ async fn bounded_readers_enforce_exact_content_length_and_chunked_limits() {
     ];
     let (addr, server) = spawn_raw_http_server(responses).await;
     let url = format!("http://{addr}/item");
-    let client = http_guard::build_infallible_api_client(&url, Duration::from_secs(5));
+    let client = http_guard::build_api_client(&url, Duration::from_secs(5)).unwrap();
 
     let exact = http_guard::read_bounded_status_body(
         client.get(&url).send().await.expect("exact send"),
@@ -239,7 +239,7 @@ async fn bounded_readers_handle_truncated_streams_and_error_bodies() {
     ];
     let (addr, server) = spawn_raw_http_server(responses).await;
     let url = format!("http://{addr}/item");
-    let client = http_guard::build_infallible_api_client(&url, Duration::from_secs(5));
+    let client = http_guard::build_api_client(&url, Duration::from_secs(5)).unwrap();
 
     let trunc_err = http_guard::read_bounded_bytes(
         client.get(&url).send().await.expect("trunc send"),
@@ -281,7 +281,8 @@ async fn image_download_client_follows_valid_redirect_and_blocks_excess_or_disal
     .await;
     let url = format!("http://{addr}/start.png");
     let endpoint = http_guard::validate_endpoint_url(&url, true).expect("loopback image url");
-    let client = http_guard::build_image_download_client(&endpoint, Duration::from_secs(5));
+    let client =
+        http_guard::build_image_download_client(&endpoint, Duration::from_secs(5)).unwrap();
 
     let resp = client.get(&url).send().await.expect("followed valid hop");
     assert_eq!(resp.status(), reqwest::StatusCode::OK);

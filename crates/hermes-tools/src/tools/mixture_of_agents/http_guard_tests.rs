@@ -7,10 +7,11 @@ use super::*;
 
 #[test]
 fn moa_config_validates_base_url_and_applies_sampling_defaults() {
-    let default_cfg = MoaRuntimeConfig::from_params(&json!({"base_url": "   "}))
-        .expect("blank base_url uses default");
-    assert_eq!(default_cfg.base_url, DEFAULT_MOA_BASE_URL);
-    assert!(!default_cfg.loopback.is_loopback);
+    let (base_url, loopback) =
+        http_ops::resolve_validated_base_url_with(&json!({"base_url": "   "}), |_| None)
+            .expect("blank base_url uses default");
+    assert_eq!(base_url, DEFAULT_MOA_BASE_URL);
+    assert!(!loopback.is_loopback);
 
     let local_cfg = MoaRuntimeConfig::from_params(&json!({
         "base_url": "http://localhost:8080/v1/"

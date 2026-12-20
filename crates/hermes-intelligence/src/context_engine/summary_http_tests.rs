@@ -220,7 +220,6 @@ async fn summary_endpoint_blocks_redirects_and_caps_response_bodies() {
             &payload,
             Duration::from_secs(2),
             32,
-            16,
         )
         .await
         .is_none());
@@ -261,18 +260,17 @@ async fn summary_endpoint_handles_errors_invalid_json_and_valid_summary() {
         &payload,
         timeout,
         32,
-        16,
     )
     .await
     .is_none());
     for _ in 0..5 {
         assert!(
-            summary_http::request_summary_with_limits(&url, &payload, timeout, 64, 16)
+            summary_http::request_summary_with_limits(&url, &payload, timeout, 64)
                 .await
                 .is_none()
         );
     }
-    let summary = summary_http::request_summary_with_limits(&url, &payload, timeout, 64, 16).await;
+    let summary = summary_http::request_summary_with_limits(&url, &payload, timeout, 64).await;
     assert_eq!(summary.as_deref(), Some("concise"));
     assert_eq!(server.await.expect("stub join"), 6);
 }

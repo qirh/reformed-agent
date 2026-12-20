@@ -130,13 +130,13 @@ async fn cdp_discovery_pins_localhost_and_handles_ws_passthrough_and_schemes() {
     let (addr, server) = spawn_raw_http_server(vec![reply.clone(), reply]).await;
     let cdp = CloudCdpConnection::default();
     let endpoint = format!("http://localhost:{}", addr.port());
-    let resolved = resolve_cdp_ws_url(&cdp.client, &endpoint)
+    let resolved = resolve_cdp_ws_url(cdp.client.as_ref().unwrap(), &endpoint)
         .await
         .map_err(CdpFailure::message)
         .expect("localhost discovery resolves");
     assert_eq!(resolved, "ws://127.0.0.1:9222/devtools/browser/local");
     let explicit = format!("{endpoint}/json/version");
-    let resolved_explicit = resolve_cdp_ws_url(&cdp.client, &explicit)
+    let resolved_explicit = resolve_cdp_ws_url(cdp.client.as_ref().unwrap(), &explicit)
         .await
         .map_err(CdpFailure::message)
         .expect("explicit /json/version path resolves");

@@ -98,10 +98,10 @@ pub(super) async fn resolve_cdp_ws_url_with_limits(
             loopback,
         } => (url, origin, loopback),
     };
-    let client = http_guard::finalize_infallible_client(http_guard::configure_api_client_builder(
+    let client = http_guard::finalize_client(http_guard::configure_api_client_builder(
         loopback,
         DEFAULT_REQUEST_TIMEOUT,
-    ));
+    ))?;
     let response = client
         .get(discovery)
         .send()
