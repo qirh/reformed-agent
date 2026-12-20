@@ -102,6 +102,7 @@ struct BreakerEntry {
     state: CircuitState,
     consecutive_failures: u32,
     failed_probes: u32,
+    outstanding_probes: u32,
     last_touch: u64,
 }
 
@@ -153,7 +154,7 @@ impl ProviderCircuitBreaker {
         let normalized = normalize_key(key);
         match self.entries.get(&normalized) {
             None => CircuitState::Closed,
-            Some(entry) => effective_state(entry.state, now),
+            Some(entry) => effective_state(entry, now),
         }
     }
 
@@ -175,6 +176,7 @@ impl ProviderCircuitBreaker {
             entry.state = CircuitState::Closed;
             entry.consecutive_failures = 0;
             entry.failed_probes = 0;
+            entry.outstanding_probes = 0;
             entry.last_touch = touch;
         }
     }
@@ -207,8 +209,10 @@ impl ProviderCircuitBreaker {
         let entry = self.get_or_insert_entry(normalized);
         let until = match entry.state {
             CircuitState::Open { until: existing } => existing.max(requested_until),
+            CircuitState::NeedsAttention { .. } => return entry.state,
             _ => requested_until,
         };
+        entry.outstanding_probes = entry.outstanding_probes.saturating_sub(1);
         entry.state = CircuitState::Open { until };
         entry.state
     }
@@ -246,7 +250,7 @@ impl ProviderCircuitBreaker {
         let Some(entry) = self.entries.get(normalized) else {
             return true;
         };
-        match effective_state(entry.state, now) {
+        match effective_state(entry, now) {
             CircuitState::Closed => true,
             CircuitState::HalfOpen { probes_used } => {
                 probes_used < self.config.max_half_open_probes
@@ -264,6 +268,7 @@ impl ProviderCircuitBreaker {
             state: CircuitState::Closed,
             consecutive_failures: 0,
             failed_probes: 0,
+            outstanding_probes: 0,
             last_touch: touch,
         });
         entry.last_touch = touch;
@@ -294,9 +299,11 @@ impl Default for ProviderCircuitBreaker {
     }
 }
 
-fn effective_state(state: CircuitState, now: Instant) -> CircuitState {
-    match state {
-        CircuitState::Open { until } if now >= until => CircuitState::HalfOpen { probes_used: 0 },
+fn effective_state(entry: &BreakerEntry, now: Instant) -> CircuitState {
+    match entry.state {
+        CircuitState::Open { until } if now >= until => CircuitState::HalfOpen {
+            probes_used: entry.outstanding_probes,
+        },
         other => other,
     }
 }
@@ -306,14 +313,15 @@ fn admit_entry(
     config: CircuitBreakerConfig,
     now: Instant,
 ) -> AdmissionDecision {
-    match effective_state(entry.state, now) {
+    match effective_state(entry, now) {
         CircuitState::Closed => AdmissionDecision::Admitted,
         CircuitState::Open { until } => AdmissionDecision::RejectedOpen {
             retry_after: until.saturating_duration_since(now),
         },
         CircuitState::HalfOpen { probes_used } if probes_used < config.max_half_open_probes => {
+            entry.outstanding_probes = probes_used + 1;
             entry.state = CircuitState::HalfOpen {
-                probes_used: probes_used + 1,
+                probes_used: entry.outstanding_probes,
             };
             AdmissionDecision::HalfOpenProbe {
                 probe_index: probes_used,
@@ -333,8 +341,11 @@ fn record_failure_entry(
     config: CircuitBreakerConfig,
     now: Instant,
 ) -> CircuitState {
-    let cooldown_until = clamped_until(now, config.cooldown);
-    match effective_state(entry.state, now) {
+    let mut cooldown_until = clamped_until(now, config.cooldown);
+    if let CircuitState::Open { until } = entry.state {
+        cooldown_until = cooldown_until.max(until);
+    }
+    match entry.state {
         CircuitState::Closed => {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             if entry.consecutive_failures >= config.failure_threshold {
@@ -343,12 +354,13 @@ fn record_failure_entry(
                 };
             }
         }
-        CircuitState::Open { until } => {
+        CircuitState::Open { .. } if entry.outstanding_probes == 0 => {
             entry.state = CircuitState::Open {
-                until: until.max(cooldown_until),
+                until: cooldown_until,
             };
         }
-        CircuitState::HalfOpen { .. } => {
+        CircuitState::HalfOpen { .. } | CircuitState::Open { .. } => {
+            entry.outstanding_probes -= 1;
             entry.failed_probes = entry.failed_probes.saturating_add(1);
             entry.state = if entry.failed_probes >= config.max_half_open_probes {
                 CircuitState::NeedsAttention {

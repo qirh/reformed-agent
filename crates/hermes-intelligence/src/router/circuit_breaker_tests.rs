@@ -122,6 +122,38 @@ fn open_transitions_to_half_open_probe_slots_and_recovers_on_success() {
 }
 
 #[test]
+fn failures_count_admitted_probes_across_cooldowns() {
+    let mut breaker = small_breaker(1, 20, 2, 16);
+    let start = Instant::now();
+    breaker.record_failure("provider", start);
+    let late = start + Duration::from_secs(21);
+    let retry = late + Duration::from_secs(20);
+    assert_eq!(
+        breaker.record_failure("provider", late),
+        CircuitState::Open { until: retry }
+    );
+    for probe_index in 0..2 {
+        assert_eq!(
+            breaker.admit("provider", retry),
+            AdmissionDecision::HalfOpenProbe { probe_index }
+        );
+    }
+    let end = retry + Duration::from_secs(20);
+    assert_eq!(
+        breaker.record_failure("provider", retry),
+        CircuitState::Open { until: end }
+    );
+    assert_eq!(
+        breaker.state("provider", end),
+        CircuitState::HalfOpen { probes_used: 1 }
+    );
+    assert_eq!(
+        breaker.record_failure("provider", retry + Duration::from_secs(1)),
+        CircuitState::NeedsAttention { failed_probes: 2 }
+    );
+}
+
+#[test]
 fn failure_during_open_cooldown_extends_without_escalating() {
     let mut breaker = small_breaker(1, 20, 2, 16);
     let t0 = Instant::now();
@@ -187,6 +219,37 @@ fn half_open_probe_sweep_escalates_to_needs_attention_until_reset() {
         CircuitState::Closed
     );
     assert_eq!(breaker.len(), 0);
+}
+
+#[test]
+fn rate_limited_probe_releases_its_slot_and_keeps_retry_after() {
+    let mut breaker = small_breaker(1, 20, 2, 16);
+    let start = Instant::now();
+    breaker.record_failure("provider", start);
+    let retry = start + Duration::from_secs(20);
+    for probe_index in 0..2 {
+        assert_eq!(
+            breaker.admit("provider", retry),
+            AdmissionDecision::HalfOpenProbe { probe_index }
+        );
+    }
+    let delay = Duration::from_secs(60);
+    breaker.record_rate_limit("provider", delay, retry);
+    let until = retry + delay;
+    assert_eq!(
+        breaker.record_failure("provider", retry),
+        CircuitState::Open { until }
+    );
+    assert_eq!(
+        breaker.admit("provider", until),
+        AdmissionDecision::HalfOpenProbe { probe_index: 0 }
+    );
+    let escalated = CircuitState::NeedsAttention { failed_probes: 2 };
+    assert_eq!(breaker.record_failure("provider", until), escalated);
+    assert_eq!(
+        breaker.record_rate_limit("provider", delay, until),
+        escalated
+    );
 }
 
 #[test]
