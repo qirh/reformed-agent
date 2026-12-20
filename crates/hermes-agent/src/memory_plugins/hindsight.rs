@@ -15,6 +15,7 @@
 //!   - `HINDSIGHT_RETAIN_OBSERVATION_SCOPES` (per_tag/combined/all_combinations or JSON scopes)
 //!   - `$HERMES_HOME/hindsight/config.json` overrides
 
+use hermes_core::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -320,22 +321,21 @@ impl HindsightPlugin {
 
     fn memory_mode(&self) -> String {
         self.config
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .as_ref()
             .map(|c| c.memory_mode.clone())
             .unwrap_or_else(|| "hybrid".to_string())
     }
 
     fn next_retain_document_id(&self) -> String {
-        let document_id = self.document_id.lock().unwrap().clone();
-        let mut counter = self.retain_batch_counter.lock().unwrap();
+        let document_id = self.document_id.lock_or_recover().clone();
+        let mut counter = self.retain_batch_counter.lock_or_recover();
         *counter = counter.saturating_add(1);
         format!("{}-batch-{}", document_id, *counter)
     }
 
     fn take_pending_turns(&self) -> Vec<String> {
-        let mut turns = self.session_turns.lock().unwrap();
+        let mut turns = self.session_turns.lock_or_recover();
         if turns.is_empty() {
             Vec::new()
         } else {
@@ -344,7 +344,7 @@ impl HindsightPlugin {
     }
 
     fn flush_pending_turns(&self, reason: &'static str) {
-        let cfg = match self.config.lock().unwrap().clone() {
+        let cfg = match self.config.lock_or_recover().clone() {
             Some(c) => c,
             None => return,
         };
@@ -352,7 +352,7 @@ impl HindsightPlugin {
         if turns.is_empty() {
             return;
         }
-        let sid = self.session_id.lock().unwrap().clone();
+        let sid = self.session_id.lock_or_recover().clone();
         let fallback_document_id = self.next_retain_document_id();
         std::thread::spawn(move || {
             retain_hindsight_turns(&cfg, &sid, &fallback_document_id, &turns, reason);
@@ -431,16 +431,16 @@ impl MemoryProviderPlugin for HindsightPlugin {
             config.budget,
             config.memory_mode
         );
-        *self.session_id.lock().unwrap() = session_id.to_string();
-        *self.document_id.lock().unwrap() = scoped_document_id(session_id);
-        *self.turn_counter.lock().unwrap() = 0;
-        *self.retain_batch_counter.lock().unwrap() = 0;
-        self.session_turns.lock().unwrap().clear();
-        *self.config.lock().unwrap() = Some(config);
+        *self.session_id.lock_or_recover() = session_id.to_string();
+        *self.document_id.lock_or_recover() = scoped_document_id(session_id);
+        *self.turn_counter.lock_or_recover() = 0;
+        *self.retain_batch_counter.lock_or_recover() = 0;
+        self.session_turns.lock_or_recover().clear();
+        *self.config.lock_or_recover() = Some(config);
     }
 
     fn system_prompt_block(&self) -> String {
-        let config = self.config.lock().unwrap();
+        let config = self.config.lock_or_recover();
         let config = match config.as_ref() {
             Some(c) => c,
             None => return String::new(),
@@ -472,7 +472,7 @@ impl MemoryProviderPlugin for HindsightPlugin {
 
     fn prefetch(&self, _query: &str, _session_id: &str) -> String {
         let result = {
-            let mut lock = self.prefetch_result.lock().unwrap();
+            let mut lock = self.prefetch_result.lock_or_recover();
             let r = lock.clone();
             lock.clear();
             r
@@ -481,7 +481,7 @@ impl MemoryProviderPlugin for HindsightPlugin {
             return String::new();
         }
 
-        let config = self.config.lock().unwrap();
+        let config = self.config.lock_or_recover();
         let preamble = config
             .as_ref()
             .and_then(|c| {
@@ -502,7 +502,7 @@ impl MemoryProviderPlugin for HindsightPlugin {
     }
 
     fn queue_prefetch(&self, query: &str, _session_id: &str) {
-        let config = self.config.lock().unwrap();
+        let config = self.config.lock_or_recover();
         let config = match config.as_ref() {
             Some(c) => c,
             None => return,
@@ -524,7 +524,7 @@ impl MemoryProviderPlugin for HindsightPlugin {
     }
 
     fn sync_turn(&self, user_content: &str, assistant_content: &str, session_id: &str) {
-        let config = self.config.lock().unwrap();
+        let config = self.config.lock_or_recover();
         let config = match config.as_ref() {
             Some(c) => c,
             None => return,
@@ -535,9 +535,9 @@ impl MemoryProviderPlugin for HindsightPlugin {
 
         let now = hermes_core::time::now_rfc3339();
         let turn = hindsight_turn_payload(user_content, assistant_content, &now);
-        self.session_turns.lock().unwrap().push(turn);
+        self.session_turns.lock_or_recover().push(turn);
 
-        let mut counter = self.turn_counter.lock().unwrap();
+        let mut counter = self.turn_counter.lock_or_recover();
         *counter += 1;
         if !counter.is_multiple_of(config.retain_every_n_turns) {
             return;
@@ -561,7 +561,7 @@ impl MemoryProviderPlugin for HindsightPlugin {
     }
 
     fn handle_tool_call(&self, tool_name: &str, args: &Value) -> String {
-        let cfg = match self.config.lock().unwrap().clone() {
+        let cfg = match self.config.lock_or_recover().clone() {
             Some(c) => c,
             None => return json!({"error": "Hindsight not initialized"}).to_string(),
         };
@@ -570,7 +570,7 @@ impl MemoryProviderPlugin for HindsightPlugin {
     }
 
     fn on_turn_start(&self, turn_number: u32, _message: &str) {
-        *self.turn_counter.lock().unwrap() = turn_number;
+        *self.turn_counter.lock_or_recover() = turn_number;
     }
 
     fn on_session_end(&self, _messages: &[Value]) {
@@ -584,12 +584,12 @@ impl MemoryProviderPlugin for HindsightPlugin {
             return;
         }
         self.flush_pending_turns("session_switch");
-        *self.prefetch_result.lock().unwrap() = String::new();
-        *self.session_id.lock().unwrap() = new_session_id.to_string();
-        *self.document_id.lock().unwrap() = scoped_document_id(new_session_id);
-        *self.turn_counter.lock().unwrap() = 0;
-        *self.retain_batch_counter.lock().unwrap() = 0;
-        self.session_turns.lock().unwrap().clear();
+        *self.prefetch_result.lock_or_recover() = String::new();
+        *self.session_id.lock_or_recover() = new_session_id.to_string();
+        *self.document_id.lock_or_recover() = scoped_document_id(new_session_id);
+        *self.turn_counter.lock_or_recover() = 0;
+        *self.retain_batch_counter.lock_or_recover() = 0;
+        self.session_turns.lock_or_recover().clear();
         tracing::debug!(
             "Hindsight session switch: new_session={} parent={} reset={}",
             new_session_id,
@@ -890,7 +890,10 @@ fn hindsight_sync_turn_body(
 }
 
 fn build_hindsight_client(timeout_secs: u64) -> Result<Client, String> {
-    Client::builder()
+    let builder = Client::builder();
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("HTTP client: {e}"))
@@ -1011,7 +1014,7 @@ fn run_hindsight_prefetch(
             }
         };
         if !text.is_empty() {
-            let mut lock = out.lock().unwrap();
+            let mut lock = out.lock_or_recover();
             *lock = text;
         }
     }
@@ -1122,7 +1125,7 @@ fn hindsight_api_supports_append(client: &Client, base: &str, api_key: &str) -> 
         return false;
     }
     let cache = APPEND_CAPABILITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache.lock().unwrap().get(&base).copied() {
+    if let Some(cached) = cache.lock_or_recover().get(&base).copied() {
         return cached;
     }
 
@@ -1145,7 +1148,7 @@ fn hindsight_api_supports_append(client: &Client, base: &str, api_key: &str) -> 
         });
     let supported =
         hindsight_version_meets_minimum(version.as_deref(), MIN_VERSION_FOR_UPDATE_MODE_APPEND);
-    cache.lock().unwrap().insert(base.clone(), supported);
+    cache.lock_or_recover().insert(base.clone(), supported);
     if !supported {
         tracing::warn!(
             "Hindsight API at {} does not report {}+ append support; using unique batch document ids",
