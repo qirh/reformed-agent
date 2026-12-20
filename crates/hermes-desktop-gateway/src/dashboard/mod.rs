@@ -36,7 +36,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use minijinja::{context, Environment, Value};
 
-use crate::webapp::handoff::{self, own_origin, Kind, Tickets};
+use crate::webapp::handoff::{self, own_origin, single_header, Kind, Tickets};
 use auth::{Failures, Sessions};
 
 /// Largest request body, in bytes, on any route.
@@ -77,7 +77,7 @@ if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
 "#;
 
 /// Finds the pid of the gateway running for a home, as `reformed gateway status` does.
-pub type GatewayProbe = fn(&Path) -> Option<u32>;
+pub type GatewayProbe = fn(&Path) -> std::io::Result<Option<u32>>;
 
 pub struct Dashboard {
     home: PathBuf,
@@ -226,10 +226,7 @@ async fn host_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok());
+    let host = single_header(request.headers(), header::HOST);
     if host.is_some_and(|host| crate::is_loopback_authority(host, dashboard.local.port())) {
         next.run(request).await
     } else {
@@ -240,10 +237,10 @@ async fn host_guard(
 /// Whether a request's body is over [`MAX_BODY`] or of unstated length (chunked).
 fn unbounded_body(headers: &HeaderMap) -> bool {
     headers.contains_key(header::TRANSFER_ENCODING)
-        || headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
-            .is_some_and(|length| length > MAX_BODY)
+        || (headers.contains_key(header::CONTENT_LENGTH)
+            && single_header(headers, header::CONTENT_LENGTH)
+                .and_then(|length| length.parse::<u64>().ok())
+                .is_none_or(|length| length > MAX_BODY))
 }
 
 /// Refuses an unbounded body before any handler runs. No handler reads a body, so a bounded one
@@ -378,9 +375,19 @@ async fn status_page(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap
     if !dashboard.signed_in(&headers) {
         return dashboard.expired();
     }
+    tokio::task::spawn_blocking(move || render_status(&dashboard))
+        .await
+        .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+// The configuration loader and gateway process probe both use synchronous I/O.
+fn render_status(dashboard: &Dashboard) -> Response {
+    let Ok(gateway_pid) = (dashboard.gateway)(&dashboard.home) else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     let config_path = dashboard.home.join("config.yaml");
-    let config = match tokio::fs::metadata(&config_path).await {
-        Ok(meta) if meta.len() <= MAX_CONFIG_BYTES => {
+    let config = match config_path.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES => {
             hermes_config::load_user_config_file(&config_path).ok()
         }
         _ => None,
@@ -406,7 +413,7 @@ async fn status_page(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap
             signed_in => true,
             version => env!("CARGO_PKG_VERSION"),
             home => dashboard.home.display().to_string(),
-            gateway_pid => (dashboard.gateway)(&dashboard.home),
+            gateway_pid => gateway_pid,
             config_read => config.is_some(),
             model => model,
             platforms => platforms,

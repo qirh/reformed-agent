@@ -125,12 +125,7 @@ async fn wait_for_launch_link(log: &std::path::Path) -> String {
         }
     })
     .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "no launch link: {}",
-            fs::read_to_string(log).unwrap_or_default()
-        )
-    })
+    .expect("dashboard did not print a launch link")
 }
 
 /// Without a session the dashboard's front page is the sign-in-again page.
@@ -177,10 +172,7 @@ async fn live_dashboard_serves_its_sign_in_page_and_leaves_the_api_server_off() 
         .spawn()
         .unwrap();
     let link = wait_for_launch_link(&log).await;
-    assert!(
-        link.starts_with(&format!("http://127.0.0.1:{port}/launch#ticket=")),
-        "{link}"
-    );
+    assert!(link.starts_with(&format!("http://127.0.0.1:{port}/launch#ticket=")));
     assert_signed_out_page(port).await;
     assert_eq!(fs::read_to_string(&config).unwrap(), initial);
 

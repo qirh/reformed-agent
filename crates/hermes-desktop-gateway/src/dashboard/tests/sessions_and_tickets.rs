@@ -82,6 +82,21 @@ fn a_new_session_past_the_cap_ends_the_oldest() {
 }
 
 #[test]
+fn a_new_session_reclaims_idle_slots_before_evicting_the_oldest() {
+    let sessions = Sessions::default();
+    let start = Instant::now();
+    let first = sessions.start(start);
+    for _ in 1..auth::MAX_SESSIONS {
+        sessions.start(start);
+    }
+    assert!(sessions.check(&first, start + Duration::from_secs(1)));
+    let later = start + auth::IDLE;
+    let newest = sessions.start(later);
+    assert!(sessions.check(&first, later));
+    assert!(sessions.check(&newest, later));
+}
+
+#[test]
 fn the_session_cookie_is_found_by_its_exact_name() {
     let with = |values: &[&str]| {
         let mut headers = HeaderMap::new();

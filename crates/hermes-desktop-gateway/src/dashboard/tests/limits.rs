@@ -15,6 +15,11 @@ fn a_body_over_the_limit_or_of_unstated_length_is_unbounded() {
     assert!(!with(&[]));
     assert!(!with(&[(header::CONTENT_LENGTH, "16384")]));
     assert!(with(&[(header::CONTENT_LENGTH, "16385")]));
+    assert!(with(&[(header::CONTENT_LENGTH, "invalid")]));
+    assert!(with(&[
+        (header::CONTENT_LENGTH, "0"),
+        (header::CONTENT_LENGTH, "1")
+    ]));
     assert!(with(&[(header::TRANSFER_ENCODING, "chunked")]));
 }
 
@@ -36,6 +41,17 @@ fn failed_redemptions_are_limited_per_window() {
     let almost = t0 + auth::WINDOW - Duration::from_secs(1);
     assert_eq!(failures.attempt(almost, || true), None);
     assert_eq!(failures.attempt(t0 + auth::WINDOW, || true), Some(true));
+}
+
+#[test]
+fn failures_older_than_a_window_do_not_count() {
+    let failures = auth::Failures::default();
+    let start = Instant::now();
+    for _ in 0..auth::MAX_FAILURES {
+        assert_eq!(failures.attempt(start, || false), Some(false));
+    }
+    let later = start + auth::WINDOW + Duration::from_secs(1);
+    assert_eq!(failures.attempt(later, || true), Some(true));
 }
 
 #[tokio::test]

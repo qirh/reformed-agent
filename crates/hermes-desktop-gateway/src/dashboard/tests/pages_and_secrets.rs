@@ -95,17 +95,74 @@ async fn the_status_page_shows_the_gateway_and_escapes_what_config_sets() {
     let page = status_page("model: [unclosed\n", stopped).await;
     assert_eq!(page.status, 200);
     assert!(page.body.contains("could not be read"), "{}", page.body);
+    assert!(!page.body.contains("<dt>Model</dt>"));
+    assert!(!page.body.contains("<dt>Platforms enabled</dt>"));
+    let page = status_page("platforms: {}\n", stopped).await;
     assert!(page.body.contains("not set"));
+    assert!(page.body.contains("<dd>none</dd>"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn status_probe_leaves_the_async_worker_free() {
+    thread_local! {
+        static ON_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    ON_RUNTIME.set(true);
+    let page = status_page(PLAIN_CONFIG, |_| Ok((!ON_RUNTIME.get()).then_some(4242))).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body.contains("running (PID 4242)"),
+        "status probe ran on the async worker"
+    );
 }
 
 #[tokio::test]
-async fn oversized_config_yaml_is_skipped_on_status_page() {
-    let mut giant = String::from("model: oversized-sentinel\n# ");
-    giant.extend(std::iter::repeat_n('x', MAX_CONFIG_BYTES as usize + 1));
-    let page = status_page(&giant, stopped).await;
+async fn status_reads_the_exact_config_limit_and_skips_one_extra_byte() {
+    let mut config = String::from("model: size-boundary\n# ");
+    config.extend(std::iter::repeat_n(
+        'x',
+        MAX_CONFIG_BYTES as usize - config.len(),
+    ));
+    let page = status_page(&config, stopped).await;
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("could not be read"), "{}", page.body);
-    assert!(!page.body.contains("oversized-sentinel"), "{}", page.body);
+    assert!(page.body.contains("size-boundary"));
+    config.push('x');
+    let page = status_page(&config, stopped).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("could not be read"));
+    assert!(!page.body.contains("size-boundary"));
+}
+
+#[tokio::test]
+async fn a_failed_probe_never_reports_the_gateway_as_stopped() {
+    let probes: [GatewayProbe; 2] = [
+        |_| panic!("fixture probe failed"),
+        |_| Err(std::io::Error::other("fixture probe failed")),
+    ];
+    for probe in probes {
+        let page = status_page(PLAIN_CONFIG, probe).await;
+        assert_eq!(page.status, 500);
+        assert!(!page.body.contains("not running"));
+        assert!(!page.body.contains("fixture probe failed"));
+    }
+}
+
+#[tokio::test]
+async fn status_skips_a_directory_and_head_has_no_body() {
+    let served = Served::start(PLAIN_CONFIG, running).await;
+    let cookie = served.sign_in().await;
+    let headers = [("Cookie", cookie.as_str())];
+    let head = served.call("HEAD", "/", &headers).await;
+    let config = served.home.path().join("config.yaml");
+    std::fs::rename(&config, served.home.path().join("aside.yaml")).unwrap();
+    std::fs::create_dir(config).unwrap();
+    let page = served.call("GET", "/", &headers).await;
+    served.stop().await;
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("could not be read"));
+    assert!(page.body.contains("running (PID 4242)"));
 }
 
 /// Every path the secrets test fetches with a valid session.

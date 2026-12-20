@@ -51,6 +51,17 @@ fn an_own_origin_is_a_loopback_host_on_this_port_not_whatever_host_is_sent() {
 }
 
 #[test]
+fn an_own_origin_needs_a_single_host() {
+    let headers = with(&[
+        (header::HOST, "127.0.0.1:9120"),
+        (header::HOST, "localhost:9120"),
+        (header::ORIGIN, "http://127.0.0.1:9120"),
+    ]);
+    assert!(!own_origin(&headers, 9120));
+    assert!(!origin_absent_or_own(&headers, 9120));
+}
+
+#[test]
 fn a_random_token_is_43_url_safe_characters_and_fresh() {
     let token = random_token();
     assert_eq!(token.len(), 43);

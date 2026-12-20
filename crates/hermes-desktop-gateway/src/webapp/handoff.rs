@@ -29,7 +29,14 @@ pub fn random_token() -> String {
 
 /// Whether `headers` hold no `Origin`, or exactly one that is [`own_origin`].
 pub fn origin_absent_or_own(headers: &HeaderMap, port: u16) -> bool {
-    headers.get_all(header::ORIGIN).iter().next().is_none() || own_origin(headers, port)
+    !headers.contains_key(header::ORIGIN) || own_origin(headers, port)
+}
+
+/// Returns the value only when the header occurs exactly once and is valid text.
+pub(crate) fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 /// Whether `headers` hold exactly one `Origin` naming this request's own `Host`, and that `Host`
@@ -37,14 +44,13 @@ pub fn origin_absent_or_own(headers: &HeaderMap, port: u16) -> bool {
 /// route; this does not rely on it, so a rebinding page (its own name as `Host` and `Origin`) is
 /// refused here too.
 pub fn own_origin(headers: &HeaderMap, port: u16) -> bool {
-    let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    match (origins.as_slice(), host) {
-        ([origin], Some(host)) => {
+    match (
+        single_header(headers, header::ORIGIN),
+        single_header(headers, header::HOST),
+    ) {
+        (Some(origin), Some(host)) => {
             crate::is_loopback_authority(host, port)
-                && origin
-                    .to_str()
-                    .is_ok_and(|o| o.eq_ignore_ascii_case(&format!("http://{host}")))
+                && origin.eq_ignore_ascii_case(&format!("http://{host}"))
         }
         _ => false,
     }

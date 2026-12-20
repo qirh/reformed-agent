@@ -14,12 +14,12 @@ use super::*;
 /// Planted in `config.yaml` and `.env`; no page may ever show it.
 const CANARY: &str = "canary-secret-6b1d0c9e";
 
-fn running(_home: &Path) -> Option<u32> {
-    Some(4242)
+fn running(_home: &Path) -> std::io::Result<Option<u32>> {
+    Ok(Some(4242))
 }
 
-fn stopped(_home: &Path) -> Option<u32> {
-    None
+fn stopped(_home: &Path) -> std::io::Result<Option<u32>> {
+    Ok(None)
 }
 
 struct Served {

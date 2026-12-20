@@ -144,7 +144,16 @@ async fn dashboard_serves_without_writing_the_api_server_into_config() {
 #[test]
 fn the_dashboard_finds_a_live_gateway_by_its_pid_file() {
     let home = tempfile::tempdir().unwrap();
-    assert_eq!(running_gateway_pid(home.path()), None, "no pid file");
+    assert_eq!(
+        running_gateway_pid(home.path()).unwrap(),
+        None,
+        "no pid file"
+    );
+    std::fs::write(gateway_pid_path_in(home.path()), "invalid").unwrap();
+    assert_eq!(
+        running_gateway_pid(home.path()).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
     // A shell that stays a shell (the `:` after `sleep`) with a gateway's command line.
     let mut gateway = std::process::Command::new("sh")
         .args(["-c", "sleep 30; :", "reformed gateway"])
@@ -155,10 +164,17 @@ fn the_dashboard_finds_a_live_gateway_by_its_pid_file() {
         format!("{}\n", gateway.id()),
     )
     .unwrap();
-    assert_eq!(running_gateway_pid(home.path()), Some(gateway.id()));
+    assert_eq!(
+        running_gateway_pid(home.path()).unwrap(),
+        Some(gateway.id())
+    );
     gateway.kill().unwrap();
     gateway.wait().unwrap();
-    assert_eq!(running_gateway_pid(home.path()), None, "a dead pid");
+    assert_eq!(
+        running_gateway_pid(home.path()).unwrap(),
+        None,
+        "a dead pid"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -647,7 +663,7 @@ fn run_cov_mode_parent(mode: &str, bin_name: &str, script: &str) {
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", std::path::absolute(profile).unwrap());
     }
-    let (status, stdout, stderr) = crate::test_subprocess_helpers::run_bounded(
+    let (status, stdout, _) = crate::test_subprocess_helpers::run_bounded(
         &mut cmd,
         None,
         std::time::Duration::from_secs(15),
@@ -655,20 +671,17 @@ fn run_cov_mode_parent(mode: &str, bin_name: &str, script: &str) {
     );
     assert!(
         status.success() && stdout.contains(SDP_COV_PASS),
-        "mode={mode} failed ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        "mode={mode} failed ({status})"
     );
     // A link goes to the browser only where its redeemer can be checked and opening is
     // wanted; otherwise, or when the browser does not open, it is printed.
     let opened = mode == "dashboard-opened"
         && hermes_desktop_gateway::webapp::handoff::launch_links_checked();
     if opened {
-        assert!(
-            stdout.contains("Opened the dashboard in your browser."),
-            "{stdout}"
-        );
-        assert!(!stdout.contains("#ticket="), "{stdout}");
+        assert!(stdout.contains("Opened the dashboard in your browser."));
+        assert!(!stdout.contains("#ticket="));
     } else if mode.starts_with("dashboard") {
-        assert!(stdout.contains("/launch#ticket="), "{stdout}");
+        assert!(stdout.contains("/launch#ticket="));
     }
 }
 
