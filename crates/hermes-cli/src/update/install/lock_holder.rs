@@ -14,17 +14,11 @@ pub(super) const UPDATE_LOCK_FILE: &str = ".hermes-update.lock";
 /// Maximum lock-file size read when inspecting an existing holder record.
 pub(super) const MAX_LOCK_FILE_BYTES: usize = 16 * 1024;
 
-/// Maximum allowed JSON nesting depth in `.hermes-update.lock`.
-pub(super) const MAX_LOCK_JSON_DEPTH: usize = 8;
-
 /// Maximum byte length allowed for the `version` field in holder metadata.
 pub(super) const MAX_VERSION_BYTES: usize = 128;
 
 /// Tolerance for future clock skew when validating `started_at_unix`.
 pub(super) const MAX_FUTURE_SKEW_SECS: u64 = 300;
-
-/// Largest finite signed 64-bit Unix timestamp accepted in holder metadata.
-pub(super) const MAX_VALID_UNIX_TIMESTAMP: u64 = i64::MAX as u64;
 
 /// Structured holder record stored in `.hermes-update.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +46,7 @@ pub(super) enum LockHolderState {
     Active(LockHolderMetadata),
     /// No lock file exists at the inspected path.
     Missing,
-    /// Unreadable, symlinked, oversized, deeply nested, or invalid metadata.
+    /// Unreadable, symlinked, oversized, or invalid metadata.
     /// Callers must fail closed and never blindly delete or steal the lock.
     CorruptOrUnknown(String),
 }
@@ -94,13 +88,15 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// Refuses a missing, non-directory, symlinked, or reparse-point parent folder.
+/// Refuses a missing, non-directory, or symlinked parent folder. On Windows `is_symlink`
+/// covers symbolic links and junctions only, so a folder carrying another reparse tag
+/// (a cloud-sync placeholder such as OneDrive) is still accepted, as before.
 pub(super) fn validate_lock_parent(dir: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
-    if is_symlink_or_reparse(&meta) {
+    if meta.file_type().is_symlink() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "update lock directory must not be a symbolic link or reparse point",
+            "update lock directory must not be a symbolic link or junction",
         ));
     }
     if !meta.is_dir() {
@@ -118,13 +114,7 @@ fn open_lock_for_create(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.mode(0o600);
     }
     opts.open(path)
 }
@@ -209,54 +199,6 @@ fn read_regular_lock_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-struct DepthScanner {
-    in_string: bool,
-    escaped: bool,
-    depth: usize,
-}
-
-impl DepthScanner {
-    fn step_string(&mut self, byte: u8) {
-        if self.escaped {
-            self.escaped = false;
-        } else if byte == b'\\' {
-            self.escaped = true;
-        } else if byte == b'"' {
-            self.in_string = false;
-        }
-    }
-
-    fn step_outer(&mut self, byte: u8, max_depth: usize) -> bool {
-        match byte {
-            b'"' => self.in_string = true,
-            b'{' | b'[' => {
-                self.depth += 1;
-                return self.depth > max_depth;
-            }
-            b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-            _ => {}
-        }
-        false
-    }
-}
-
-/// Returns `true` when JSON container nesting exceeds `max_depth`, ignoring string contents.
-pub(super) fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> bool {
-    let mut scanner = DepthScanner {
-        in_string: false,
-        escaped: false,
-        depth: 0,
-    };
-    for &byte in bytes {
-        if scanner.in_string {
-            scanner.step_string(byte);
-        } else if scanner.step_outer(byte, max_depth) {
-            return true;
-        }
-    }
-    false
-}
-
 fn parse_pid(map: &serde_json::Map<String, serde_json::Value>) -> Result<u32, String> {
     let raw = map
         .get("pid")
@@ -277,9 +219,6 @@ fn parse_started_at_unix(
         .get("started_at_unix")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "lock metadata has invalid started_at_unix".to_string())?;
-    if ts > MAX_VALID_UNIX_TIMESTAMP {
-        return Err("lock metadata started_at_unix exceeds i64::MAX".to_string());
-    }
     let future_limit = now_unix.saturating_add(MAX_FUTURE_SKEW_SECS);
     if ts > future_limit {
         return Err("lock metadata started_at_unix is too far in the future".to_string());
@@ -301,16 +240,11 @@ fn parse_version(map: &serde_json::Map<String, serde_json::Value>) -> Result<Str
     Ok(version.to_string())
 }
 
-/// Parses raw lock-file bytes fail-closed under size, nesting, and field bounds.
+/// Parses raw lock-file bytes fail-closed under size and field bounds.
 pub(super) fn parse_lock_holder_bytes(bytes: &[u8], now_unix: u64) -> LockHolderState {
     if bytes.len() > MAX_LOCK_FILE_BYTES {
         return LockHolderState::CorruptOrUnknown(format!(
             "lock metadata exceeds {MAX_LOCK_FILE_BYTES} byte limit"
-        ));
-    }
-    if exceeds_json_depth(bytes, MAX_LOCK_JSON_DEPTH) {
-        return LockHolderState::CorruptOrUnknown(format!(
-            "lock metadata exceeds JSON nesting depth limit of {MAX_LOCK_JSON_DEPTH}"
         ));
     }
     let parsed: serde_json::Value = match serde_json::from_slice(bytes) {

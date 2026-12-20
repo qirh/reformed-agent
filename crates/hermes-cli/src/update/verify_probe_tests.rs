@@ -358,11 +358,11 @@ async fn wait_with_bounded_output_kills_overflowing_and_timed_out_probes() {
     assert!(err.contains("did not finish"), "{err}");
 }
 
-async fn spawn_and_bound(
+async fn bound_and_keep_child(
     program: &Path,
     limit: Duration,
     max_bytes: usize,
-) -> Result<Output, String> {
+) -> (tokio::process::Child, Result<Output, String>) {
     let mut command = tokio::process::Command::new(program);
     command
         .suppress_windows_console()
@@ -370,10 +370,49 @@ async fn spawn_and_bound(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(run_io_error)?;
+    let mut child = command.spawn().expect("spawn probe script");
     let deadline = tokio::time::Instant::now() + limit;
-    wait_with_bounded_output(&mut child, deadline, max_bytes, || {
+    let result = wait_with_bounded_output(&mut child, deadline, max_bytes, || {
         format!("did not finish within {} s", limit.as_secs())
     })
-    .await
+    .await;
+    (child, result)
+}
+
+async fn spawn_and_bound(
+    program: &Path,
+    limit: Duration,
+    max_bytes: usize,
+) -> Result<Output, String> {
+    bound_and_keep_child(program, limit, max_bytes).await.1
+}
+
+#[tokio::test]
+async fn overflow_and_timeout_stop_the_child_before_returning() {
+    let (_flood_dir, flood) = make_script_async(
+        "flood-then-sleep",
+        "echo '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n\
+         exec sleep 30",
+        "echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+         ping -n 31 127.0.0.1 >nul",
+    )
+    .await;
+    let (mut child, result) = bound_and_keep_child(&flood, Duration::from_secs(10), 64).await;
+    let err = result.expect_err("flooding probe must exceed 64-byte bound");
+    assert!(err.contains("stdout exceeded 64 byte limit"), "{err}");
+    assert!(
+        child.try_wait().expect("try_wait").is_some(),
+        "overflowing probe must be killed and reaped before the error returns"
+    );
+
+    let (_slow_dir, slow) =
+        make_script_async("slow-30s", "exec sleep 30", "ping -n 31 127.0.0.1 >nul").await;
+    let (mut child, result) =
+        bound_and_keep_child(&slow, Duration::from_millis(60), MAX_PROBE_OUTPUT_BYTES).await;
+    let err = result.expect_err("slow probe must time out");
+    assert!(err.contains("did not finish"), "{err}");
+    tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("timed-out probe must exit promptly once killed")
+        .expect("wait on killed probe");
 }

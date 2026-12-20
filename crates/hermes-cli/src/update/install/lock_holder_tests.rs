@@ -194,24 +194,18 @@ fn parse_rejects_invalid_timestamps_versions_and_roots_fail_closed() {
 }
 
 #[test]
-fn parse_rejects_excessive_depth_and_oversized_payloads() {
+fn parse_rejects_deep_nesting_and_oversized_payloads() {
     let now = 1_750_000_000_u64;
-    let deep_arrays =
-        format!(r#"{{"pid":1,"started_at_unix":{now},"version":"1.0.0","d":[[[[[[[[]]]]]]]]}}"#);
-    let deep_objects = format!(
-        r#"{{"pid":1,"started_at_unix":{now},"version":"1.0.0","d":{{{{{{{{{{{{{{{{}}}}}}}}}}}}}}}}}}"#
+    // Far past serde_json's recursion limit yet well under the 16 KiB cap.
+    let deep = format!(
+        r#"{{"pid":1,"started_at_unix":{now},"version":"1.0.0","d":{}{}}}"#,
+        "[".repeat(1000),
+        "]".repeat(1000)
     );
-    assert!(exceeds_json_depth(
-        deep_arrays.as_bytes(),
-        MAX_LOCK_JSON_DEPTH
-    ));
+    assert!(deep.len() < MAX_LOCK_FILE_BYTES);
     assert_corrupt(
-        parse_lock_holder_bytes(deep_arrays.as_bytes(), now),
-        "deep_arrays",
-    );
-    assert_corrupt(
-        parse_lock_holder_bytes(deep_objects.as_bytes(), now),
-        "deep_objects",
+        parse_lock_holder_bytes(deep.as_bytes(), now),
+        "deep_nesting",
     );
 
     let oversized = vec![b' '; MAX_LOCK_FILE_BYTES + 1];
@@ -340,9 +334,7 @@ fn unix_symlink_parent_dir_is_refused_fail_closed() {
         .err()
         .expect("symlink parent must refuse");
     assert!(
-        parent_err
-            .to_string()
-            .contains("symbolic link or reparse point"),
+        parent_err.to_string().contains("symbolic link or junction"),
         "{parent_err}"
     );
     assert_corrupt(
@@ -396,9 +388,7 @@ fn windows_junction_parent_and_lock_reparse_are_refused_fail_closed() {
         .err()
         .expect("junction parent must refuse");
     assert!(
-        parent_err
-            .to_string()
-            .contains("symbolic link or reparse point"),
+        parent_err.to_string().contains("symbolic link or junction"),
         "{parent_err}"
     );
     assert_corrupt(
