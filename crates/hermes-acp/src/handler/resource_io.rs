@@ -10,60 +10,6 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use serde_json::Value;
 
-#[cfg(all(
-    unix,
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )
-))]
-const UNIX_O_NONBLOCK: i32 = 0x0004;
-
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "mips", target_arch = "mips64")
-))]
-const UNIX_O_NONBLOCK: i32 = 0x0080;
-
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "sparc", target_arch = "sparc64")
-))]
-const UNIX_O_NONBLOCK: i32 = 0x4000;
-
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_arch = "sparc",
-        target_arch = "sparc64",
-    ))
-))]
-const UNIX_O_NONBLOCK: i32 = 0x0800;
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android",
-    ))
-))]
-const UNIX_O_NONBLOCK: i32 = 0;
-
 /// Failure returned when reading a bounded regular file.
 #[derive(Debug)]
 pub(super) enum BoundedReadError {
@@ -134,7 +80,7 @@ pub(super) fn open_regular_file(path: &Path) -> io::Result<(File, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(UNIX_O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
@@ -202,9 +148,7 @@ pub(super) fn read_prefix_from_reader<R: Read>(
         .take(max_u64.saturating_add(1))
         .read_to_end(&mut buf)?;
     let observed = buf.len();
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-    }
+    buf.truncate(max_bytes);
     let reported_size = usize::try_from(declared_len)
         .unwrap_or(usize::MAX)
         .max(observed);
@@ -296,18 +240,18 @@ pub(super) fn resource_link_file_parts(
     }
 }
 
+fn embedded_image_too_large(uri: &str, size: usize, cap: usize) -> Vec<Value> {
+    resource_note_parts(
+        uri,
+        &format!("[Embedded image too large to inline: {size} bytes, cap={cap}]"),
+        None,
+        None,
+    )
+}
+
 fn embedded_image_parts(uri: &str, mime: Option<&str>, bytes: &[u8]) -> Vec<Value> {
     if bytes.len() > super::MAX_ACP_RESOURCE_BYTES {
-        return resource_note_parts(
-            uri,
-            &format!(
-                "[Embedded image too large to inline: {} bytes, cap={}]",
-                bytes.len(),
-                super::MAX_ACP_RESOURCE_BYTES
-            ),
-            None,
-            None,
-        );
+        return embedded_image_too_large(uri, bytes.len(), super::MAX_ACP_RESOURCE_BYTES);
     }
     let image_mime = super::canonical_mime(mime).unwrap_or_else(|| "image/png".to_string());
     let caption = if uri.is_empty() {
@@ -328,54 +272,45 @@ fn embedded_image_parts(uri: &str, mime: Option<&str>, bytes: &[u8]) -> Vec<Valu
     ]
 }
 
-fn embedded_text_or_binary_parts(uri: &str, mime: Option<&str>, bytes: &[u8]) -> Vec<Value> {
-    if let Some(mut text) = super::decode_text_bytes(
-        &bytes[..bytes.len().min(super::MAX_ACP_RESOURCE_BYTES)],
-        mime,
-    ) {
-        if bytes.len() > super::MAX_ACP_RESOURCE_BYTES {
-            text.push_str(&format!(
-                "\n\n[Truncated to {} of {} bytes]",
-                super::MAX_ACP_RESOURCE_BYTES,
-                bytes.len()
-            ));
+/// Decode no more of `blob` than can hold `max_decoded_bytes`, and return it
+/// with the whole blob's decoded size. A blob that is not base64 is raw text.
+fn decode_embedded_prefix(blob: &str, max_decoded_bytes: usize) -> (Vec<u8>, usize) {
+    let encoded_len = blob.len().min(max_base64_encoded_len(max_decoded_bytes));
+    match BASE64_STANDARD.decode(&blob.as_bytes()[..encoded_len]) {
+        Ok(bytes) => (bytes, estimated_blob_decoded_len(blob)),
+        Err(_) => {
+            let raw = blob.as_bytes();
+            (raw[..raw.len().min(max_decoded_bytes)].to_vec(), raw.len())
+        }
+    }
+}
+
+fn embedded_text_or_binary_parts(uri: &str, mime: Option<&str>, blob: &str) -> Vec<Value> {
+    let cap = super::MAX_ACP_RESOURCE_BYTES;
+    let (bytes, size) = decode_embedded_prefix(blob, cap);
+    if let Some(mut text) = super::decode_text_bytes(&bytes[..bytes.len().min(cap)], mime) {
+        if size > cap {
+            text.push_str(&format!("\n\n[Truncated to {cap} of {size} bytes]"));
         }
         return resource_note_parts(uri, &text, None, None);
     }
     let label = super::canonical_mime(mime).unwrap_or_else(|| "unknown".to_string());
     resource_note_parts(
         uri,
-        &format!(
-            "[Binary embedded file omitted: {} bytes, mime={label}]",
-            bytes.len()
-        ),
+        &format!("[Binary embedded file omitted: {size} bytes, mime={label}]"),
         None,
         None,
     )
 }
 
+/// An image blob over the cap is refused before decoding; any other blob is
+/// decoded up to the cap and its text truncated there.
 pub(super) fn embedded_blob_to_parts(uri: &str, mime: Option<&str>, blob: &str) -> Vec<Value> {
-    let bytes = match decode_bounded_embedded_blob(blob, super::MAX_ACP_RESOURCE_BYTES) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let kind = if super::is_image_resource_mime(mime) {
-                "Embedded image"
-            } else {
-                "Embedded resource"
-            };
-            return resource_note_parts(
-                uri,
-                &format!(
-                    "[{kind} too large to inline: {} bytes, cap={}]",
-                    err.estimated_bytes, err.limit
-                ),
-                None,
-                None,
-            );
-        }
-    };
-    if super::is_image_resource_mime(mime) {
-        return embedded_image_parts(uri, mime, &bytes);
+    if !super::is_image_resource_mime(mime) {
+        return embedded_text_or_binary_parts(uri, mime, blob);
     }
-    embedded_text_or_binary_parts(uri, mime, &bytes)
+    match decode_bounded_embedded_blob(blob, super::MAX_ACP_RESOURCE_BYTES) {
+        Ok(bytes) => embedded_image_parts(uri, mime, &bytes),
+        Err(err) => embedded_image_too_large(uri, err.estimated_bytes, err.limit),
+    }
 }
