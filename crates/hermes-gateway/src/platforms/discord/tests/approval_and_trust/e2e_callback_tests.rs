@@ -332,6 +332,14 @@ async fn zero_and_overflowing_prompt_ttl_fail_before_posting() {
     let adapter = loopback_adapter(&server, Some("app-1"));
     let req = approval_request("r1", "s1", "echo hi", "desc", false);
 
+    let blank_actor = DiscordApprovalCardOptions {
+        authorized_actor_id: Some("   ".into()),
+        ..DiscordApprovalCardOptions::default()
+    };
+    assert!(adapter
+        .send_approval_request("ch-1", &req, None, blank_actor)
+        .await
+        .is_err());
     for bad_ttl in [Duration::ZERO, Duration::MAX] {
         let opts = DiscordApprovalCardOptions {
             prompt_ttl: bad_ttl,

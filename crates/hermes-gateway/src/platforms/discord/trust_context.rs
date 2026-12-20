@@ -102,7 +102,7 @@ impl DiscordContextTrustPolicy {
         if !self.auth_policy.has_identity_policy() {
             return DiscordContextTrust::Trusted;
         }
-        if author.is_bot {
+        if author.is_bot || author.user_id.is_none_or(|id| id.trim().is_empty()) {
             return DiscordContextTrust::Unverified;
         }
         if self.user_or_pairing_allows(author.user_id, pairing) || self.role_allows(author) {

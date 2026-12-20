@@ -299,8 +299,7 @@ fn verify_prompt_binding(
         .authorized_actor_id
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some_and(|expected_actor| actor_user_id != expected_actor)
+        .is_some_and(|expected_actor| expected_actor.is_empty() || actor_user_id != expected_actor)
     {
         return Err(DiscordApprovalCallbackRejection::Unauthorized);
     }

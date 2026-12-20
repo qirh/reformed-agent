@@ -200,6 +200,12 @@ fn context_trust_policy_enforces_guild_scoped_roles() {
         }
     });
     let quote = DiscordQuotedMessage::from_message_create(&guild_event, None).expect("quote");
+    let mut anonymous = quote.clone();
+    anonymous.author_id = None;
+    assert_eq!(
+        quote_trust(&anonymous, &guild_trust),
+        DiscordContextTrust::Unverified
+    );
     assert_eq!(
         quote_trust(&quote, &guild_trust),
         DiscordContextTrust::Trusted

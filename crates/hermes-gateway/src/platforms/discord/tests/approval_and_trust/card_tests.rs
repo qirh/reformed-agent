@@ -239,6 +239,7 @@ fn formatting_control_bidi_and_separator_hazards_force_deny_only() {
         "echo \x1b[31mred",
         "echo \0hidden",
         "echo \u{202e}spoofed",
+        "cat report\u{2060}.txt",
         "echo \u{200b}zero-width",
         "echo \u{feff}bom",
         "echo line1\u{2028}line2",

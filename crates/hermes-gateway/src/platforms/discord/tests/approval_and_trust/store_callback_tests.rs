@@ -114,6 +114,14 @@ fn prompt_store_rejects_unauthorized_actors_and_forged_dm_roles() {
         now + Duration::from_secs(60),
     );
     p.guild_id = None;
+    p.authorized_actor_id = Some("   ".into());
+    store.record(p.clone(), now);
+    let mut event = click("i0", "dm-1", "m-1", "op-2", "approval:p1:deny");
+    event.guild_id = None;
+    assert_eq!(
+        verify(&mut store, now, &event, &policy_with_users(&["op-2"])),
+        Err(DiscordApprovalCallbackRejection::Unauthorized)
+    );
     p.authorized_actor_id = Some("op-1".into());
     store.record(p, now);
 

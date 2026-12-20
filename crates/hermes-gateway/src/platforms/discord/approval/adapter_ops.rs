@@ -48,6 +48,15 @@ impl DiscordAdapter {
         options: DiscordApprovalCardOptions,
     ) -> Result<DiscordSentApprovalPrompt, GatewayError> {
         self.ensure_liveness_healthy()?;
+        if options
+            .authorized_actor_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(GatewayError::SendFailed(
+                "Discord approval actor ID cannot be blank".into(),
+            ));
+        }
         let target_channel_id = target_channel_id_for_metadata(channel_id, metadata).trim();
         if target_channel_id.is_empty() {
             return Err(GatewayError::SendFailed(
