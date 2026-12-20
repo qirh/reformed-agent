@@ -163,7 +163,19 @@ pub(super) fn redact_json_value(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact_secrets(text),
         Value::Array(items) => {
+            // In an argv array the flag and its value are separate strings.
+            let mut redact_next = false;
             for item in items {
+                if redact_next {
+                    *item = Value::String(REDACTED.into());
+                    redact_next = false;
+                    continue;
+                }
+                redact_next = item.as_str().is_some_and(|arg| {
+                    arg.starts_with('-')
+                        && !arg.contains('=')
+                        && hermes_core::secret_values::is_secret_name(arg)
+                });
                 redact_json_value(item);
             }
         }

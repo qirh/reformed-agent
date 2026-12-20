@@ -5,6 +5,11 @@ fn read_file_sync_rejects_oversized_and_non_regular_files() {
     let temp = tempfile::tempdir().expect("tempdir");
     let backend = FileMemoryBackend::with_dir(temp.path().to_path_buf());
     let oversized = temp.path().join("MEMORY.md");
+    std::fs::write(&oversized, vec![b'a'; 2 * 1024 * 1024]).unwrap();
+    assert_eq!(
+        backend.read_file_sync(&oversized).unwrap().len(),
+        2 * 1024 * 1024
+    );
     std::fs::write(&oversized, vec![b'a'; io::MAX_MEMORY_FILE_BYTES + 1]).expect("write big");
     let err = backend
         .read_file_sync(&oversized)

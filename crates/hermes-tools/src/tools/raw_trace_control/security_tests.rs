@@ -2,6 +2,19 @@ use super::*;
 
 use crate::test_env::with_env;
 
+#[test]
+fn redaction_covers_a_separate_flag_value_without_hiding_other_arguments() {
+    let mut row = json!({"argv": ["tool", "--password", "fixture", "keep", "--api-key", "another", "--token=synthetic", "path", "password", "heading"]});
+    redact_json_value(&mut row);
+    let args = row["argv"].as_array().unwrap();
+    assert_eq!(args[2], "<redacted>");
+    assert_eq!(args[3], "keep");
+    assert_eq!(args[5], "<redacted>");
+    assert!(!args[6].as_str().unwrap().contains("synthetic"));
+    assert_eq!(args[7], "path");
+    assert_eq!(args[9], "heading");
+}
+
 struct FailingBufReader;
 
 impl std::io::Read for FailingBufReader {
@@ -79,11 +92,13 @@ async fn export_recursively_redacts_nested_secrets() {
 #[tokio::test]
 async fn export_redacts_env_json_flag_and_key_named_secrets() {
     let (dir, _registry, handler) = temp_handler();
+    let sample = "fixture".repeat(3);
+    let assignment = format!("aws_secret_access_key={sample}");
     let outputs = [
         "OPENAI_API_KEY=sk-abcdefghijklmnop",
         "export GITHUB_TOKEN=ghp_abcdefghijkl",
         r#"{"api_key": "abcdefghijkl"}"#,
-        "aws_secret_access_key=abcdEFGH1234",
+        &assignment,
         "run --token abcdefghijklmn",
         "password=abc+defghijklm",
     ];
@@ -113,7 +128,7 @@ async fn export_redacts_env_json_flag_and_key_named_secrets() {
     for leaked in [
         "sk-abcdefghijklmnop",
         "abcdefghijkl",
-        "abcdEFGH1234",
+        sample.as_str(),
         "abc+defghijklm",
         "12345678",
         "plainvalue123",

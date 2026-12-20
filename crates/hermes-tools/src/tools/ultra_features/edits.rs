@@ -30,15 +30,24 @@ pub(super) async fn hash_edit(params: Value) -> Result<String, ToolError> {
             "hash_edit denied: replacement appears to be internal status text".into(),
         ));
     }
-    // Tool calls in one batch run in parallel; an edit reads, changes and
-    // writes the whole file, so edits to one file take turns.
-    let edit_lock = file_edit_lock(&path).await;
-    let _turn = edit_lock.lock().await;
-    // The read, change and write (up to 16 MiB plus fsync) block, so they
-    // run off the async workers whilst this edit holds the file's turn.
-    tokio::task::spawn_blocking(move || hash_edit_locked(&path, &params, &new_string))
-        .await
-        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    run_file_edit(path, move |path| {
+        hash_edit_locked(path, &params, &new_string)
+    })
+    .await
+}
+
+async fn run_file_edit(
+    path: PathBuf,
+    edit: impl FnOnce(&Path) -> Result<String, ToolError> + Send + 'static,
+) -> Result<String, ToolError> {
+    // Cancelling the caller does not cancel blocking I/O. Keep the turn until the write finishes.
+    let turn = file_edit_lock(&path).await.lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        edit(&path)
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 fn hash_edit_locked(path: &Path, params: &Value, new_string: &str) -> Result<String, ToolError> {
@@ -374,7 +383,7 @@ pub(super) async fn transaction_preview(
                 updated_at: now,
                 payload: params.get("payload").cloned().unwrap_or_else(|| json!({})),
             };
-            write_transaction(state, &txn)?;
+            commit_transaction(state, &txn)?;
             Ok(json!(txn).to_string())
         }
         "list" => {
@@ -407,13 +416,12 @@ pub(super) async fn transaction_preview(
                 )));
             }
             if action == "accept" {
-                apply_transaction(&txn)?;
                 txn.status = "accepted".into();
             } else {
                 txn.status = "rejected".into();
             }
             txn.updated_at = hermes_core::time::now_rfc3339();
-            write_transaction(state, &txn)?;
+            commit_transaction(state, &txn)?;
             Ok(json!(txn).to_string())
         }
         other => Err(ToolError::InvalidParams(format!(
@@ -428,7 +436,10 @@ fn transaction_path(state: &UltraFeatureState, id: &str) -> PathBuf {
         .join(format!("{}.json", safe_id(id)))
 }
 
-fn write_transaction(state: &UltraFeatureState, txn: &PreviewTransaction) -> Result<(), ToolError> {
+fn commit_transaction(
+    state: &UltraFeatureState,
+    txn: &PreviewTransaction,
+) -> Result<(), ToolError> {
     let path = transaction_path(state, &txn.id);
     if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
         return Err(ToolError::ExecutionFailed(format!(
@@ -437,6 +448,23 @@ fn write_transaction(state: &UltraFeatureState, txn: &PreviewTransaction) -> Res
         )));
     }
     let bytes = serde_json::to_vec_pretty(txn).map_err(to_tool_err)?;
+    // Both final statuses grow by one byte. Fractional seconds can grow to nine digits.
+    let reserve = if txn.status == "pending" {
+        1 + "2026-01-01T00:00:00.000000000+00:00"
+            .len()
+            .saturating_sub(txn.updated_at.len())
+    } else {
+        0
+    };
+    if bytes.len() + reserve > MAX_TRANSACTION_BYTES {
+        return Err(ToolError::ExecutionFailed(
+            "Transaction exceeds 2 MiB".into(),
+        ));
+    }
+    // Older previews may already be too large. Check before changing their target.
+    if txn.status == "accepted" {
+        apply_transaction(txn)?;
+    }
     hermes_config::atomic_write_owner_only(&path, &bytes)
         .map_err(|e| ToolError::ExecutionFailed(format!("write transaction: {e}")))
 }

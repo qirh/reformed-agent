@@ -1,5 +1,27 @@
 use super::*;
 
+#[tokio::test]
+async fn cancelling_a_caller_does_not_release_a_running_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("target.txt");
+    let lock = file_edit_lock(&path).await;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    let caller = tokio::spawn(run_file_edit(path, move |_| {
+        started.send(()).unwrap();
+        release
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        Ok(String::new())
+    }));
+    ready.await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(lock.try_lock().is_err());
+    finish.send(()).unwrap();
+    drop(lock.lock().await);
+}
+
 async fn seed_file_write_txn(
     initial: &str,
     next: &str,
@@ -23,6 +45,65 @@ async fn seed_file_write_txn(
         .expect("id")
         .to_string();
     (tmp, state, target, id)
+}
+
+#[tokio::test]
+async fn preview_reserves_space_for_the_final_status_and_timestamp() {
+    for action in ["accept", "reject"] {
+        let (_tmp, state, target, id) = seed_file_write_txn("old", "new").await;
+        let mut txn = read_transaction(&state, &id).unwrap();
+        txn.updated_at = "2026-01-01T00:00:00+00:00".into();
+        txn.payload["padding"] = json!("");
+        let overhead = serde_json::to_vec_pretty(&txn).unwrap().len();
+        // One byte for the status and up to ten for fractional seconds.
+        let size = 2_097_152 - overhead - 11;
+        txn.payload["padding"] = Value::String("x".repeat(size));
+        commit_transaction(&state, &txn).unwrap();
+        txn.payload["padding"] = Value::String("x".repeat(size + 1));
+        assert!(commit_transaction(&state, &txn).is_err());
+        transaction_preview(json!({"action": action, "id": id}), &state)
+            .await
+            .unwrap();
+        let saved = read_transaction(&state, &id).unwrap();
+        assert_eq!(saved.payload["padding"].as_str().unwrap().len(), size);
+        assert_eq!(saved.status, format!("{action}ed"));
+        assert_eq!(
+            fs::read_to_string(target).unwrap(),
+            if action == "accept" { "new" } else { "old" }
+        );
+    }
+}
+
+#[tokio::test]
+async fn accepting_an_oversized_legacy_preview_leaves_the_target_untouched() {
+    let (_tmp, state, target, id) = seed_file_write_txn("old", "new").await;
+    let mut txn = read_transaction(&state, &id).unwrap();
+    txn.payload["padding"] = json!("");
+    let size = MAX_TRANSACTION_BYTES - serde_json::to_vec(&txn).unwrap().len();
+    txn.payload["padding"] = Value::String("x".repeat(size));
+    let path = transaction_path(&state, &id);
+    fs::write(&path, serde_json::to_vec(&txn).unwrap()).unwrap();
+    assert!(
+        transaction_preview(json!({"action":"accept","id":id}), &state)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), "old");
+    assert_eq!(read_transaction(&state, &id).unwrap().status, "pending");
+}
+
+#[test]
+fn edit_read_limit_includes_the_last_byte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("target.txt");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    assert_eq!(
+        read_edit_text(&path, "read edit").unwrap().len(),
+        16 * 1024 * 1024
+    );
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert!(read_edit_text(&path, "read edit").is_err());
 }
 
 #[tokio::test]
@@ -97,12 +178,12 @@ fn edit_and_transaction_io_enforce_bounds_and_non_regular_refusal() {
         updated_at: "t0".into(),
         payload: json!({}),
     };
-    assert!(write_transaction(&state, &dummy).is_err());
+    assert!(commit_transaction(&state, &dummy).is_err());
 
     let blocked = UltraFeatureState::new(tmp.path().join("blocked"));
     fs::remove_dir_all(blocked.transactions_dir()).expect("rm dir");
     fs::write(blocked.transactions_dir(), "blocker").expect("write blocker");
-    assert!(write_transaction(&blocked, &dummy).is_err());
+    assert!(commit_transaction(&blocked, &dummy).is_err());
 }
 
 #[tokio::test]
