@@ -32,9 +32,20 @@ pub fn parse_loopback_origin(origin: &str) -> Result<SocketAddr, String> {
     if !matches!(url.scheme(), "http" | "ws") {
         return Err("unsupported gateway api_origin scheme".to_owned());
     }
-    let port = url.port().ok_or("gateway api_origin is missing a port")?;
+    let port = url
+        .port()
+        .or_else(|| explicit_default_port(origin))
+        .ok_or("gateway api_origin is missing a port")?;
     let ip = loopback_ip(url.host()).ok_or(NON_LOOPBACK)?;
     Ok(SocketAddr::new(ip, port))
+}
+
+/// URL parsing removes an explicit default port. Only the authority can supply it.
+fn explicit_default_port(origin: &str) -> Option<u16> {
+    let rest = origin.split_once(':')?.1.strip_prefix("//")?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let (_, port) = authority.rsplit_once(':')?;
+    port.parse().ok().filter(|port| *port == 80)
 }
 
 fn loopback_ip(host: Option<url::Host<&str>>) -> Option<IpAddr> {

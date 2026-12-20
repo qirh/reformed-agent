@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use super::Shared;
 use super::Supervisor;
@@ -26,7 +27,7 @@ const NON_LOOPBACK: &str = "Refused non-loopback shared gateway address.";
 
 enum Attempt {
     Stop(String),
-    Retry(String),
+    Retry(String, Duration),
 }
 
 impl Supervisor {
@@ -48,15 +49,14 @@ fn attach_loop(resolve: &Resolve, clock: &dyn Clock, inbox: &Receiver<Event>, sh
     let mut policy = Policy::default();
     for run in 1_u64.. {
         shared.set(EngineState::Starting);
-        let began = clock.now();
-        let reason = match attempt(resolve, run, inbox, shared) {
+        let (reason, uptime) = match attempt(resolve, run, inbox, shared, clock) {
             Attempt::Stop(reason) => {
                 shared.set(stopped(&reason));
                 return;
             }
-            Attempt::Retry(reason) => reason,
+            Attempt::Retry(reason, uptime) => (reason, uptime),
         };
-        match policy.after_exit(clock.now().saturating_sub(began)) {
+        match policy.after_exit(uptime) {
             Decision::GiveUp { failures } => {
                 shared.set(stopped(&format!(
                     "Could not reconnect to the shared gateway after {failures} attempts. Last: {reason}."
@@ -74,25 +74,38 @@ fn attach_loop(resolve: &Resolve, clock: &dyn Clock, inbox: &Receiver<Event>, sh
     }
 }
 
-fn attempt(resolve: &Resolve, run: u64, inbox: &Receiver<Event>, shared: &Shared) -> Attempt {
+fn attempt(
+    resolve: &Resolve,
+    run: u64,
+    inbox: &Receiver<Event>,
+    shared: &Shared,
+    clock: &dyn Clock,
+) -> Attempt {
     match resolve() {
         Ok((addr, _)) if !addr.ip().is_loopback() => Attempt::Stop(NON_LOOPBACK.to_owned()),
         Ok((addr, ticket)) => {
             shared.set(EngineState::Attached(Attached { addr, ticket, run }));
-            wait_until_lost(inbox, run)
+            wait_until_lost(inbox, run, clock)
         }
         Err(err) => match err.strip_prefix(PERMANENT) {
             Some(permanent) => Attempt::Stop(permanent.to_owned()),
-            None => Attempt::Retry(err),
+            None => Attempt::Retry(err, Duration::ZERO),
         },
     }
 }
 
-fn wait_until_lost(inbox: &Receiver<Event>, run: u64) -> Attempt {
+fn wait_until_lost(inbox: &Receiver<Event>, run: u64, clock: &dyn Clock) -> Attempt {
+    let mut connected = None;
     loop {
         match inbox.recv() {
             Ok(Event::Stop) | Err(_) => return Attempt::Stop(DETACHED.to_owned()),
-            Ok(Event::Lost(lost)) if lost == run => return Attempt::Retry(LOST.to_owned()),
+            Ok(Event::Connected(from)) if from == run && connected.is_none() => {
+                connected = Some(clock.now());
+            }
+            Ok(Event::Lost(lost)) if lost == run => {
+                let uptime = connected.map_or(Duration::ZERO, |at| clock.now().saturating_sub(at));
+                return Attempt::Retry(LOST.to_owned(), uptime);
+            }
             Ok(_) => {}
         }
     }

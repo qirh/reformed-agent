@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
@@ -178,6 +179,44 @@ fn malformed_and_oversized_replies_are_errors_not_panics() {
     }
 }
 
+#[tokio::test]
+async fn a_peer_that_closes_before_reading_cannot_accept_a_request() {
+    let (_temp, home, listener) = home_with_socket(0o600);
+    let server = thread::spawn(move || drop(listener.accept().expect("accept")));
+    let payload = json!({"data": "x".repeat(1 << 20)});
+    let uid = current_uid().expect("user ID");
+    let err = query(&home.join("gateway.sock"), uid, &payload)
+        .await
+        .expect_err("closed socket");
+    server.join().expect("server");
+    assert!(
+        err.starts_with("the local gateway did not answer: "),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_trickle_of_bytes_cannot_extend_the_control_deadline() {
+    let (_temp, home, listener) = home_with_socket(0o600);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut request)
+            .expect("read request");
+        for _ in 0..32 {
+            if stream.write_all(b" ").is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = stream.write_all(b"{}\n");
+    });
+    let err = resolve(&home).expect_err("slow gateway");
+    server.join().expect("server");
+    assert_eq!(err, "the local gateway did not answer: timed out");
+}
+
 #[test]
 fn a_gateway_that_never_answers_times_out() {
     let (_temp, home, listener) = home_with_socket(0o600);
@@ -196,8 +235,8 @@ fn a_gateway_that_never_answers_times_out() {
     server.join().expect("server");
 }
 
-#[test]
-fn group_or_other_access_and_another_owner_are_refused() {
+#[tokio::test]
+async fn group_or_other_access_and_another_owner_are_refused() {
     let uid = current_uid().expect("user ID");
     let (_temp, home, _listener) = home_with_socket(0o660);
     let refused = |what: &str| Err::<(), _>(format!("permanent: refusing shared gateway {what}"));
@@ -213,12 +252,12 @@ fn group_or_other_access_and_another_owner_are_refused() {
     assert_eq!(checked(uid), refused(writable));
 }
 
-#[test]
-fn a_socket_served_by_another_user_is_refused_after_connecting() {
+#[tokio::test]
+async fn a_socket_served_by_another_user_is_refused_after_connecting() {
     let uid = current_uid().expect("user ID");
     let (_temp, home, _listener) = home_with_socket(0o600);
     assert_eq!(
-        query(&home.join("gateway.sock"), uid + 1, &json!({})),
+        query(&home.join("gateway.sock"), uid + 1, &json!({})).await,
         Err("permanent: gateway.sock is served by another user".to_owned())
     );
 }

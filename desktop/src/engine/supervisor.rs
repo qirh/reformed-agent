@@ -46,6 +46,7 @@ const STOPPED_VOLATILE: &str = "The private engine could not claim durable promp
 #[derive(Debug)]
 pub enum Event {
     Stop,
+    Connected(u64),
     Lost(u64),
     Ready(u64, u16),
     Durable(u64, DurableStatus),
@@ -135,6 +136,11 @@ impl Supervisor {
     #[must_use]
     pub fn state(&self) -> EngineState {
         self.shared.current()
+    }
+
+    /// Starts measuring uptime after the shared gateway client has finished hydration.
+    pub(crate) fn connection_established(&self, run: u64) {
+        let _ = self.events.send(Event::Connected(run));
     }
 
     /// Reports that the single WebSocket connection to `run` ended; stale runs are ignored.
@@ -502,6 +508,7 @@ fn step_running_event(
         }
         Event::Ready(_, _)
         | Event::Durable(_, _)
+        | Event::Connected(_)
         | Event::Closed(_)
         | Event::Lost(_)
         | Event::Volatile(_) => WatchStep::KeepWaiting,

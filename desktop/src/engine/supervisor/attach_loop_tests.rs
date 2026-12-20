@@ -186,7 +186,7 @@ impl Clock for SteadyClock {
 }
 
 #[test]
-fn an_attempt_that_lasted_resets_the_backoff() {
+fn slow_unsuccessful_discovery_does_not_reset_the_backoff() {
     let (resolve, _calls) = counted(|n| match n {
         1..=3 => Err("cannot connect to gateway.sock".to_owned()),
         _ => Err("permanent: stop".to_owned()),
@@ -202,5 +202,34 @@ fn an_attempt_that_lasted_resets_the_backoff() {
     );
     assert_eq!(stopped_reason(&rx), "stop");
     let waits = clock.waits.lock().expect("waits").clone();
-    assert_eq!(waits, [Duration::from_secs(1); 3]);
+    assert_eq!(waits, [1, 2, 4].map(Duration::from_secs));
+}
+
+#[test]
+fn only_a_connected_run_can_reset_the_backoff() {
+    let (resolve, _) = counted(|n| Ok((loopback(), ticket(n))));
+    let clock = Arc::new(SteadyClock::default());
+    let (tx, rx) = channel();
+    let mut sup = Supervisor::attach(
+        resolve,
+        clock.clone(),
+        Arc::new(move |state| {
+            let _ = tx.send(state.clone());
+        }),
+    );
+    for (run, seconds) in [(1, 1), (2, 2), (3, 1), (4, 2)] {
+        assert!(matches!(next(&rx), EngineState::Starting));
+        assert!(matches!(next(&rx), EngineState::Attached(a) if a.run == run));
+        sup.connection_established(run - 1);
+        if run == 3 {
+            sup.connection_established(run);
+        }
+        sup.connection_lost(run);
+        assert!(matches!(
+            next(&rx),
+            EngineState::Restarting { retry_in, .. } if retry_in == Duration::from_secs(seconds)
+        ));
+    }
+    sup.stop();
+    assert_eq!(clock.ticks.load(Ordering::SeqCst), 2);
 }
