@@ -295,7 +295,7 @@ fn scan_text(file: &str, text: &str, findings: &mut Vec<AuditFinding>) {
             findings.push(AuditFinding {
                 file: file.to_string(),
                 pattern: description.to_string(),
-                severity: *severity,
+                severity,
             });
         }
     }

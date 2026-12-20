@@ -265,7 +265,9 @@ async fn a_skills_folder_that_cannot_be_listed_is_reported() {
 async fn score_in(subfolders: &[&str], content: &str) -> (i32, Vec<String>) {
     let tmp = tempfile::tempdir().expect("tempdir");
     for sub in subfolders {
-        fs::create_dir_all(tmp.path().join(sub)).expect("create subfolder");
+        tokio::fs::create_dir_all(tmp.path().join(sub))
+            .await
+            .expect("create subfolder");
     }
     score_skill_doc(tmp.path(), content).await
 }
