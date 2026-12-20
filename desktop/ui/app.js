@@ -72,6 +72,7 @@ const SAMPLE_MARKDOWN = [
  *   tauriAvailable: boolean;
  *   gatewayConnected: boolean;
  *   gatewayEventEpoch: number;
+ *   gatewayResultGeneration: number;
  *   onboardingEpoch: number;
  *   recoveryNoticeGen: number;
  *   onboarding: { visible: boolean; blocking: boolean; reason: string; dismissed?: boolean };
@@ -81,6 +82,7 @@ const SAMPLE_MARKDOWN = [
  *   sessionsRefreshing: boolean;
  *   sessionsGeneration: number;
  *   selectionGen: number;
+ *   renderGeneration: number;
  *   activeSessionId: string | null;
  *   messages: ChatMessage[];
  *   streaming: boolean;

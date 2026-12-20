@@ -18,6 +18,50 @@ function attach(emit, messages = []) {
   emit(attached, outcome({ ...list(), active_session: history("current", messages) }));
 }
 
+test("a background completion refreshes recovery without changing a new chat", async (t) => {
+  let finished = false;
+  const { emit, get } = await openDesktop(t, {
+    recovery_notice: () => ({ lines: [finished ? "Finished" : "Waiting"], dismissible: finished }),
+  });
+  attach(emit);
+  await settle();
+  const notice = get("recovery-notice").querySelector("p");
+  assert.equal(notice.textContent, "Waiting");
+  get("new-chat-btn").click();
+  get("chat-input").value = "new draft";
+  finished = true;
+  emit(stream, completed());
+  await settle();
+  assert.equal(notice.textContent, "Finished");
+  assert.equal(get("recovery-dismiss-btn").hidden, false);
+  assert.equal(get("chat-transcript").hidden, true);
+  assert.equal(get("chat-input").value, "new draft");
+});
+
+test("a late recovery read cannot restore a dismissed notice", async (t) => {
+  const delayed = Promise.withResolvers();
+  let stale = false;
+  const { calls, emit, get } = await openDesktop(t, {
+    list_sessions: list,
+    recovery_notice: () => stale ? delayed.promise : { lines: ["Done"], dismissible: true },
+    dismiss_recovery: () => ({ lines: [], dismissible: false }),
+  });
+  attach(emit);
+  await settle();
+  assert.equal(get("recovery-notice").hidden, false);
+  const reads = calls("recovery_notice").length;
+  stale = true;
+  emit(stream, completed());
+  assert.equal(calls("recovery_notice").length, reads + 1);
+  get("recovery-dismiss-btn").click();
+  await settle();
+  assert.equal(calls("dismiss_recovery").length, 1);
+  assert.equal(get("recovery-notice").hidden, true);
+  delayed.resolve({ lines: ["Done"], dismissible: true });
+  await settle();
+  assert.equal(get("recovery-notice").hidden, true);
+});
+
 test("only a modified Enter sends and repeated submissions wait for admission", async (t) => {
   const pending = Promise.withResolvers();
   const { emit, get, key, calls } = await openDesktop(t, {
