@@ -9,8 +9,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 use tracing::warn;
 
-use hermes_core::errors::GatewayError;
-
 use crate::platforms::webhook_auth::{verify_pinned_auth, ParsedHeaders};
 use crate::platforms::webhook_replay::WebhookReplayStore;
 
@@ -46,22 +44,19 @@ pub(super) fn try_acquire_conn_permit(
     }
 }
 
+/// Queue a reply for outbound polling. A full queue drops its oldest message so
+/// sends never fail when nobody polls.
 pub(super) async fn enqueue_outbound(
     outbound_queue: &Arc<RwLock<VecDeque<OutboundMessage>>>,
     message: OutboundMessage,
-) -> Result<(), GatewayError> {
+) {
     let mut queue = outbound_queue.write().await;
     if queue.len() >= MAX_OUTBOUND_QUEUE {
-        return Err(GatewayError::SendFailed(
-            "webhook outbound queue is full".to_string(),
-        ));
+        queue.pop_front();
+    } else if queue.len() + 1 == MAX_OUTBOUND_QUEUE {
+        warn!("Webhook outbound queue is full; the oldest replies will be dropped until polled");
     }
     queue.push_back(message);
-    Ok(())
-}
-
-pub(super) fn invalid_json_error_body() -> String {
-    serde_json::json!({"error": "invalid JSON payload"}).to_string()
 }
 
 pub(super) struct WebhookRequestState {
@@ -503,8 +498,7 @@ async fn handle_simple_payload(
             write_json_response(writer, 200, r#"{"status":"ok"}"#).await?;
         }
         Err(_) => {
-            let body = invalid_json_error_body();
-            write_json_response(writer, 400, &body).await?;
+            write_json_response(writer, 400, INVALID_JSON_ERROR_BODY).await?;
         }
     }
     Ok(())

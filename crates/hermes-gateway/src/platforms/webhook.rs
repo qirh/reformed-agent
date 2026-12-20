@@ -341,7 +341,8 @@ impl PlatformAdapter for WebhookAdapter {
                 text: text.to_string(),
             },
         )
-        .await
+        .await;
+        Ok(())
     }
 
     async fn edit_message(
@@ -1640,8 +1641,19 @@ mod tests {
         assert!(record_delivery_seen(&mut seen, "route:new".to_string()));
         assert_eq!(seen.len(), MAX_SEEN_DELIVERIES);
 
+        let base = Instant::now();
+        let mut ordered: HashMap<String, Instant> = (0..MAX_SEEN_DELIVERIES)
+            .map(|idx| {
+                let at = base + Duration::from_micros(idx as u64);
+                (format!("route:d-{idx}"), at)
+            })
+            .collect();
+        assert!(record_delivery_seen(&mut ordered, "route:new".to_string()));
+        assert!(!ordered.contains_key("route:d-0"), "oldest is evicted");
+        assert!(ordered.contains_key("route:d-1"));
+
         let queue = Arc::new(RwLock::new(VecDeque::new()));
-        for idx in 0..MAX_OUTBOUND_QUEUE {
+        for idx in 0..=MAX_OUTBOUND_QUEUE {
             enqueue_outbound(
                 &queue,
                 OutboundMessage {
@@ -1650,23 +1662,16 @@ mod tests {
                     text: format!("m-{idx}"),
                 },
             )
-            .await
-            .expect("enqueue within cap");
+            .await;
         }
-        let err = enqueue_outbound(
-            &queue,
-            OutboundMessage {
-                platform: None,
-                chat_id: "c".to_string(),
-                text: "overflow".to_string(),
-            },
-        )
-        .await
-        .expect_err("queue overflow");
-        assert!(err.to_string().contains("full"), "{err}");
+        let held = queue.read().await;
+        assert_eq!(held.len(), MAX_OUTBOUND_QUEUE);
+        assert_eq!(held.front().expect("oldest kept").text, "m-1");
+        let newest = format!("m-{MAX_OUTBOUND_QUEUE}");
+        assert_eq!(held.back().expect("newest").text, newest);
 
-        let body = invalid_json_error_body();
-        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(INVALID_JSON_ERROR_BODY).expect("valid json");
         assert_eq!(parsed["error"], "invalid JSON payload");
         assert_eq!(reason_phrase(503), "Service Unavailable");
     }
@@ -1765,9 +1770,18 @@ mod tests {
                 .await
                 .expect("fill");
         }
+        adapter
+            .edit_message("c", "id", "past the cap")
+            .await
+            .expect("send on a full queue");
         let full_req = signed_post_at("/webhook/open", "route-secret", TEST_NOW + 1, "{}", "");
         let full_reply = request_reply(&adapter, &full_req).await;
-        assert!(full_reply.starts_with("HTTP/1.1 503 "), "{full_reply}");
+        assert!(full_reply.starts_with("HTTP/1.1 200 "), "{full_reply}");
+        let drained = adapter.drain_outbound().await;
+        assert_eq!(drained.len(), MAX_OUTBOUND_QUEUE);
+        assert_eq!(drained[0].text, "m-2");
+        assert_eq!(drained[MAX_OUTBOUND_QUEUE - 2].text, "past the cap");
+        assert_eq!(drained[MAX_OUTBOUND_QUEUE - 1].chat_id, "chat-1");
 
         let none_clock_adapter =
             WebhookAdapter::new(adapter.config.clone()).with_clock(Arc::new(|| None));

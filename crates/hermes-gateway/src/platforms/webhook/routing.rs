@@ -174,10 +174,7 @@ async fn handle_deliver_only_route(
         chat_id,
         text: rendered,
     };
-    if enqueue_outbound(outbound_queue, msg).await.is_err() {
-        write_json_response(writer, 503, r#"{"error":"outbound queue full"}"#).await?;
-        return Ok(());
-    }
+    enqueue_outbound(outbound_queue, msg).await;
     write_json_response(writer, 200, r#"{"status":"delivered"}"#).await?;
     Ok(())
 }
