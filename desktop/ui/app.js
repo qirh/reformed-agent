@@ -96,6 +96,7 @@ const appState = {
   tauriAvailable: false,
   gatewayConnected: false,
   gatewayEventEpoch: 0,
+  gatewayResultGeneration: 0,
   onboardingEpoch: 0,
   onboarding: { visible: false, blocking: false, reason: "ready" },
   sessions: [],
@@ -104,6 +105,7 @@ const appState = {
   sessionsRefreshing: false,
   sessionsGeneration: 0,
   selectionGen: 0,
+  renderGeneration: 0,
   activeSessionId: null,
   messages: [],
   streaming: false,
@@ -132,30 +134,19 @@ async function listenTauriEvent(eventName, onPayload) {
     !hasTauriIpc() ||
     typeof window.__TAURI_INTERNALS__.transformCallback !== "function"
   ) {
-    return () => {};
+    return;
   }
   const handlerId = window.__TAURI_INTERNALS__.transformCallback((event) => {
     if (event && typeof event === "object" && "payload" in event) {
       onPayload(event.payload);
     }
   }, false);
-  const eventId = await window.__TAURI_INTERNALS__.invoke("plugin:event|listen", {
+  // These listeners live for the page. Tauri removes them on navigation or reload.
+  await window.__TAURI_INTERNALS__.invoke("plugin:event|listen", {
     event: eventName,
     target: { kind: "Any" },
     handler: handlerId,
   });
-  return async () => {
-    try {
-      await window.__TAURI_INTERNALS__.invoke("plugin:event|unlisten", {
-        event: eventName,
-        eventId,
-      });
-    } finally {
-      if (typeof window.__TAURI_INTERNALS__.unregisterCallback === "function") {
-        window.__TAURI_INTERNALS__.unregisterCallback(handlerId);
-      }
-    }
-  };
 }
 
 function announce(message) {
@@ -714,8 +705,6 @@ function applyMessageStreamEvent(event, options = {}) {
       }
       break;
     }
-    default:
-      break;
   }
 }
 
@@ -794,9 +783,6 @@ async function refreshSessions() {
       offset = nextOffset;
     }
 
-    if (requestGen !== appState.sessionsGeneration) {
-      return;
-    }
     appState.sessions = collected;
     appState.sessionsNextOffset = nextOffset;
     appState.sessionsLoadingMore = false;
@@ -1023,7 +1009,7 @@ function gatewayBadgeForState(state, version) {
 
 function applyConnectOutcome(outcome) {
   if (!outcome || typeof outcome !== "object") {
-    return;
+    return false;
   }
   appState.gatewayEventEpoch += 1;
   appState.gatewayConnected = true;
@@ -1041,6 +1027,7 @@ function applyConnectOutcome(outcome) {
   void refreshRecoveryNotice();
   const statusBadge = document.getElementById("header-status");
   setBadge(statusBadge, "Connected", "badge-ok");
+  return true;
 }
 
 function handleGatewayStatusEvent(status) {
@@ -1066,11 +1053,9 @@ function handleGatewayStatusEvent(status) {
 }
 
 function handleGatewayConnectedEvent(outcome) {
-  if (!outcome || typeof outcome !== "object") {
-    return;
+  if (applyConnectOutcome(outcome)) {
+    announce("Connected to managed local gateway.");
   }
-  applyConnectOutcome(outcome);
-  announce("Connected to managed local gateway.");
 }
 
 async function reconcileGatewayStatus() {
@@ -1117,6 +1102,7 @@ async function reconcileGatewayStatus() {
 }
 
 async function handleConnectGateway(explicitUrl) {
+  const generation = ++appState.gatewayResultGeneration;
   const inputEl = document.getElementById("gateway-url-input");
   const resultEl = document.getElementById("gateway-url-result");
   const connectBtn = document.getElementById("gateway-connect-btn");
@@ -1127,8 +1113,10 @@ async function handleConnectGateway(explicitUrl) {
     const outcome = await invokeCommand("connect_gateway", {
       url: url || null,
     });
-    applyConnectOutcome(outcome);
-    if (resultEl && explicitUrl === undefined) {
+    if (!applyConnectOutcome(outcome)) {
+      throw new Error("Missing gateway connection result.");
+    }
+    if (resultEl && explicitUrl === undefined && generation === appState.gatewayResultGeneration) {
       resultEl.hidden = false;
       resultEl.classList.remove("is-invalid");
       resultEl.classList.add("is-valid");
@@ -1137,7 +1125,7 @@ async function handleConnectGateway(explicitUrl) {
     announce("Connected to loopback gateway.");
   } catch (err) {
     await reconcileGatewayStatus();
-    if (resultEl) {
+    if (resultEl && generation === appState.gatewayResultGeneration) {
       resultEl.hidden = false;
       resultEl.classList.remove("is-valid");
       resultEl.classList.add("is-invalid");
@@ -1149,6 +1137,7 @@ async function handleConnectGateway(explicitUrl) {
 }
 
 async function handleRenderMarkdown() {
+  const generation = ++appState.renderGeneration;
   const inputEl = document.getElementById("md-input");
   const errorEl = document.getElementById("md-error");
   const emptyEl = document.getElementById("md-empty");
@@ -1160,40 +1149,45 @@ async function handleRenderMarkdown() {
   errorEl.hidden = true;
   errorEl.textContent = "";
 
-  if (!text.trim()) {
+  const hasText = Boolean(text.trim());
+  emptyEl.hidden = hasText;
+  loadingEl.hidden = !hasText;
+  renderBtn.disabled = hasText;
+  if (!hasText) {
     renderedEl.hidden = true;
     renderedEl.replaceChildren();
-    emptyEl.hidden = false;
     return;
   }
 
-  emptyEl.hidden = true;
-  loadingEl.hidden = false;
-  renderBtn.disabled = true;
-
   try {
     const result = await invokeCommand("render_markdown", { input: text });
+    if (generation !== appState.renderGeneration) return;
     renderBlocksInto(renderedEl, result.blocks || []);
     renderedEl.hidden = false;
     announce("Markdown rendered safely.");
   } catch (err) {
+    if (generation !== appState.renderGeneration) return;
     renderedEl.hidden = true;
     errorEl.textContent = String(err);
     errorEl.hidden = false;
   } finally {
-    loadingEl.hidden = true;
-    renderBtn.disabled = false;
+    if (generation === appState.renderGeneration) {
+      loadingEl.hidden = true;
+      renderBtn.disabled = false;
+    }
   }
 }
 
 async function handleGatewayValidate(event) {
   event.preventDefault();
+  const generation = ++appState.gatewayResultGeneration;
   const inputEl = document.getElementById("gateway-url-input");
   const resultEl = document.getElementById("gateway-url-result");
   const url = inputEl ? inputEl.value.trim() : "";
 
   resultEl.hidden = false;
   resultEl.classList.remove("is-valid", "is-invalid");
+  resultEl.textContent = "";
 
   if (!url) {
     resultEl.classList.add("is-invalid");
@@ -1203,9 +1197,11 @@ async function handleGatewayValidate(event) {
 
   try {
     const validated = await invokeCommand("validate_gateway_url", { url });
+    if (generation !== appState.gatewayResultGeneration) return;
     resultEl.classList.add("is-valid");
     resultEl.textContent = `Valid loopback endpoint: ${validated.normalized_url} (host ${validated.host}, port ${validated.port}).`;
   } catch (err) {
+    if (generation !== appState.gatewayResultGeneration) return;
     resultEl.classList.add("is-invalid");
     resultEl.textContent = `Rejected: ${String(err)}`;
   }
@@ -1382,6 +1378,10 @@ function wireEvents() {
     });
   }
 
+  document.getElementById("gateway-url-input")?.addEventListener("input", () => {
+    appState.gatewayResultGeneration += 1;
+    document.getElementById("gateway-url-result").hidden = true;
+  });
   const gatewayForm = document.getElementById("gateway-form");
   if (gatewayForm) {
     gatewayForm.addEventListener("submit", (event) => {
@@ -1404,9 +1404,6 @@ function wireEvents() {
 }
 
 function signalFirstFrame() {
-  if (!appState.tauriAvailable) {
-    return;
-  }
   window.requestAnimationFrame(() => {
     window.requestAnimationFrame(() => {
       void invokeCommand("first_frame_ready", {}).catch(() => {});
