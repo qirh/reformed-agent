@@ -31,10 +31,11 @@ plugin. Its Python post-processing script (`loopcheck`, `loopfix`, `pack`) is no
 
 ## Prerequisites
 
-- The `elevenlabs_sound_effect` tool: set `ELEVENLABS_API_KEY` and enable the
-  `elevenlabs_sound_effects` toolset. A restricted ElevenLabs key needs the **Sound Effects**
-  permission. When ElevenLabs refuses a key over a missing permission, the tool passes its error
-  through: tell the user to enable that permission on the key.
+- Set `ELEVENLABS_API_KEY` and enable the `elevenlabs_sound_effects` toolset. A restricted
+  key needs **Sound Effects** permission. If the tool reports a missing permission, tell the
+  user which permission to enable. Never ask them to paste their key into chat.
+- A timeout or an error saving the result can follow a billed request. Do not repeat that
+  request automatically. Tell the user that it may have cost credits.
 - Optional, for conversion: `ffmpeg` on PATH of the machine the agent runs on. Check with
   `terminal(command="ffmpeg -version")`; without it skip processing and deliver the original.
 

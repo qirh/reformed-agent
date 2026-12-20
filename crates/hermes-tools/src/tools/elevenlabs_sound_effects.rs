@@ -10,7 +10,7 @@
 //! call (bad input, a setting outside its choices, a malformed key) is refused
 //! before the request goes out.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -19,13 +19,14 @@ use indexmap::IndexMap;
 use regex::Regex;
 use reqwest::{redirect, Client, StatusCode};
 use serde_json::{json, Map, Value};
-use tokio::io::AsyncWriteExt;
 use url::{Host, Url};
 
 use hermes_core::{tool_schema, JsonSchema, ToolError, ToolHandler, ToolSchema};
 
+mod output;
 mod text;
 
+use output::create_new_under_root;
 use text::{api_error, is_audio, slug};
 
 pub const API_KEY_ENV: &str = "ELEVENLABS_API_KEY";
@@ -96,7 +97,7 @@ impl Settings {
         let chosen = self.sound_model.as_deref().unwrap_or(MODELS[0]);
         let Some(model) = MODELS.iter().copied().find(|name| *name == chosen) else {
             return Err(format!(
-                "{SETTINGS_KEY}.sound_model is {chosen:?}; use one of {}",
+                "{SETTINGS_KEY}.sound_model must be one of {}",
                 MODELS.join(", ")
             ));
         };
@@ -104,7 +105,7 @@ impl Settings {
         let Some(&(format, extension)) = FORMATS.iter().find(|(name, _)| *name == format) else {
             let names: Vec<_> = FORMATS.iter().map(|(name, _)| *name).collect();
             return Err(format!(
-                "{SETTINGS_KEY}.output_format is {format:?}; use one of {}",
+                "{SETTINGS_KEY}.output_format must be one of {}",
                 names.join(", ")
             ));
         };
@@ -113,6 +114,7 @@ impl Settings {
         let url = Url::parse(base)
             .ok()
             .filter(|url| matches!(url.scheme(), "https" | "http"))
+            .filter(|url| url.query().is_none() && url.fragment().is_none())
             .ok_or_else(invalid)?;
         let loopback = match url.host().ok_or_else(invalid)? {
             Host::Domain(domain) => domain == "localhost",
@@ -129,12 +131,9 @@ impl Settings {
     }
 }
 
-/// `url` without userinfo, for error text.
+/// The origin alone, so error text cannot expose credentials in a URL.
 fn display_url(url: &Url) -> String {
-    let mut shown = url.clone();
-    let _ = shown.set_username("");
-    let _ = shown.set_password(None);
-    shown.as_str().trim_end_matches('/').to_string()
+    url.origin().ascii_serialization()
 }
 
 /// `params[key]` as a number in `low..=high`; `None` when absent, null or "".
@@ -153,9 +152,7 @@ fn number(params: &Value, key: &str, low: f64, high: f64) -> Result<Option<f64>,
     if (low..=high).contains(&value) {
         Ok(Some(value))
     } else {
-        Err(format!(
-            "{key} must be between {low} and {high} (got {raw})"
-        ))
+        Err(format!("{key} must be between {low} and {high}"))
     }
 }
 
@@ -174,7 +171,7 @@ fn loop_flag(params: &Value) -> Result<bool, String> {
     {
         Some("true" | "1" | "yes" | "on") => Ok(true),
         Some("false" | "0" | "no" | "off" | "") => Ok(false),
-        _ => Err(format!("loop must be true or false (got {raw})")),
+        _ => Err("loop must be true or false".into()),
     }
 }
 
@@ -330,132 +327,17 @@ impl ElevenLabsSoundEffectHandler {
         Ok((response.status(), audio, response.headers().clone()))
     }
 
-    async fn save(
+    fn reserve(
         &self,
-        audio: &[u8],
         prompt: &str,
         extension: &str,
-    ) -> std::io::Result<(PathBuf, String)> {
+    ) -> std::io::Result<(output::PendingAudio, String)> {
         let stamp = jiff::Zoned::now().strftime("%Y%m%d_%H%M%S").to_string();
         let sound_id: String = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let filename = format!("sfx_{}_{stamp}_{sound_id}.{extension}", slug(prompt));
-        let (file, path) = create_new_under_root(&self.media_root, &self.output_dir, &filename)?;
-        let mut file = tokio::fs::File::from_std(file);
-        file.write_all(audio).await?;
-        file.flush().await?;
-        Ok((path, sound_id))
+        let output = create_new_under_root(&self.media_root, &self.output_dir, &filename)?;
+        Ok((output, sound_id))
     }
-}
-
-#[cfg(unix)]
-fn checked_fd(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    if fd < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        // SAFETY: fd >= 0 is a freshly opened owned descriptor.
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-    }
-}
-
-/// Opens `root` and every relative component of `output_dir` with
-/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` via `openat`, then creates `filename`
-/// with `O_CREAT | O_EXCL | O_NOFOLLOW` on the pinned directory descriptor so
-/// no path-based reopen or symlink swap can escape `root`.
-#[cfg(unix)]
-fn create_new_under_root(
-    root: &Path,
-    output_dir: &Path,
-    filename: &str,
-) -> std::io::Result<(std::fs::File, PathBuf)> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let denied = || {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "output directory escapes the configured media root",
-        )
-    };
-    let c_str = |bytes: &[u8]| {
-        CString::new(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
-    };
-    let rel = output_dir.strip_prefix(root).map_err(|_| denied())?;
-    let _ = std::fs::create_dir_all(root);
-    let c_root = c_str(root.as_os_str().as_bytes())?;
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: c_root is NUL-terminated; O_DIRECTORY | O_NOFOLLOW rejects symlinks.
-    let mut dir = checked_fd(unsafe { libc::open(c_root.as_ptr(), dir_flags) })?;
-    for component in rel.components() {
-        let std::path::Component::Normal(part) = component else {
-            return Err(denied());
-        };
-        let c_part = c_str(part.as_bytes())?;
-        // SAFETY: dir is an open directory fd and c_part is NUL-terminated.
-        let _ = unsafe { libc::mkdirat(dir.as_raw_fd(), c_part.as_ptr(), 0o700) };
-        // SAFETY: dir is an open directory fd; O_DIRECTORY | O_NOFOLLOW rejects symlinks.
-        dir = checked_fd(unsafe { libc::openat(dir.as_raw_fd(), c_part.as_ptr(), dir_flags) })?;
-    }
-    let c_name = c_str(filename.as_bytes())?;
-    let file_flags =
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: dir is an open directory fd; O_CREAT | O_EXCL | O_NOFOLLOW creates a fresh file.
-    let file_fd =
-        checked_fd(unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), file_flags, 0o600) })?;
-    Ok((std::fs::File::from(file_fd), output_dir.join(filename)))
-}
-
-/// Non-Unix fallback (Windows): checks `symlink_metadata` along every relative
-/// component before `create_dir_all`, verifies canonical containment inside
-/// `root`, and opens with `create_new(true)`. Under the local same-user
-/// `HERMES_HOME` trust model on Windows, symlink creation requires Developer
-/// Mode or elevated privilege, so static reparse/symlink rejection plus
-/// canonical containment protects against pre-existing link escapes.
-#[cfg(not(unix))]
-fn create_new_under_root(
-    root: &Path,
-    output_dir: &Path,
-    filename: &str,
-) -> std::io::Result<(std::fs::File, PathBuf)> {
-    let denied = || {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "output directory escapes the configured media root",
-        )
-    };
-    let rel = output_dir.strip_prefix(root).map_err(|_| denied())?;
-    let mut cursor = root.to_path_buf();
-    let mut parts = rel.components();
-    loop {
-        match std::fs::symlink_metadata(&cursor) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(denied()),
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let Some(part) = parts.next() else {
-            break;
-        };
-        cursor.push(part);
-    }
-    std::fs::create_dir_all(output_dir)?;
-    let root_canon = std::fs::canonicalize(root)?;
-    let out_canon = std::fs::canonicalize(output_dir)?;
-    let dir = out_canon
-        .starts_with(&root_canon)
-        .then_some(out_canon)
-        .ok_or_else(denied)?;
-    let path = dir.join(filename);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT: never follow a reparse point at the leaf.
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(&path)?;
-    Ok((file, path))
 }
 
 #[async_trait]
@@ -485,13 +367,17 @@ impl ToolHandler for ElevenLabsSoundEffectHandler {
                     .and_then(|chosen| MODELS.iter().copied().find(|name| *name == chosen))
                     .ok_or_else(|| {
                         ToolError::InvalidParams(format!(
-                            "model must be one of {} (got {chosen})",
+                            "model must be one of {}",
                             MODELS.join(", ")
                         ))
                     })?;
             }
         }
         let body = build_request(&params, model).map_err(ToolError::InvalidParams)?;
+        let prompt = body["text"].as_str().unwrap_or_default();
+        let (output, sound_id) = self.reserve(prompt, extension).map_err(|err| {
+            ToolError::ExecutionFailed(format!("Could not reserve the sound file: {err}"))
+        })?;
         let shown = display_url(&base);
         let (status, audio, headers) = match self
             .download(
@@ -533,19 +419,13 @@ impl ToolHandler for ElevenLabsSoundEffectHandler {
             ));
         }
         if !is_audio(&audio, extension) {
-            let content_type = headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("missing Content-Type");
             return Err(ToolError::ExecutionFailed(format!(
-                "ElevenLabs returned HTTP 200 with {}, but the response is not recognisable \
-                 {extension} audio",
-                content_type.split(';').next().unwrap_or(content_type)
+                "ElevenLabs returned HTTP 200 without recognisable {extension} audio"
             )));
         }
-        let prompt = body["text"].as_str().unwrap_or_default();
-        let (path, sound_id) = self.save(&audio, prompt, extension).await.map_err(|err| {
-            ToolError::ExecutionFailed(format!("Could not save the sound: {err}"))
+        let bytes = audio.len();
+        let path = output.save(audio).await.map_err(|err| {
+            ToolError::ExecutionFailed(format!("Could not save the sound: {err}. {NO_RETRY}"))
         })?;
         let path = path.display().to_string();
         let mut result = json!({
@@ -557,13 +437,14 @@ impl ToolHandler for ElevenLabsSoundEffectHandler {
             "output_format": output_format,
             "loop": body["loop"],
             "requested_duration_seconds": body.get("duration_seconds"),
-            "bytes": audio.len(),
+            "bytes": bytes,
         });
         if let Some(cost) = headers
             .get("character-cost")
             .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
         {
-            result["billed_characters"] = json!(cost);
+            result["billed_characters"] = json!(cost.to_string());
         }
         Ok(result.to_string())
     }

@@ -320,7 +320,7 @@ elevenlabs_sound_effects:
   api_base_url: https://api.elevenlabs.io  # change only for an ElevenLabs data-residency endpoint
 ```
 
-Files are saved under `~/.hermes/cache/audio/`, which the gateway can send as media, and each is written as a new file, never over an existing one. The result carries a `MEDIA:<path>` line for the reply. The optional `elevenlabs-sound-design` skill covers prompt writing, loops, game sound sets and conversion with `ffmpeg`.
+The tool checks that it can write under `~/.hermes/cache/audio/` before sending a request. It saves the completed sound as a new file and returns a `MEDIA:<path>` line for the reply. A timeout or a failure saving the response may still cost credits. Check the account before trying again. The optional `elevenlabs-sound-design` skill covers prompt writing, loops, game sound sets and conversion with `ffmpeg`.
 
 This is a port of the `elevenlabs-sound-effects` Hermes Agent plugin. Its desktop sound card, dashboard sound library, saved-sound history, measured playing length and Python post-processing script are not ported.
 

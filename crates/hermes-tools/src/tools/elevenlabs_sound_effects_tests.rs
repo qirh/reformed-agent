@@ -156,7 +156,7 @@ fn request_bodies_check_the_prompt_and_numbers_at_their_limits() {
     assert_eq!(duration(json!(" 2 ")).unwrap()["duration_seconds"], 2.0);
     assert_eq!(
         duration(json!(0.4)).unwrap_err(),
-        "duration_seconds must be between 0.5 and 30 (got 0.4)"
+        "duration_seconds must be between 0.5 and 30"
     );
     assert!(duration(json!(30.5)).is_err());
     for bad in [json!(true), json!("long"), json!([1])] {
@@ -202,7 +202,7 @@ fn loop_accepts_booleans_and_their_spellings() {
     }
     assert_eq!(
         flag(json!("maybe")).unwrap_err(),
-        "loop must be true or false (got \"maybe\")"
+        "loop must be true or false"
     );
     assert!(flag(json!(1)).is_err());
 }
@@ -218,13 +218,31 @@ async fn arguments_and_keys_are_refused_before_any_request() {
         .await;
     let tool = handler(&server, dir.path());
     for (params, expected) in [
-        (json!({"prompt": "thud", "model": "eleven_v9"}), "model must be one of eleven_text_to_sound_v2, eleven_text_to_sound_v3 (got \"eleven_v9\")"),
-        (json!({"prompt": "thud", "model": 3}), "(got 3)"),
+        (
+            json!({"prompt": "thud", "model": KEY}),
+            "model must be one of eleven_text_to_sound_v2, eleven_text_to_sound_v3",
+        ),
+        (
+            json!({"prompt": "thud", "model": 3}),
+            "model must be one of",
+        ),
+        (
+            json!({"prompt": "thud", "loop": KEY}),
+            "loop must be true or false",
+        ),
+        (
+            json!({"prompt": "thud", "duration_seconds": KEY}),
+            "duration_seconds must be a number",
+        ),
+        (
+            json!({"prompt": "thud", "prompt_influence": KEY}),
+            "prompt_influence must be a number",
+        ),
         (json!({"prompt": ""}), "prompt is required"),
     ] {
         assert!(matches!(
             tool.execute(params).await,
-            Err(ToolError::InvalidParams(message)) if message.contains(expected)
+            Err(ToolError::InvalidParams(message)) if message.contains(expected) && !message.contains(KEY)
         ));
     }
 
@@ -254,7 +272,7 @@ async fn arguments_and_keys_are_refused_before_any_request() {
         timeout,
     );
     let message = failure(&refused, json!({"prompt": "thud"})).await;
-    assert!(message.contains("sound_model is \"x\""), "{message}");
+    assert!(message.contains("sound_model must be one of"), "{message}");
     server.verify().await;
 }
 
@@ -283,10 +301,22 @@ fn settings_are_read_from_config_and_refused_outside_their_choices() {
     assert_eq!((model, extension), ("eleven_text_to_sound_v3", "opus"));
 
     let error = |yaml: &str| settings(yaml).resolve().unwrap_err();
-    assert!(error("elevenlabs_sound_effects: {sound_model: 3}").contains("sound_model is \"3\""));
+    assert!(
+        error("elevenlabs_sound_effects: {sound_model: 3}").contains("sound_model must be one of")
+    );
     assert!(error("elevenlabs_sound_effects: {output_format: flac}")
-        .contains("output_format is \"flac\"; use one of mp3_44100_128, mp3_44100_192"));
-    for base in ["ftp://api.example.test", "not a url", "https://"] {
+        .contains("output_format must be one of mp3_44100_128, mp3_44100_192"));
+    for field in ["sound_model", "output_format"] {
+        let yaml = format!("elevenlabs_sound_effects: {{{field}: {KEY}}}");
+        assert!(!error(&yaml).contains(KEY));
+    }
+    for base in [
+        "ftp://api.example.test",
+        "not a url",
+        "https://",
+        "https://api.example.test/base?query=sample",
+        "https://api.example.test/base#fragment",
+    ] {
         assert_eq!(
             error(&base_yaml(base, "")),
             "elevenlabs_sound_effects.api_base_url must be an https URL"
@@ -311,60 +341,37 @@ fn settings_are_read_from_config_and_refused_outside_their_choices() {
         assert!(settings(&base_yaml(base, "")).resolve().is_ok(), "{base}");
     }
 
-    let url = Url::parse(&format!("https://user:{}@api.example.test/", "secret")).unwrap();
+    let url = Url::parse(&format!(
+        "https://user:{}@api.example.test/private?key=fixture",
+        "secret"
+    ))
+    .unwrap();
     assert_eq!(display_url(&url), "https://api.example.test");
 }
 
 #[test]
-fn api_errors_carry_the_elevenlabs_detail_and_a_hint() {
+fn api_errors_only_expose_known_hints() {
     let error =
         |status: u16, body: &str| api_error(StatusCode::from_u16(status).unwrap(), body.as_bytes());
-    assert_eq!(
-        error(
-            401,
-            r#"{"detail":{"status":"invalid_api_key","message":"Invalid key"}}"#
-        ),
-        "ElevenLabs returned HTTP 401: Invalid key (ELEVENLABS_API_KEY is not a valid \
-         ElevenLabs key; create one at https://elevenlabs.io/app/settings/api-keys)"
-    );
-    assert_eq!(
-        error(
-            403,
-            r#"{"detail":{"status":"missing_permissions","message":""}}"#
-        ),
-        "ElevenLabs returned HTTP 403: missing_permissions (enable Sound Effects access for \
-         this API key at https://elevenlabs.io/app/settings/api-keys)"
-    );
-    assert!(error(401, r#"{"detail":{"status":"quota_exceeded"}}"#)
-        .ends_with("quota_exceeded (the ElevenLabs account is out of credits)"));
-    assert_eq!(
-        error(401, r#"{"detail":{"other":1}}"#),
-        "ElevenLabs returned HTTP 401: {\"other\":1} (check ELEVENLABS_API_KEY and your plan's \
-         remaining credits)"
-    );
-    assert_eq!(
-        error(429, " slow down "),
-        "ElevenLabs returned HTTP 429: slow down (rate limited or out of credits; try again later)"
-    );
-    assert_eq!(
-        error(
-            422,
-            r#"{"detail":[{"loc":["body","text"],"msg":"too long"},{"loc":["body"],"msg":"bad"},{"loc":["body",0]},3]}"#
-        ),
-        "ElevenLabs returned HTTP 422: text: too long; request: bad; 0: "
-    );
-    assert_eq!(
-        error(422, r#"{"detail":[3]}"#),
-        "ElevenLabs returned HTTP 422: [3]"
-    );
-    assert_eq!(
-        error(500, ""),
-        "ElevenLabs returned HTTP 500: Internal Server Error"
-    );
-    assert_eq!(
-        error(400, &"x".repeat(600)).len(),
-        "ElevenLabs returned HTTP 400: ".len() + 500
-    );
+    for (status, code, hint) in [
+        (401, "invalid_api_key", "is not a valid ElevenLabs key"),
+        (403, "missing_permissions", "enable Sound Effects access"),
+        (401, "quota_exceeded", "account is out of credits"),
+        (401, KEY, "remaining credits"),
+        (429, KEY, "rate limited"),
+    ] {
+        let body = json!({"detail":{"status":code,"message":KEY}}).to_string();
+        let message = error(status, &body);
+        assert!(message.contains(hint), "{message}");
+        assert!(!message.contains(KEY));
+    }
+    let fields = json!({"detail":[{"loc":["body", KEY], "msg": KEY}]}).to_string();
+    for body in [KEY, &fields, "", &"x".repeat(600)] {
+        assert_eq!(
+            error(500, body),
+            "ElevenLabs returned HTTP 500 Internal Server Error"
+        );
+    }
 }
 
 #[test]

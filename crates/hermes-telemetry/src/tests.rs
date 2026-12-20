@@ -284,6 +284,48 @@ fn defaults_disable_export_and_debug_output_redacts_credentials() {
 }
 
 #[test]
+fn langfuse_debug_omits_urls_and_export_headers() {
+    let env = map_env(&[
+        ("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-fixture-public"),
+        ("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-fixture-secret"),
+        (
+            "HERMES_LANGFUSE_BASE_URL",
+            "https://fixture-user@traces.example.test/fixture-path?fixture-query",
+        ),
+    ]);
+    let cfg = resolve_langfuse_trace_config(|name| env.get(name).cloned())
+        .unwrap()
+        .unwrap();
+    let export = TelemetryConfig {
+        otlp_endpoint: Some(cfg.endpoint.clone()),
+        otlp_headers: cfg.otlp_headers(),
+        ..TelemetryConfig::default()
+    };
+    for debug in [format!("{cfg:?}"), format!("{export:?}")] {
+        assert!(!debug.contains("fixture"));
+        assert!(!debug.contains(&cfg.basic_auth_token()));
+    }
+}
+
+#[test]
+fn langfuse_diagnostics_do_not_echo_misplaced_keys() {
+    for misplaced in ["QZ7", "sk-lf-QZ7", "🗝🗝🗝🗝"] {
+        let mut env = map_env(&[
+            ("HERMES_LANGFUSE_PUBLIC_KEY", misplaced),
+            ("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-fixture"),
+        ]);
+        let err = resolve_langfuse_trace_config(|name| env.get(name).cloned()).unwrap_err();
+        assert!(err.issues[0].starts_with("HERMES_LANGFUSE_PUBLIC_KEY=<redacted>"));
+        env.insert("LANGFUSE_HOST".into(), "https://traces.example.test".into());
+        let cfg = resolve_langfuse_trace_config(|name| env.get(name).cloned())
+            .unwrap()
+            .unwrap();
+        assert!(cfg.warnings[0].starts_with("HERMES_LANGFUSE_PUBLIC_KEY=<redacted>"));
+        assert!(!format!("{cfg:?}").contains(misplaced));
+    }
+}
+
+#[test]
 fn langfuse_keys_accept_project_ids_and_refuse_templates() {
     let pk = LANGFUSE_PUBLIC_KEY_PREFIX;
     let sk = LANGFUSE_SECRET_KEY_PREFIX;
@@ -375,7 +417,7 @@ fn langfuse_prefixes_bind_only_on_cloud_and_options_warn() {
     .unwrap();
     assert_eq!(cfg.warnings.len(), 2);
     assert!(cfg.warnings[0].starts_with(
-        "HERMES_LANGFUSE_PUBLIC_KEY=\"operat...\" (expected \"pk-lf-\" prefix or project ID): fine for an endpoint"
+        "HERMES_LANGFUSE_PUBLIC_KEY=<redacted> (expected \"pk-lf-\" prefix or project ID): fine for an endpoint"
     ), "{:?}", cfg.warnings);
     assert!(cfg.warnings[1].starts_with(
         "HERMES_LANGFUSE_SECRET_KEY=<redacted> (expected \"sk-lf-\" prefix): fine for an endpoint"
@@ -428,23 +470,21 @@ fn langfuse_prefixes_bind_only_on_cloud_and_options_warn() {
         ("HERMES_LANGFUSE_ENV", "production"),
     ]);
     assert_eq!(explicit.environment.as_deref(), Some("production"));
-    let unsampled = with(&[("HERMES_LANGFUSE_SAMPLE_RATE", "half")]);
-    assert_eq!(unsampled.sample_rate, None);
-    assert_eq!(
-        unsampled.warnings,
-        vec![
-            "HERMES_LANGFUSE_SAMPLE_RATE=\"half\" is not a number; every trace is sent".to_string()
-        ]
-    );
-    for (raw, what) in [
-        ("inf", "\"inf\" is not a finite number"),
-        ("NaN", "\"NaN\" is not a finite number"),
-    ] {
+    for key in ["HERMES_LANGFUSE_SAMPLE_RATE", "LANGFUSE_SAMPLE_RATE"] {
+        let unsampled = with(&[(key, "sk-lf-misplaced-fixture")]);
+        assert_eq!(unsampled.sample_rate, None);
+        assert_eq!(
+            unsampled.warnings,
+            vec![format!("{key} is not a number, so every trace is sent")]
+        );
+        assert!(!format!("{unsampled:?}").contains("misplaced-fixture"));
+    }
+    for raw in ["inf", "NaN"] {
         let unbounded = with(&[("LANGFUSE_SAMPLE_RATE", raw)]);
         assert_eq!(unbounded.sample_rate, None);
         assert_eq!(
             unbounded.warnings,
-            vec![format!("LANGFUSE_SAMPLE_RATE={what}; every trace is sent")]
+            vec!["LANGFUSE_SAMPLE_RATE is not a finite number, so every trace is sent"]
         );
     }
     let sampled = with(&[("LANGFUSE_SAMPLE_RATE", "0.5")]);

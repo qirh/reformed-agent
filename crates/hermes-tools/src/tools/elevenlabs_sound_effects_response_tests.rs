@@ -45,7 +45,7 @@ async fn audio_exactly_at_the_cap_is_saved() {
     assert_eq!(result["bytes"], MP3.len());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn a_symlinked_output_dir_is_refused_without_writing_outside() {
     let server = MockServer::start().await;
@@ -54,7 +54,10 @@ async fn a_symlinked_output_dir_is_refused_without_writing_outside() {
     let cache = home.path().join("cache");
     std::fs::create_dir_all(&cache).unwrap();
     let output_dir = cache.join("audio");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), &output_dir).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(outside.path(), &output_dir).unwrap();
     Mock::given(method("POST"))
         .respond_with(sound_mock(200).set_body_raw(MP3, "audio/mpeg"))
         .mount(&server)
@@ -91,6 +94,7 @@ async fn a_symlinked_output_dir_is_refused_without_writing_outside() {
     .with_media_root(home.path().to_path_buf());
     let traversal_msg = failure(&traversal_tool, json!({"prompt": "thud"})).await;
     assert!(traversal_msg.contains("media root"), "{traversal_msg}");
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -124,14 +128,26 @@ async fn a_streamed_body_is_refused_before_the_chunk_over_the_cap() {
 #[tokio::test]
 async fn saved_files_never_replace_an_existing_file() {
     let dir = tempfile::tempdir().unwrap();
-    let (file, path) = create_new_under_root(dir.path(), dir.path(), "sfx.mp3").unwrap();
-    let mut file = tokio::fs::File::from_std(file);
-    file.write_all(MP3).await.unwrap();
-    file.flush().await.unwrap();
+    let pending = create_new_under_root(dir.path(), dir.path(), "sfx.mp3").unwrap();
+    let path = pending.save(MP3.to_vec()).await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), MP3);
     let error = create_new_under_root(dir.path(), dir.path(), "sfx.mp3").unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&path).unwrap(), MP3);
+}
+
+#[test]
+fn output_requires_a_single_filename_and_a_real_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    for name in ["", "..", "../escape.mp3", "nested/sfx.mp3"] {
+        let err = create_new_under_root(home.path(), &cache, name).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+    assert!(!cache.exists());
+    std::fs::write(&cache, b"fixture").unwrap();
+    assert!(create_new_under_root(home.path(), &cache, "sfx.mp3").is_err());
+    assert_eq!(std::fs::read(&cache).unwrap(), b"fixture");
 }
 
 #[tokio::test]
@@ -139,19 +155,28 @@ async fn unusable_responses_are_reported() {
     let dir = tempfile::tempdir().unwrap();
     for (response, expected) in [
         (
-            sound_mock(401).set_body_json(json!({"detail": {"status": "invalid_api_key", "message": "bad"}})),
-            "ElevenLabs returned HTTP 401: bad",
+            sound_mock(401)
+                .set_body_json(json!({"detail": {"status": "invalid_api_key", "message": KEY}})),
+            "ElevenLabs returned HTTP 401 Unauthorized",
         ),
-        (sound_mock(200), "ElevenLabs returned an empty audio response"),
         (
-            sound_mock(200).set_body_raw("<html>", "text/html; charset=utf-8"),
-            "ElevenLabs returned HTTP 200 with text/html, but the response is not recognisable mp3 audio",
+            sound_mock(200),
+            "ElevenLabs returned an empty audio response",
+        ),
+        (
+            sound_mock(200).set_body_raw("<html>", KEY),
+            "ElevenLabs returned HTTP 200 without recognisable mp3 audio",
         ),
     ] {
         let server = MockServer::start().await;
-        Mock::given(method("POST")).respond_with(response).mount(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
         let message = failure(&handler(&server, dir.path()), json!({"prompt": "thud"})).await;
         assert!(message.starts_with(expected), "{message}");
+        assert!(!message.contains(KEY));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     let server = MockServer::start().await;
@@ -172,9 +197,77 @@ async fn unusable_responses_are_reported() {
     let unwritable = handler(&server, &blocked.join("audio"));
     let message = failure(&unwritable, json!({"prompt": "thud"})).await;
     assert!(
-        message.starts_with("Could not save the sound: "),
+        message.starts_with("Could not reserve the sound file: "),
         "{message}"
     );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn moving_the_directory_during_a_billed_request_aborts_the_save_without_retrying() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let audio = root.path().join("audio");
+    let moved = root.path().join("moved");
+    let tool = handler(&server, &audio);
+    let destination = audio.clone();
+    let original = moved.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            std::fs::rename(&destination, &original).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            sound_mock(200).set_body_raw(MP3, "audio/mpeg")
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let message = failure(&tool, json!({"prompt": "thud"})).await;
+    assert!(
+        message.starts_with("Could not save the sound:"),
+        "{message}"
+    );
+    assert!(message.ends_with(NO_RETRY), "{message}");
+    for dir in [moved, audio] {
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn billing_headers_cannot_echo_the_api_key() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .respond_with(
+            sound_mock(200)
+                .set_body_raw(MP3, "audio/mpeg")
+                .insert_header("character-cost", KEY),
+        )
+        .mount(&server)
+        .await;
+    let result = handler(&server, dir.path())
+        .execute(json!({"prompt":"thud"}))
+        .await
+        .unwrap();
+    assert!(!result.contains(KEY));
+    assert!(!result.contains("billed_characters"));
+}
+
+#[tokio::test]
+async fn abandoned_and_replaced_outputs_never_remove_a_neighbour() {
+    let home = tempfile::tempdir().unwrap();
+    let reserve = || create_new_under_root(home.path(), home.path(), "sfx.mp3").unwrap();
+    let path = home.path().join("sfx.mp3");
+    drop(reserve());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    let pending = reserve();
+    assert!(!path.exists());
+    std::fs::write(&path, b"neighbour").unwrap();
+    let err = pending.save(MP3.to_vec()).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), b"neighbour");
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -199,12 +292,10 @@ async fn transport_failures_name_the_endpoint_and_ask_for_no_retry() {
         )
     );
 
-    // A port just freed, with a timeout long enough that the refusal arrives first.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Hold the port without listening so no other test can claim it.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     let closed = handler_with(
         Some(KEY),
         &base_yaml(&format!("http://user:{}@127.0.0.1:{port}", "secret"), ""),

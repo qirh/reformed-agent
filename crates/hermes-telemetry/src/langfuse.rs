@@ -125,7 +125,7 @@ where
         } else {
             "not a number"
         };
-        warnings.push(format!("{name}={raw:?} is {what}; every trace is sent"));
+        warnings.push(format!("{name} is {what}, so every trace is sent"));
     }
 
     Ok(Some(LangfuseTraceConfig {
@@ -160,7 +160,7 @@ pub(super) fn langfuse_key_issue(
     }
     // Never show any part of the secret key, even in a warning.
     let preview = if prefix == LANGFUSE_SECRET_KEY_PREFIX {
-        "<redacted>".to_string()
+        "<redacted>"
     } else {
         redact_key_preview(value)
     };

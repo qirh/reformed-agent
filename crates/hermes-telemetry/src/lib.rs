@@ -34,7 +34,7 @@ const LANGFUSE_PUBLIC_KEY_PREFIX: &str = "pk-lf-";
 const LANGFUSE_SECRET_KEY_PREFIX: &str = "sk-lf-";
 const LANGFUSE_INGESTION_VERSION: &str = "4";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TelemetryConfig {
     pub level: String,
     pub json: bool,
@@ -52,6 +52,20 @@ pub struct TelemetryConfig {
     /// Resource attributes attached to exported OTLP traces.
     #[serde(default)]
     pub resource_attributes: Vec<(String, String)>,
+}
+
+// Endpoints can contain credentials and headers can carry the complete
+// authorisation value. Keep both out of diagnostic output.
+impl std::fmt::Debug for TelemetryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryConfig")
+            .field("level", &self.level)
+            .field("json", &self.json)
+            .field("service_name", &self.service_name)
+            .field("otlp_configured", &self.otlp_endpoint.is_some())
+            .field("otlp_sample_rate", &self.otlp_sample_rate)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TelemetryConfig {
@@ -86,13 +100,9 @@ impl std::fmt::Debug for LangfuseTraceConfig {
         f.debug_struct("LangfuseTraceConfig")
             .field("public_key", &redact_key_preview(&self.public_key))
             .field("secret_key", &"<redacted>")
-            .field("base_url", &self.base_url)
-            .field("endpoint", &self.endpoint)
-            .field("environment", &self.environment)
-            .field("release", &self.release)
             .field("sample_rate", &self.sample_rate)
             .field("warnings", &self.warnings)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -469,15 +479,15 @@ fn parse_sample_rate(raw: &str) -> Option<f64> {
         .map(|value| value.clamp(0.0, 1.0))
 }
 
-fn redact_key_preview(value: &str) -> String {
+// A secret can be pasted into the public field. Only show the known prefix.
+fn redact_key_preview(value: &str) -> &'static str {
     if value.is_empty() {
-        return "<empty>".into();
+        "<empty>"
+    } else if value.starts_with(LANGFUSE_PUBLIC_KEY_PREFIX) {
+        "pk-lf-..."
+    } else {
+        "<redacted>"
     }
-    if value.len() <= 12 {
-        return format!("{value:?}");
-    }
-    let prefix = value.chars().take(6).collect::<String>();
-    format!("{:?}", format!("{prefix}..."))
 }
 
 #[cfg(test)]
