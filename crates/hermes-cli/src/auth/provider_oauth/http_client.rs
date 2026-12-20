@@ -117,7 +117,8 @@ fn build_oauth_http_client(
 fn wrap_oauth_error(operation: &str, err: AgentError) -> AgentError {
     match err {
         AgentError::AuthFailed(detail) => AgentError::AuthFailed(format!("{operation}: {detail}")),
-        other => AgentError::AuthFailed(format!("{operation}: {other}")),
+        AgentError::Io(detail) => AgentError::Io(format!("{operation}: {detail}")),
+        other => other,
     }
 }
 

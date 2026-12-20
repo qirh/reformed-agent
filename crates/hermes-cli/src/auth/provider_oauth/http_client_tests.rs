@@ -175,10 +175,14 @@ fn oauth_timeout_clamping_and_config_errors() {
         .expect_err("ua");
     let io_err = oauth_client_build_error(b);
     assert!(matches!(io_err, AgentError::Io(_)));
-    err_has(
-        Err::<(), _>(wrap_oauth_error("OAuth setup failed", io_err)),
-        "OAuth setup failed: I/O error: build OAuth HTTP client:",
-    );
+    assert!(matches!(
+        wrap_oauth_error("OAuth setup failed", io_err),
+        AgentError::Io(detail) if detail.starts_with("OAuth setup failed: build OAuth HTTP client:")
+    ));
+    assert!(matches!(
+        wrap_oauth_error("OAuth setup failed", AgentError::Config("bad setting".into())),
+        AgentError::Config(detail) if detail == "bad setting"
+    ));
     let g = build_gemini_authorize_url("not-a-url", "c", "http://127.0.0.1/cb", "s", "ch");
     assert!(matches!(g, Err(AgentError::Config(_))));
     assert!(build_anthropic_authorize_url("not-a-url", "c", "ch", "v").is_err());
