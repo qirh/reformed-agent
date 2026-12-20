@@ -18,7 +18,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::defaults::{DefaultsStoreError, FieldPatch, SessionDefaults, TurnModelConfig};
@@ -171,7 +171,7 @@ fn unix_now() -> i64 {
 
 /// The store at `db`, verified before open, each commit synced, its journal's removal included,
 /// and removed content overwritten.
-fn open(db: &Path, _flags: OpenFlags) -> rusqlite::Result<Connection> {
+fn open(db: &Path) -> rusqlite::Result<Connection> {
     sqlite_guard::open_guarded(db, BUSY_TIMEOUT)
 }
 
@@ -202,7 +202,7 @@ pub fn forget(home: &Path, session_id: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
-    open(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    open(&db)
         .and_then(|conn| delete_session_rows(&conn, session_id))
         .or_else(|e| match e.to_string() {
             // A file whose gateway stopped before its first statement holds nothing.
@@ -214,9 +214,7 @@ pub fn forget(home: &Path, session_id: &str) -> Result<(), String> {
 }
 
 fn apply_schema(db: &Connection) -> rusqlite::Result<()> {
-    sqlite_guard::retry_on_sqlite_busy(sqlite_guard::BUSY_RETRY_ATTEMPTS, || {
-        db.execute_batch(SCHEMA)
-    })?;
+    db.execute_batch(SCHEMA)?;
     // Upgrade pre-M1 databases idempotently; ignore only duplicate-column errors.
     for ddl in [
         "ALTER TABLE desktop_admissions ADD COLUMN reasoning_effort TEXT",
@@ -247,7 +245,7 @@ impl Admissions {
         &self,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
-        open(&self.db, OpenFlags::default())
+        open(&self.db)
             .and_then(|db| {
                 apply_schema(&db)?;
                 work(&db)
@@ -316,7 +314,7 @@ impl Admissions {
         effort_patch: &FieldPatch,
     ) -> Result<SessionDefaults, DefaultsStoreError> {
         let now = (self.now)();
-        let mut db = open(&self.db, OpenFlags::default())
+        let mut db = open(&self.db)
             .and_then(|db| {
                 db.execute_batch(SCHEMA)?;
                 Ok(db)

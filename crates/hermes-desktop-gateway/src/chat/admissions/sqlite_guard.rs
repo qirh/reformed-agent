@@ -5,32 +5,16 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 
 /// Lock file held exclusively by the active desktop gateway for a Hermes home.
 pub(super) const LOCK_FILE: &str = "desktop_admissions.lock";
 
-/// Windows file attribute bit marking a reparse point (symlink, NTFS junction, mount point).
-#[cfg(any(windows, test))]
-pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 /// SQLite sidecar suffixes verified alongside the database file before open.
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
-/// Maximum bounded attempts for transient `SQLITE_BUSY` / `SQLITE_LOCKED` setup errors.
-pub(super) const BUSY_RETRY_ATTEMPTS: usize = 5;
-
-/// Base backoff in milliseconds between bounded `SQLITE_BUSY` retries.
-const BUSY_RETRY_BASE_MS: u64 = 10;
-
 /// Polling interval while waiting for a stopping gateway to release `desktop_admissions.lock`.
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Returns `true` when Windows `file_attributes` carries `FILE_ATTRIBUTE_REPARSE_POINT`.
-#[cfg(any(windows, test))]
-pub(super) const fn is_windows_reparse_attributes(file_attributes: u32) -> bool {
-    file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
 
 /// Classification of an existing Unix file mode (`st_mode & 0o7777`).
 #[cfg(any(unix, test))]
@@ -89,44 +73,15 @@ pub(super) fn validate_unix_owner(file_uid: u32, current_euid: u32) -> Result<()
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn effective_uid() -> io::Result<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata("/proc/self").map(|meta| meta.uid())
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn effective_uid() -> io::Result<u32> {
-    let output = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "failed to determine effective uid: /usr/bin/id exited with {}",
-                output.status
-            ),
-        ));
-    }
-    let text = std::str::from_utf8(&output.stdout).map_err(|err| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("invalid /usr/bin/id output: {err}"),
-        )
-    })?;
-    text.trim().parse().map_err(|err| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("invalid effective uid from /usr/bin/id: {err}"),
-        )
-    })
+#[cfg(unix)]
+pub(super) fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 #[cfg(unix)]
 fn enforce_unix_file_security(path: &Path, file: &File, meta: &Metadata) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    validate_unix_owner(meta.uid(), effective_uid()?).map_err(|msg| {
+    validate_unix_owner(meta.uid(), effective_uid()).map_err(|msg| {
         io::Error::new(
             ErrorKind::PermissionDenied,
             format!("{}: {msg}", path.display()),
@@ -170,32 +125,28 @@ pub(super) fn sidecar_paths(db: &Path) -> [PathBuf; 3] {
     })
 }
 
-fn is_link_or_reparse(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        is_windows_reparse_attributes(meta.file_attributes()) || meta.file_type().is_symlink()
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
-fn verify_parent_metadata(parent: &Path, meta: &Metadata) -> io::Result<()> {
-    if is_link_or_reparse(meta) || !meta.is_dir() {
+/// Refuses a link or a non-directory. On Windows `is_symlink` covers symbolic links and
+/// junctions (name-surrogate reparse points) but not cloud-file placeholders or deduplicated
+/// entries, which a synced or compressed home may hold.
+fn verify_directory(dir: &Path, meta: &Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             format!(
                 "refusing non-directory or symlinked parent {}",
-                parent.display()
+                dir.display()
             ),
         ));
     }
+    Ok(())
+}
+
+fn verify_parent_metadata(parent: &Path, meta: &Metadata) -> io::Result<()> {
+    verify_directory(parent, meta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        validate_unix_owner(meta.uid(), effective_uid()?)
+        validate_unix_owner(meta.uid(), effective_uid())
             .and_then(|()| validate_unix_parent_mode(meta.mode()))
             .map_err(|msg| {
                 io::Error::new(
@@ -208,7 +159,7 @@ fn verify_parent_metadata(parent: &Path, meta: &Metadata) -> io::Result<()> {
 }
 
 fn verify_regular_metadata(path: &Path, meta: &Metadata) -> io::Result<()> {
-    if is_link_or_reparse(meta) || !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             format!("refusing symlink or non-regular file {}", path.display()),
@@ -321,23 +272,27 @@ pub(super) fn open_or_create_lock(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Validates `home` and sidecars, creates/opens the owner-only lock and database files, and
-/// acquires an exclusive lock within `lock_wait`.
+/// Resolves `home` (a linked home is judged by the folder it names, as the local runtime judges
+/// it), validates it and the sidecars, opens the owner-only lock, acquires it within
+/// `lock_wait`, and only then creates or verifies the database, so a second gateway starting on
+/// a home with no store waits for the lock instead of racing to create the file.
 pub(super) fn claim_store(
     home: &Path,
     db_file: &str,
     lock_wait: Duration,
 ) -> Result<(PathBuf, File), String> {
-    validate_parent_dir(home).map_err(|e| format!("cannot use {}: {e}", home.display()))?;
+    let cannot_use = |e: io::Error| format!("cannot use {}: {e}", home.display());
+    let home = std::fs::canonicalize(home).map_err(cannot_use)?;
+    validate_parent_dir(&home).map_err(cannot_use)?;
     let lock_path = home.join(LOCK_FILE);
     let db_path = home.join(db_file);
     verify_sidecars(&db_path)
         .map_err(|e| format!("cannot verify sidecars for {}: {e}", db_path.display()))?;
     let lock = open_or_create_lock(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+    acquire_exclusive_lock(&lock, &lock_path, lock_wait)?;
     ensure_owner_only_file(&db_path)
         .map_err(|e| format!("cannot create {}: {e}", db_path.display()))?;
-    acquire_exclusive_lock(&lock, &lock_path, lock_wait)?;
     Ok((db_path, lock))
 }
 
@@ -352,19 +307,25 @@ fn acquire_exclusive_lock(lock: &File, path: &Path, lock_wait: Duration) -> Resu
     Ok(())
 }
 
-/// Verifies `home`, `<home>/<db_file>`, and SQLite sidecars before `forget()` opens SQLite.
+/// Resolves `home`, then verifies it, `<home>/<db_file>`, and SQLite sidecars before `forget()`
+/// opens SQLite, never following a link at the database or a sidecar.
 ///
 /// Returns `Ok(None)` when `home` or `<home>/<db_file>` is absent (and no invalid sidecar is
-/// planted), never following symlinks or Windows reparse points.
+/// planted). With no store to open, the home's owner and mode are not judged, so a CLI user's
+/// home that the gateway would refuse still lets `hermes sessions delete` run.
 pub(super) fn prepare_forget(home: &Path, db_file: &str) -> io::Result<Option<PathBuf>> {
-    let Some(home_meta) = symlink_metadata_if_present(home)? else {
-        return Ok(None);
+    let home = match std::fs::canonicalize(home) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        resolved => resolved?,
     };
-    verify_parent_metadata(home, &home_meta)?;
     let db = home.join(db_file);
     let db_meta = symlink_metadata_if_present(&db)?;
-    if let Some(meta) = &db_meta {
-        verify_existing_regular(&db, meta)?;
+    match &db_meta {
+        Some(meta) => {
+            validate_parent_dir(&home)?;
+            verify_existing_regular(&db, meta)?;
+        }
+        None => verify_directory(&home, &std::fs::symlink_metadata(&home)?)?,
     }
     verify_sidecars(&db)?;
     Ok(db_meta.map(|_| db))
@@ -388,35 +349,6 @@ fn parent_of(path: &Path) -> io::Result<&Path> {
         })
 }
 
-/// Returns `true` for transient SQLite contention errors eligible for bounded retry.
-pub(super) fn is_retryable_sqlite_busy(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(code, _)
-            if matches!(code.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
-}
-
-/// Runs `op` with bounded exponential backoff on transient `SQLITE_BUSY` / `SQLITE_LOCKED`.
-pub(super) fn retry_on_sqlite_busy<T>(
-    max_attempts: usize,
-    mut op: impl FnMut() -> rusqlite::Result<T>,
-) -> rusqlite::Result<T> {
-    let limit = max_attempts.max(1);
-    let mut attempt = 0usize;
-    loop {
-        attempt += 1;
-        match op() {
-            Ok(val) => return Ok(val),
-            Err(err) if attempt < limit && is_retryable_sqlite_busy(&err) => {
-                let delay_ms = BUSY_RETRY_BASE_MS.saturating_mul(1u64 << (attempt - 1).min(4));
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 fn verify_preopen_paths(db: &Path) -> io::Result<()> {
     let parent = parent_of(db)?;
     validate_parent_dir(parent)?;
@@ -434,11 +366,18 @@ fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
 /// Verifies parent, database file, and sidecars before opening SQLite without `CREATE`/`URI`,
 /// then applies `busy_timeout`, `trusted_schema = OFF`, `synchronous = EXTRA`, and
 /// `secure_delete = ON`.
+///
+/// The checks are by path and SQLite reopens by path. `SQLITE_OPEN_NOFOLLOW` makes SQLite's
+/// Unix VFS refuse `db` if any part of it is then a symbolic link, so `db` must be a resolved
+/// path; the Windows VFS reports no links, so there the flag adds nothing. Sidecars SQLite
+/// creates after open, such as the rollback journal at each write, are not checked.
 pub(super) fn open_guarded(db: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
     verify_preopen_paths(db).map_err(|err| cantopen(err.to_string()))?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(db, flags)?;
     conn.busy_timeout(busy_timeout)?;
-    retry_on_sqlite_busy(BUSY_RETRY_ATTEMPTS, || configure_connection(&conn))?;
+    configure_connection(&conn)?;
     Ok(conn)
 }

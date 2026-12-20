@@ -3,13 +3,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::Connection;
 
+#[cfg(unix)]
+use super::sqlite_guard::effective_uid;
 use super::sqlite_guard::{
-    claim_store, classify_unix_file_mode, ensure_owner_only_file, is_retryable_sqlite_busy,
-    is_windows_reparse_attributes, open_guarded, open_or_create_lock, prepare_forget,
-    retry_on_sqlite_busy, sidecar_paths, validate_unix_owner, validate_unix_parent_mode,
-    verify_sidecars, UnixFileMode, FILE_ATTRIBUTE_REPARSE_POINT, LOCK_FILE,
+    claim_store, classify_unix_file_mode, ensure_owner_only_file, open_guarded,
+    open_or_create_lock, prepare_forget, sidecar_paths, validate_unix_owner,
+    validate_unix_parent_mode, verify_sidecars, UnixFileMode, LOCK_FILE,
 };
 use super::{forget, Admissions, BUSY_TIMEOUT, FILE};
 
@@ -88,14 +89,7 @@ fn validate_unix_parent_mode_and_owner_checks() {
 }
 
 #[test]
-fn windows_reparse_attribute_mask_and_sidecar_paths() {
-    assert!(!is_windows_reparse_attributes(0));
-    assert!(!is_windows_reparse_attributes(0x0020));
-    assert!(is_windows_reparse_attributes(FILE_ATTRIBUTE_REPARSE_POINT));
-    assert!(is_windows_reparse_attributes(
-        0x0010 | FILE_ATTRIBUTE_REPARSE_POINT
-    ));
-
+fn sidecar_paths_append_sqlite_suffixes() {
     let sidecars = sidecar_paths(Path::new("desktop_admissions.db"));
     assert_eq!(
         sidecars,
@@ -135,60 +129,6 @@ fn open_guarded_sets_pragmas_and_rejects_missing_or_parentless_db() {
         !missing_db.exists(),
         "open_guarded must not create missing db: {err}"
     );
-}
-
-fn sqlite_code_err(code: std::ffi::c_int) -> rusqlite::Error {
-    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
-}
-
-#[test]
-fn is_retryable_sqlite_busy_classifies_error_codes() {
-    assert!(is_retryable_sqlite_busy(&sqlite_code_err(
-        rusqlite::ffi::SQLITE_BUSY
-    )));
-    assert!(is_retryable_sqlite_busy(&sqlite_code_err(
-        rusqlite::ffi::SQLITE_LOCKED
-    )));
-    assert!(!is_retryable_sqlite_busy(&sqlite_code_err(
-        rusqlite::ffi::SQLITE_CONSTRAINT
-    )));
-    assert!(!is_retryable_sqlite_busy(&rusqlite::Error::InvalidQuery));
-}
-
-#[test]
-fn retry_on_sqlite_busy_retries_transient_errors_and_stops_on_fatal() {
-    let mut tries = 0usize;
-    let value = retry_on_sqlite_busy(4, || {
-        tries += 1;
-        match tries {
-            1 => Err(sqlite_code_err(rusqlite::ffi::SQLITE_BUSY)),
-            2 => Err(sqlite_code_err(rusqlite::ffi::SQLITE_LOCKED)),
-            _ => Ok(42usize),
-        }
-    })
-    .expect("transient busy errors should succeed on retry");
-    assert_eq!((tries, value), (3, 42));
-
-    let mut exhausted = 0usize;
-    let err = retry_on_sqlite_busy(2, || -> rusqlite::Result<()> {
-        exhausted += 1;
-        Err(sqlite_code_err(rusqlite::ffi::SQLITE_BUSY))
-    })
-    .expect_err("exhausted retries must return error");
-    assert_eq!(exhausted, 2);
-    assert!(matches!(
-        err,
-        rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::DatabaseBusy
-    ));
-
-    let mut fatal_tries = 0usize;
-    let fatal = retry_on_sqlite_busy(3, || -> rusqlite::Result<()> {
-        fatal_tries += 1;
-        Err(rusqlite::Error::InvalidQuery)
-    })
-    .expect_err("non-busy error must not retry");
-    assert_eq!(fatal_tries, 1);
-    assert!(matches!(fatal, rusqlite::Error::InvalidQuery));
 }
 
 #[test]
@@ -294,6 +234,12 @@ fn claim_store_times_out_when_locked_and_refuses_readonly_lock() {
     let second = claim_store(home.path(), FILE, Duration::from_millis(20))
         .expect_err("contended lock must time out");
     assert!(second.contains("cannot lock"), "{second}");
+    // A gateway refused the lock creates nothing: the store is made only under the lock.
+    std::fs::remove_file(&first.0).expect("remove store");
+    let third = claim_store(home.path(), FILE, Duration::from_millis(20))
+        .expect_err("contended lock must time out");
+    assert!(third.contains("cannot lock"), "{third}");
+    assert!(!first.0.exists(), "store created without the lock");
     drop(first);
 
     #[cfg(windows)]
@@ -327,7 +273,7 @@ fn create_ntfs_junction(link: &Path, target: &Path) {
 
 #[cfg(windows)]
 #[test]
-fn windows_ntfs_junctions_refused_on_parent_lock_db_and_sidecars() {
+fn windows_ntfs_junctions_resolved_at_home_and_refused_at_lock_db_and_sidecars() {
     let target = tempfile::tempdir().expect("create target dir");
     let marker = target.path().join("sentinel.txt");
     std::fs::write(&marker, b"keep").expect("write sentinel");
@@ -335,8 +281,15 @@ fn windows_ntfs_junctions_refused_on_parent_lock_db_and_sidecars() {
     let parent_holder = tempfile::tempdir().expect("create parent holder");
     let parent_junction = parent_holder.path().join("linked-home");
     create_ntfs_junction(&parent_junction, target.path());
-    assert!(Admissions::claim(&parent_junction).is_err());
-    assert!(forget(&parent_junction, "s-1").is_err());
+    // A junctioned home is judged by the folder it names; only an unresolved path is refused.
+    assert_eq!(forget(&parent_junction, "s-1"), Ok(()), "no store yet");
+    let store = Admissions::claim(&parent_junction).expect("claim through a junctioned home");
+    store
+        .with(|_| Ok(()))
+        .expect("open through a junctioned home");
+    drop(store);
+    assert!(target.path().join(FILE).is_file());
+    assert_eq!(forget(&parent_junction, "s-1"), Ok(()));
     assert!(open_guarded(&parent_junction.join(FILE), BUSY_TIMEOUT).is_err());
 
     let lock_home = tempfile::tempdir().expect("create lock junction home");
@@ -384,8 +337,13 @@ fn unix_symlinks_and_owner_only_modes_enforced() {
     let sym_parent_holder = tempfile::tempdir().expect("create sym parent holder");
     let sym_parent = sym_parent_holder.path().join("linked-home");
     symlink(target.path(), &sym_parent).expect("symlink parent");
-    assert!(Admissions::claim(&sym_parent).is_err());
-    assert!(forget(&sym_parent, "s-1").is_err());
+    // A linked home (a dotfiles or synced folder) is judged by the folder it names.
+    assert_eq!(forget(&sym_parent, "s-1"), Ok(()), "no store yet");
+    let store = Admissions::claim(&sym_parent).expect("claim through a linked home");
+    store.with(|_| Ok(())).expect("open through a linked home");
+    drop(store);
+    assert!(target.path().join(FILE).is_file());
+    assert_eq!(forget(&sym_parent, "s-1"), Ok(()));
 
     let dangling_target = target.path().join("must-not-be-created");
     for name in [
@@ -445,4 +403,80 @@ fn unix_live_symlinks_fifos_and_legacy_file_tightening() {
         assert_eq!(mode & 0o777, 0o600, "{name}");
     }
     drop(store);
+
+    let ro_home = tempfile::tempdir().expect("create read-only home");
+    let ro_db = ro_home.path().join(FILE);
+    std::fs::write(&ro_db, b"").expect("create read-only store");
+    std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    ensure_owner_only_file(&ro_db).expect("legacy read-only store tightens");
+    let mode = std::fs::metadata(&ro_db)
+        .expect("stat store")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o400);
+}
+
+/// `hermes sessions delete` runs in a home the gateway would refuse when it holds no store, and
+/// still opens no store there.
+#[cfg(unix)]
+#[test]
+fn unix_forget_judges_the_home_only_when_a_store_exists() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().expect("create shared home");
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o770))
+        .expect("chmod home 0770");
+    assert_eq!(forget(home.path(), "s-1"), Ok(()), "no store to open");
+    assert!(
+        Admissions::claim(home.path()).is_err(),
+        "no store kept here"
+    );
+    assert!(!home.path().join(FILE).exists());
+    std::fs::write(home.path().join(FILE), b"").expect("plant store");
+    let err = forget(home.path(), "s-1").expect_err("store in a shared home is not opened");
+    assert!(err.contains("writable parent directory"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_entries_of_another_owner_are_refused() {
+    if effective_uid() == 0 {
+        return; // root owns the system folder used here
+    }
+    let err = ensure_owner_only_file(Path::new("/usr/bin/env")).expect_err("root-owned file");
+    assert!(err.to_string().contains("owned by uid 0"), "{err}");
+    let err = open_guarded(Path::new("/usr/bin/env"), BUSY_TIMEOUT).expect_err("root-owned parent");
+    assert!(
+        err.to_string()
+            .contains("/usr/bin: refusing entry owned by uid 0"),
+        "{err}"
+    );
+}
+
+/// The pre-open checks judge a path by its last part; SQLite itself refuses a link above it.
+#[cfg(unix)]
+#[test]
+fn unix_open_guarded_refuses_a_path_through_a_link() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    let real = tempfile::tempdir().expect("create real folder");
+    let home = real.path().join("home");
+    std::fs::create_dir(&home).expect("create home");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).expect("chmod home");
+    ensure_owner_only_file(&home.join(FILE)).expect("create store");
+    let holder = tempfile::tempdir().expect("create link holder");
+    let link = holder.path().join("linked");
+    symlink(real.path(), &link).expect("link folder");
+
+    let err = open_guarded(&link.join("home").join(FILE), BUSY_TIMEOUT)
+        .expect_err("a path through a link must be refused");
+    assert!(
+        matches!(&err, rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::CannotOpen),
+        "{err}"
+    );
+    let resolved = std::fs::canonicalize(&home)
+        .expect("resolve home")
+        .join(FILE);
+    open_guarded(&resolved, BUSY_TIMEOUT).expect("the resolved path opens");
 }
