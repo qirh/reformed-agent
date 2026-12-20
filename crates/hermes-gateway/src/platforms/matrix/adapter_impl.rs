@@ -4,7 +4,6 @@ include!("adapter_impl/rooms.rs");
 include!("adapter_impl/media_sync.rs");
 include!("adapter_impl/sync_parsing.rs");
 include!("adapter_impl/event_parsing.rs");
-include!("adapter_impl/upload_bounds.rs");
 
 // ---------------------------------------------------------------------------
 // PlatformAdapter trait implementation

@@ -1,6 +1,9 @@
-// Bounded, non-symlink file reader for Matrix media uploads.
+//! Bounded, non-symlink file reader for Matrix media uploads.
 
-const MAX_MATRIX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+use hermes_core::errors::GatewayError;
+use tokio::io::AsyncReadExt;
+
+pub(super) const MAX_MATRIX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
 fn ensure_regular_upload_file(meta: &std::fs::Metadata, msg: &str) -> Result<(), GatewayError> {
     if meta.file_type().is_file() {
@@ -24,8 +27,6 @@ async fn read_open_upload_bounded(
     file: tokio::fs::File,
     max_bytes: u64,
 ) -> Result<Vec<u8>, GatewayError> {
-    use tokio::io::AsyncReadExt;
-
     let open_meta = file
         .metadata()
         .await
@@ -41,7 +42,7 @@ async fn read_open_upload_bounded(
     Ok(file_bytes)
 }
 
-async fn read_matrix_upload_bounded(
+pub(super) async fn read_matrix_upload_bounded(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, GatewayError> {
@@ -56,7 +57,7 @@ async fn read_matrix_upload_bounded(
 }
 
 #[cfg(test)]
-mod matrix_upload_bounds_tests {
+mod tests {
     use super::read_matrix_upload_bounded;
 
     #[tokio::test]
@@ -66,6 +67,10 @@ mod matrix_upload_bounds_tests {
         tokio::fs::write(&ok_path, b"hello").await.expect("write");
         let bytes = read_matrix_upload_bounded(&ok_path, 16).await.expect("ok");
         assert_eq!(bytes, b"hello");
+        let exact = read_matrix_upload_bounded(&ok_path, 5)
+            .await
+            .expect("file of exactly the limit");
+        assert_eq!(exact, b"hello");
 
         let big_path = dir.path().join("big.bin");
         tokio::fs::write(&big_path, vec![0u8; 32])
