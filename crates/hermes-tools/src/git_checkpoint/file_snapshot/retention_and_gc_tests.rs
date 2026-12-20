@@ -22,6 +22,23 @@ fn count_blob_files(snapshot_root: &Path) -> usize {
     count
 }
 
+#[test]
+fn corrupt_scope_or_entries_cannot_expand_restore_or_sweep_blobs() {
+    let (workspace, snapshots, store) = make_store(CheckpointLimits::default());
+    write_ws(workspace.path(), "a", "original");
+    let mut record = capture_ws(&store, "session", "t1");
+    let (_, manifest) =
+        super::store_io::manifest_location(snapshots.path(), "session", "t1").expect("manifest");
+    record.complete_workspace = false;
+    fs::write(&manifest, serde_json::to_vec(&record).expect("json")).expect("write");
+    assert!(store.plan_restore("session", "t1", None).is_err());
+    record.complete_workspace = true;
+    record.entries.clear();
+    fs::write(&manifest, serde_json::to_vec(&record).expect("json")).expect("write");
+    assert!(store.gc_unreferenced_blobs().is_err());
+    assert_eq!(count_blob_files(snapshots.path()), 1);
+}
+
 fn first_present_sha(record: &super::FileSnapshotRecord) -> &str {
     match &record.entries[0].state {
         FileSnapshotState::Present { sha256, .. } => sha256.as_str(),

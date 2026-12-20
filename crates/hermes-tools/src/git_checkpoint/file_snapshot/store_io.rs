@@ -305,7 +305,7 @@ pub(super) fn write_manifest_atomic(
     write_staged_atomic(&parent, &path, &tag, &bytes, |_| Ok(()))
 }
 
-fn verify_manifest_entries(record: &FileSnapshotRecord) -> Result<(), CheckpointError> {
+pub(super) fn verify_manifest_entries(record: &FileSnapshotRecord) -> Result<(), CheckpointError> {
     let mut prev_path: Option<&str> = None;
     for entry in &record.entries {
         validate_manifest_entry_path(&entry.path)?;
@@ -319,7 +319,12 @@ fn verify_manifest_entries(record: &FileSnapshotRecord) -> Result<(), Checkpoint
             validate_sha256_hex(sha256)?;
         }
     }
-    if compute_tree_digest(&record.entries) != record.tree_digest {
+    if compute_tree_digest(
+        &record.entries,
+        record.complete_workspace,
+        &record.excluded_dirs,
+    ) != record.tree_digest
+    {
         return Err(CheckpointError::ProvenanceMismatch(
             "snapshot manifest tree_digest does not match entries".into(),
         ));

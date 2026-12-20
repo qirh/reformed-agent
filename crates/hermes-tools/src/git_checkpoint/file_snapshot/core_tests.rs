@@ -178,6 +178,64 @@ fn rejects_wrong_and_stale_confirmation_fingerprints_without_mutation() {
 }
 
 #[test]
+fn changing_capture_exclusions_refuses_workspace_restore() {
+    let (workspace, _snapshots, store) = make_store(CheckpointLimits::default());
+    write_ws(workspace.path(), "private/key", "untouched");
+    let limited = store
+        .clone()
+        .with_excluded_dir(workspace.path().join("private"));
+    capture_ws(&limited, "session", "t1");
+    assert!(matches!(
+        store.plan_restore("session", "t1", None),
+        Err(CheckpointError::ProvenanceMismatch(_))
+    ));
+    assert_eq!(read_ws(workspace.path(), "private/key"), "untouched");
+}
+
+#[test]
+fn store_lock_excludes_other_publishers_and_collectors() {
+    let (workspace, snapshots, store) = make_store(CheckpointLimits::default());
+    let peer = FileSnapshotStore::new(
+        workspace.path(),
+        snapshots.path(),
+        CheckpointLimits::default(),
+    );
+    let lock = store.lock_store().expect("lock");
+    assert!(peer.gc_unreferenced_blobs().is_err());
+    assert!(peer.prune_session("peer", &[]).is_err());
+    assert!(peer
+        .capture_snapshot("peer", "t1", SnapshotScope::Workspace, &[])
+        .is_err());
+    drop(lock);
+    capture_ws(&peer, "peer", "t1");
+}
+
+#[test]
+fn failed_second_write_recovers_the_first_file() {
+    let (workspace, _snapshots, store) = make_store(CheckpointLimits::default());
+    let paths = [PathBuf::from("a"), PathBuf::from("b")];
+    for name in ["a", "b"] {
+        write_ws(workspace.path(), name, "before");
+    }
+    store
+        .capture_snapshot("session", "t1", SnapshotScope::ExplicitPaths, &paths)
+        .expect("capture");
+    for name in ["a", "b"] {
+        write_ws(workspace.path(), name, "live");
+    }
+    let blocked = crate::git_checkpoint::fs_ops::staged_temp_path(workspace.path(), "b");
+    fs::create_dir(blocked).expect("block staging");
+    let plan = store.plan_restore("session", "t1", None).expect("plan");
+    assert!(matches!(
+        store.restore_snapshot("session", "t1", None, &plan.confirmation_fingerprint),
+        Err(CheckpointError::SymlinkOrSpecialFile(_))
+    ));
+    for name in ["a", "b"] {
+        assert_eq!(read_ws(workspace.path(), name), "live");
+    }
+}
+
+#[test]
 fn explicit_path_scope_tracks_absent_files_and_preserves_unrelated_files() {
     let (workspace, _snapshots, store) = make_store(CheckpointLimits::default());
     write_ws(workspace.path(), "tracked.txt", "v1\n");
@@ -201,6 +259,11 @@ fn explicit_path_scope_tracks_absent_files_and_preserves_unrelated_files() {
     write_ws(workspace.path(), "future.txt", "created\n");
     write_ws(workspace.path(), "unrelated.txt", "user-edit\n");
 
+    let outside = [PathBuf::from("unrelated.txt")];
+    assert!(matches!(
+        store.plan_restore("sess-exp", "t1", Some(&outside)),
+        Err(CheckpointError::InvalidPath(_))
+    ));
     let outcome = confirm_restore(&store, "sess-exp", "t1", None);
     assert_eq!(outcome.restored_paths, vec!["tracked.txt".to_owned()]);
     assert_eq!(outcome.deleted_paths, vec!["future.txt".to_owned()]);
@@ -253,8 +316,8 @@ fn tree_digest_distinguishes_executable_flag_and_lists_empty_session() {
         }]
     };
     assert_ne!(
-        compute_tree_digest(&make_entry(false)),
-        compute_tree_digest(&make_entry(true))
+        compute_tree_digest(&make_entry(false), true, &[]),
+        compute_tree_digest(&make_entry(true), true, &[])
     );
 }
 

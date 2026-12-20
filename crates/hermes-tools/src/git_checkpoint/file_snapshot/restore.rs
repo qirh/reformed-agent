@@ -1,7 +1,7 @@
 //! Restore planning with deterministic SHA-256 confirmation fingerprints and
 //! atomic snapshot restoration with automatic pre-rollback undo capture.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -28,6 +28,7 @@ use super::walk::{build_excluded_dirs, collect_workspace_files, validate_snapsho
 type RawChange = (String, DiffStatus, FileSnapshotState, FileSnapshotState);
 
 struct PreparedRestore {
+    preimages: BTreeMap<String, FileSnapshotState>,
     plan: RestorePlan,
     target_record: FileSnapshotRecord,
     scoped_paths: Vec<PathBuf>,
@@ -205,6 +206,11 @@ fn prepare_restore(
         session_id,
         target_snapshot_id,
     )?;
+    if target.excluded_dirs != excluded {
+        return Err(CheckpointError::ProvenanceMismatch(
+            "snapshot exclusions changed".into(),
+        ));
+    }
     let candidates = collect_restore_candidates(
         &workspace,
         &excluded,
@@ -218,9 +224,18 @@ fn prepare_restore(
     let mut acc = RestoreAccumulator::default();
     for rel in &candidates {
         check_deadline(deadline)?;
-        let target_state = target_map.get(rel.as_str()).copied().unwrap_or(&absent);
+        let target_state = match target_map.get(rel.as_str()) {
+            Some(state) => *state,
+            None if target.complete_workspace => &absent,
+            None => return Err(CheckpointError::InvalidPath(rel.clone())),
+        };
         plan_single_path(ctx, &workspace, rel, target_state, &mut acc)?;
     }
+    let preimages = acc
+        .raw_changes
+        .iter()
+        .map(|(rel, _, state, _)| (rel.clone(), state.clone()))
+        .collect();
     let plan = build_restore_plan(
         session_id,
         target_snapshot_id,
@@ -229,6 +244,7 @@ fn prepare_restore(
         acc.total_restore_bytes,
     );
     Ok(PreparedRestore {
+        preimages,
         plan,
         target_record: target,
         scoped_paths: candidates.into_iter().map(PathBuf::from).collect(),
@@ -261,7 +277,7 @@ fn capture_pre_rollback_undo(
     prepared: &PreparedRestore,
     restore_paths: Option<&[PathBuf]>,
     preserve_ids: &[&str],
-) -> Result<String, CheckpointError> {
+) -> Result<FileSnapshotRecord, CheckpointError> {
     let undo_seq = next_sequence_for_session(ctx, session_id)?;
     let undo_snapshot_id = generate_undo_snapshot_id(undo_seq, &prepared.plan.target_snapshot_id);
     let mut keep = Vec::with_capacity(preserve_ids.len() + 2);
@@ -274,8 +290,7 @@ fn capture_pre_rollback_undo(
         } else {
             (SnapshotScope::ExplicitPaths, &prepared.scoped_paths)
         };
-    capture_snapshot_impl(ctx, session_id, &undo_snapshot_id, scope, paths, &keep)?;
-    Ok(undo_snapshot_id)
+    capture_snapshot_impl(ctx, session_id, &undo_snapshot_id, scope, paths, &keep)
 }
 
 /// Applies a confirmed snapshot restore after capturing an automatic pre-rollback undo snapshot.
@@ -295,15 +310,61 @@ pub(super) fn restore_snapshot_impl(
     ) {
         return Err(CheckpointError::WorkspaceDiverged);
     }
-    let undo_snapshot_id =
-        capture_pre_rollback_undo(ctx, session_id, &prepared, restore_paths, preserve_ids)?;
+    let undo = capture_pre_rollback_undo(ctx, session_id, &prepared, restore_paths, preserve_ids)?;
+    let saved = undo.entry_map();
+    for (rel, state) in &prepared.preimages {
+        if !states_match(
+            state,
+            saved
+                .get(rel.as_str())
+                .copied()
+                .unwrap_or(&FileSnapshotState::Absent),
+        ) {
+            return Err(CheckpointError::WorkspaceDiverged);
+        }
+    }
+    let undo_snapshot_id = undo.snapshot_id;
     let workspace = checked_worktree_path(ctx.workspace_root)?;
     let excluded = build_excluded_dirs(ctx.snapshot_root, ctx.excluded_dirs);
     let excluded_refs: Vec<&Path> = excluded.iter().map(PathBuf::as_path).collect();
-    let restored_paths =
-        apply_restore_writes(&workspace, &excluded_refs, prepared.writes, deadline)?;
-    let deleted_paths =
-        apply_restore_deletes(&workspace, &excluded_refs, prepared.deletes, deadline)?;
+    let mut attempted = Vec::new();
+    let result = apply_restore_writes(
+        &workspace,
+        &excluded_refs,
+        prepared.writes,
+        &prepared.preimages,
+        deadline,
+        &mut attempted,
+    )
+    .and_then(|writes| {
+        apply_restore_deletes(
+            &workspace,
+            &excluded_refs,
+            prepared.deletes,
+            &prepared.preimages,
+            deadline,
+            &mut attempted,
+        )
+        .map(|deletes| (writes, deletes))
+    });
+    let (restored_paths, deleted_paths) = match result {
+        Ok(paths) => paths,
+        Err(error) => {
+            if let Err(recovery) = recover_attempted(
+                ctx,
+                &workspace,
+                &excluded_refs,
+                &prepared.target_record,
+                &undo_snapshot_id,
+                &attempted,
+            ) {
+                return Err(CheckpointError::Io(std::io::Error::other(format!(
+                    "{error}; recovery failed: {recovery}; undo snapshot: {undo_snapshot_id}"
+                ))));
+            }
+            return Err(error);
+        }
+    };
     Ok(RestoreOutcome {
         target_snapshot_id: target_snapshot_id.to_owned(),
         undo_snapshot_id,
@@ -313,11 +374,78 @@ pub(super) fn restore_snapshot_impl(
     })
 }
 
+// Only revert files that still match what this restore wrote. A sync failure
+// may be reported after the rename or deletion has already taken effect.
+fn recover_attempted(
+    ctx: &StoreContext<'_>,
+    workspace: &Path,
+    excluded: &[&Path],
+    target: &FileSnapshotRecord,
+    undo: &str,
+    attempted: &[PathBuf],
+) -> Result<(), CheckpointError> {
+    if attempted.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + ctx.limits.command_timeout;
+    let recovery = prepare_restore(ctx, &target.session_id, undo, Some(attempted), deadline)?;
+    let expected = target.entry_map();
+    for change in &recovery.plan.changes {
+        let (state, _) = read_workspace_entry(workspace, &change.path, ctx.limits.max_file_bytes)?;
+        let written = expected
+            .get(change.path.as_str())
+            .copied()
+            .unwrap_or(&FileSnapshotState::Absent);
+        if !states_match(&state, written) {
+            return Err(CheckpointError::WorkspaceDiverged);
+        }
+    }
+    let mut paths = Vec::new();
+    apply_restore_writes(
+        workspace,
+        excluded,
+        recovery.writes,
+        &recovery.preimages,
+        deadline,
+        &mut paths,
+    )?;
+    apply_restore_deletes(
+        workspace,
+        excluded,
+        recovery.deletes,
+        &recovery.preimages,
+        deadline,
+        &mut paths,
+    )?;
+    Ok(())
+}
+
+fn check_preimage(
+    workspace: &Path,
+    rel: &str,
+    preimages: &BTreeMap<String, FileSnapshotState>,
+) -> Result<(), CheckpointError> {
+    let expected = preimages
+        .get(rel)
+        .ok_or(CheckpointError::WorkspaceDiverged)?;
+    let limit = match expected {
+        FileSnapshotState::Present { byte_len, .. } => *byte_len,
+        FileSnapshotState::Absent => 0,
+    };
+    let (actual, _) = read_workspace_entry(workspace, rel, limit)?;
+    if !states_match(&actual, expected) {
+        return Err(CheckpointError::WorkspaceDiverged);
+    }
+    Ok(())
+}
+
 fn apply_restore_writes(
     workspace: &Path,
     excluded_refs: &[&Path],
     writes: Vec<(String, Vec<u8>, bool)>,
+    preimages: &BTreeMap<String, FileSnapshotState>,
     deadline: Instant,
+    attempted: &mut Vec<PathBuf>,
 ) -> Result<Vec<String>, CheckpointError> {
     let mut restored = Vec::with_capacity(writes.len());
     for (rel, bytes, executable) in writes {
@@ -328,7 +456,10 @@ fn apply_restore_writes(
         let _ = require_regular_if_exists(&abs, &rel)?;
         let git_mode = if executable { "100755" } else { "100644" };
         write_staged_atomic(&parent, &abs, &rel, &bytes, |tmp| {
-            apply_file_mode(tmp, &abs, git_mode)
+            apply_file_mode(tmp, &abs, git_mode)?;
+            check_preimage(workspace, &rel, preimages)?;
+            attempted.push(PathBuf::from(&rel));
+            Ok(())
         })?;
         restored.push(rel);
     }
@@ -339,7 +470,9 @@ fn apply_restore_deletes(
     workspace: &Path,
     excluded_refs: &[&Path],
     deletes: Vec<String>,
+    preimages: &BTreeMap<String, FileSnapshotState>,
     deadline: Instant,
+    attempted: &mut Vec<PathBuf>,
 ) -> Result<Vec<String>, CheckpointError> {
     let mut deleted = Vec::with_capacity(deletes.len());
     for rel in deletes {
@@ -349,8 +482,63 @@ fn apply_restore_deletes(
         abs.parent()
             .filter(|p| p.exists())
             .map_or(Ok(()), |parent| cleanup_staged_temp(parent, &rel))?;
+        check_preimage(workspace, &rel, preimages)?;
+        attempted.push(PathBuf::from(&rel));
         remove_regular_if_exists(&abs, &rel)?;
         deleted.push(rel);
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::core_tests::{capture_ws, make_store, read_ws, write_ws};
+    use super::*;
+
+    #[test]
+    fn drift_after_undo_capture_preserves_external_edit_and_recovers_prior_write() {
+        let (workspace, _snapshots, store) = make_store(CheckpointLimits::default());
+        let root = workspace.path();
+        write_ws(root, "a", "old");
+        capture_ws(&store, "session", "target");
+        write_ws(root, "a", "new");
+        write_ws(root, "b", "one");
+        let ctx = store.context();
+        let deadline = Instant::now() + ctx.limits.command_timeout;
+        let prepared = prepare_restore(&ctx, "session", "target", None, deadline).expect("plan");
+        let undo = capture_pre_rollback_undo(&ctx, "session", &prepared, None, &[]).expect("undo");
+        let mut attempted = Vec::new();
+        apply_restore_writes(
+            root,
+            &[],
+            prepared.writes,
+            &prepared.preimages,
+            deadline,
+            &mut attempted,
+        )
+        .expect("write");
+        write_ws(root, "b", "two");
+        assert!(matches!(
+            apply_restore_deletes(
+                root,
+                &[],
+                prepared.deletes,
+                &prepared.preimages,
+                deadline,
+                &mut attempted
+            ),
+            Err(CheckpointError::WorkspaceDiverged)
+        ));
+        recover_attempted(
+            &ctx,
+            root,
+            &[],
+            &prepared.target_record,
+            &undo.snapshot_id,
+            &attempted,
+        )
+        .expect("recover");
+        assert_eq!(read_ws(root, "a"), "new");
+        assert_eq!(read_ws(root, "b"), "two");
+    }
 }

@@ -101,6 +101,8 @@ pub(super) fn build_excluded_dirs(
     for dir in extra_excluded {
         dirs.push(normalize_path_with_ancestor(dir));
     }
+    dirs.sort_unstable();
+    dirs.dedup();
     dirs
 }
 

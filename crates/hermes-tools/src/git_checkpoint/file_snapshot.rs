@@ -47,6 +47,21 @@ pub struct FileSnapshotStore {
 }
 
 impl FileSnapshotStore {
+    // Hold across blob staging, manifest publication and retention, even across sessions.
+    fn lock_store(&self) -> Result<std::fs::File, CheckpointError> {
+        store_io::ensure_private_dir(&self.snapshot_root)?;
+        let path = self.snapshot_root.join(".store.lock");
+        let file = match std::fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                super::fs_ops::open_regular_nofollow(&path, ".store.lock")?.ok_or(err)?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        file.try_lock().map_err(std::io::Error::from)?;
+        Ok(file)
+    }
+
     /// Creates a snapshot store for `workspace_root` persisting blobs and manifests
     /// under `snapshot_root`.
     #[must_use]
@@ -121,6 +136,7 @@ impl FileSnapshotStore {
         explicit_paths: &[PathBuf],
         preserve_ids: &[&str],
     ) -> Result<FileSnapshotRecord, CheckpointError> {
+        let _lock = self.lock_store()?;
         capture_snapshot_impl(
             &self.context(),
             session_id,
@@ -206,6 +222,7 @@ impl FileSnapshotStore {
         confirmation_fingerprint: &str,
         preserve_ids: &[&str],
     ) -> Result<RestoreOutcome, CheckpointError> {
+        let _lock = self.lock_store()?;
         restore_snapshot_impl(
             &self.context(),
             session_id,
@@ -222,11 +239,13 @@ impl FileSnapshotStore {
         session_id: &str,
         preserve_ids: &[&str],
     ) -> Result<PruneOutcome, CheckpointError> {
+        let _lock = self.lock_store()?;
         prune_session_impl(&self.context(), session_id, preserve_ids)
     }
 
     /// Collects unreferenced content-addressed blobs across all sessions in this store.
     pub fn gc_unreferenced_blobs(&self) -> Result<(usize, u64), CheckpointError> {
+        let _lock = self.lock_store()?;
         let deadline = Instant::now() + self.limits.command_timeout;
         gc_unreferenced_blobs_impl(&self.snapshot_root, deadline)
     }

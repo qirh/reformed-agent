@@ -90,7 +90,11 @@ fn caps_manifest_reads_and_rejects_unsafe_manifest_entry_paths() {
     for bad_path in ["/abs/path.txt", "../escape.txt"] {
         let mut tampered = snap.clone();
         tampered.entries[0].path = bad_path.to_owned();
-        tampered.tree_digest = compute_tree_digest(&tampered.entries);
+        tampered.tree_digest = compute_tree_digest(
+            &tampered.entries,
+            tampered.complete_workspace,
+            &tampered.excluded_dirs,
+        );
         fs::write(&mpath, serde_json::to_vec(&tampered).expect("json")).expect("write tampered");
         assert!(matches!(
             store.load_snapshot("sess-cap", "t1"),

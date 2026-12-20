@@ -57,6 +57,7 @@ pub struct FileSnapshotRecord {
     pub sequence: u64,
     pub created_at_ms: u64,
     pub complete_workspace: bool,
+    pub excluded_dirs: Vec<PathBuf>,
     pub tree_digest: String,
     pub entries: Vec<FileSnapshotEntry>,
     pub total_bytes: u64,
@@ -189,9 +190,19 @@ fn update_state_hash(hasher: &mut Sha256, state: &FileSnapshotState) {
 
 /// Computes a deterministic SHA-256 digest over sorted snapshot entries.
 #[must_use]
-pub(super) fn compute_tree_digest(entries: &[FileSnapshotEntry]) -> String {
+pub(super) fn compute_tree_digest(
+    entries: &[FileSnapshotEntry],
+    complete_workspace: bool,
+    excluded_dirs: &[PathBuf],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"reformed-file-snapshot-tree-v1\0");
+    hasher.update([u8::from(complete_workspace)]);
+    for dir in excluded_dirs {
+        hasher.update(dir.as_os_str().as_encoded_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"\0");
     for entry in entries {
         hasher.update(entry.path.as_bytes());
         hasher.update(b"\0");

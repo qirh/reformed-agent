@@ -90,6 +90,7 @@ fn record_manifest_live_digests(
             "refusing blob GC with corrupt manifest {label}: {err}"
         ))
     })?;
+    super::store_io::verify_manifest_entries(&record)?;
     for entry in record.entries {
         if let FileSnapshotState::Present { sha256, .. } = entry.state {
             validate_sha256_hex(&sha256)?;
