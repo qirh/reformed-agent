@@ -603,9 +603,7 @@ async fn exchange_codex_oauth_token(
             AgentError::AuthFailed("codex token response missing access_token".into())
         })?;
     let refresh_token = trimmed_non_empty(token_payload.refresh_token.as_deref());
-    let base_url = env_or_default("HERMES_CODEX_BASE_URL", DEFAULT_CODEX_BASE_URL)
-        .trim_end_matches('/')
-        .to_string();
+    let base_url = codex_base_url("HERMES_CODEX_BASE_URL");
     Ok(CodexAuthState {
         tokens: CodexTokens {
             access_token,
@@ -649,12 +647,16 @@ fn check_device_auth_deadline(deadline: Instant) -> Result<(), AgentError> {
     Ok(())
 }
 
-fn finalize_openai_device_state(mut state: CodexAuthState) -> CodexAuthState {
-    state.base_url = std::env::var("HERMES_OPENAI_OAUTH_BASE_URL")
+fn codex_base_url(name: &str) -> String {
+    std::env::var(name)
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_CODEX_BASE_URL.to_string());
+        .unwrap_or_else(|| DEFAULT_CODEX_BASE_URL.to_string())
+}
+
+fn finalize_openai_device_state(mut state: CodexAuthState) -> CodexAuthState {
+    state.base_url = codex_base_url("HERMES_OPENAI_OAUTH_BASE_URL");
     state.auth_mode = Some("chatgpt".to_string());
     state.source = Some("device_code".to_string());
     state

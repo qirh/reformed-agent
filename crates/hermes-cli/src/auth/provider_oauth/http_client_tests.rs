@@ -396,6 +396,25 @@ async fn oauth_transport_timeout_and_malformed_payload_errors() {
 }
 
 #[tokio::test]
+async fn codex_token_exchange_defaults_after_normalizing_base_url() {
+    let _lock = crate::test_env_lock::lock_async().await;
+    let _env = crate::test_env_lock::EnvGuard::capture(&["HERMES_CODEX_BASE_URL"]);
+    let mock = MockServer::start().await;
+    post_mock(&mock, "/token", 200, r#"{"access_token":"demo"}"#).await;
+    let url = format!("{}/token", mock.uri());
+    let (_, client) = prepare_oauth_http_client(&url, 5.0).unwrap();
+    for (raw, expected) in [
+        (" / ", DEFAULT_CODEX_BASE_URL),
+        ("///", DEFAULT_CODEX_BASE_URL),
+        (" https://example.test/api/// ", "https://example.test/api"),
+    ] {
+        std::env::set_var("HERMES_CODEX_BASE_URL", raw);
+        let state = exchange_codex_oauth_token(&client, &url, &c_app()).await.unwrap();
+        assert_eq!(state.base_url, expected);
+    }
+}
+
+#[tokio::test]
 async fn oauth_nous_and_codex_reject_malformed_json() {
     let mock = MockServer::start().await;
     let (_, c) = prepare_oauth_http_client(&mock.uri(), 5.0).expect("c");
