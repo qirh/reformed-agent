@@ -12,8 +12,8 @@ impl AgentLoop {
         if self.maybe_retry_codex_ack(state, assistant_msg, history_includes_tool) {
             return None;
         }
-        Self::restore_fallback_visible_text(state, assistant_msg);
-        if self.maybe_retry_finalizers(state, assistant_msg) {
+        let visible = Self::finalizer_visible_text(state, assistant_msg);
+        if self.maybe_retry_finalizers(state, &visible) {
             return None;
         }
         state.reset_finalizer_retries();
@@ -46,18 +46,20 @@ impl AgentLoop {
         false
     }
 
-    fn restore_fallback_visible_text(state: &mut RunLoopState, assistant_msg: &Message) {
-        if !Self::assistant_visible_text_after_think_blocks(assistant_msg) {
+    fn finalizer_visible_text(state: &mut RunLoopState, assistant_msg: &Message) -> String {
+        let visible = strip_think_blocks_for_ack(assistant_msg.content.as_deref().unwrap_or_default());
+        if visible.trim().is_empty() {
             if let Some(fallback) = state.last_content_with_tools.take() {
                 if let Some(last) = state.ctx.get_messages_mut().last_mut() {
-                    last.content = Some(fallback);
+                    last.content = Some(fallback.clone());
+                    return fallback;
                 }
             }
         }
+        visible
     }
 
-    fn maybe_retry_finalizers(&self, state: &mut RunLoopState, assistant_msg: &Message) -> bool {
-        let content = assistant_msg.content.as_deref().unwrap_or_default();
+    fn maybe_retry_finalizers(&self, state: &mut RunLoopState, content: &str) -> bool {
         if self.maybe_retry_web_or_workspace_finalizer(
             &mut state.ctx,
             content,

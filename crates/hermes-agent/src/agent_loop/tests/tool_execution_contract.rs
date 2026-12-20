@@ -1,9 +1,10 @@
 #[test]
 fn agent_turn_continues_past_acknowledgements_and_pairs_textual_tool_results() {
-    const TOOL_REPLY: &str = "The fixture note is ready.";
+    const TOOL_REPLY: &str = "The fixture_echo note is ready.";
 
     #[derive(Default)]
     struct TextReplyProvider {
+        off_topic: bool,
         requests: Mutex<Vec<(bool, Vec<Message>)>>,
     }
 
@@ -18,11 +19,17 @@ fn agent_turn_continues_past_acknowledgements_and_pairs_textual_tool_results() {
                     "The first note is ready.\n",
                     r#"<tool_call name="fixture_echo"><argument name="text">seed inventory</argument></tool_call>"#,
                 ),
-                4 => concat!(
+                4 if self.off_topic => concat!(
                     "The fixture note is ready.\n",
                     r#"<tool_call name="fixture_echo"><argument name="text">seed recount</argument></tool_call>"#,
                 ),
+                4 => concat!(
+                    "The fixture_echo note is ready.\n",
+                    r#"<tool_call name="fixture_echo"><argument name="text">seed recount</argument></tool_call>"#,
+                ),
+                5 if self.off_topic => "<thinking>fixture_echo</thinking>",
                 5 => "<thinking>Finish without adding another visible reply.</thinking>",
+                6 if self.off_topic => TOOL_REPLY,
                 n => panic!("unexpected fixture request {n}"),
             }
         }
@@ -91,7 +98,7 @@ fn agent_turn_continues_past_acknowledgements_and_pairs_textual_tool_results() {
     );
     let registry = Arc::new(registry);
     let context_budget = ContextManager::default_budget().max_context_chars();
-    for streaming in [false, true] {
+    for (streaming, off_topic) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut config = AgentConfig {
             max_turns: 6,
             isolated: true,
@@ -102,7 +109,7 @@ fn agent_turn_continues_past_acknowledgements_and_pairs_textual_tool_results() {
             ..Default::default()
         };
         let _home = isolate_route_learning_home(&mut config);
-        let provider = Arc::new(TextReplyProvider::default());
+        let provider = Arc::new(TextReplyProvider { off_topic, ..Default::default() });
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let recorded = warnings.clone();
         let agent = AgentLoop::new(config, registry.clone(), provider.clone()).with_callbacks(
@@ -153,11 +160,15 @@ fn agent_turn_continues_past_acknowledgements_and_pairs_textual_tool_results() {
             "streaming={streaming}: {warnings:?}"
         );
         let requests = provider.requests.lock().unwrap();
-        let [_, (_, first_retry), (_, second_retry), (_, after_first_tool), (_, after_second_tool)] =
+        let [_, (_, first_retry), (_, second_retry), (_, after_first_tool), (_, after_second_tool), rewrites @ ..] =
             requests.as_slice()
         else {
-            panic!("expected 5 fixture requests with streaming={streaming}");
+            panic!("missing fixture requests with streaming={streaming}");
         };
+        assert_eq!(rewrites.len(), usize::from(off_topic));
+        if let Some((_, rewrite)) = rewrites.first() {
+            assert!(rewrite.last().unwrap().content.as_deref().unwrap().contains("anchored to the explicit user task"));
+        }
         assert!(requests
             .iter()
             .all(|(called_streaming, _)| *called_streaming == streaming));
