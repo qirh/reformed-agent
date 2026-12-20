@@ -10,8 +10,8 @@ use regex::Regex;
 /// Maximum size in bytes for `memory-fusion-trace.jsonl` before appends are skipped.
 const MAX_FUSION_TRACE_BYTES: u64 = 10 * 1024 * 1024;
 
-static ENTITY_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]{2,}").ok());
+static ENTITY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]{2,}").expect("entity regex is valid"));
 
 const STOPWORDS: &[&str] = &[
     "the", "and", "with", "from", "that", "this", "were", "have", "has", "for", "into", "your",
@@ -105,9 +105,7 @@ fn ensure_trace_parent(path: &Path) -> Option<()> {
 }
 
 fn open_trace_file(path: &Path, max_bytes: u64) -> Option<std::fs::File> {
-    if std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_file() || meta.len() >= max_bytes)
-    {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return None;
     }
     let mut opts = std::fs::OpenOptions::new();
@@ -259,11 +257,7 @@ pub(super) fn graph_enrich_candidates(
 pub(super) fn extract_graph_entities(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut entities = Vec::new();
-    for m in ENTITY_RE
-        .as_ref()
-        .into_iter()
-        .flat_map(|re| re.find_iter(text))
-    {
+    for m in ENTITY_RE.find_iter(text) {
         let token = m.as_str().to_ascii_lowercase();
         if STOPWORDS.contains(&token.as_str()) {
             continue;

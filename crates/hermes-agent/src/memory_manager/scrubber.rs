@@ -4,8 +4,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-static FENCE_TAG_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)</?\s*memory-context\s*>").ok());
+static FENCE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)</?\s*memory-context\s*>").expect("memory-context fence regex is valid")
+});
 
 const MEMORY_CONTEXT_OPEN_TAG: &str = "<memory-context>";
 const MEMORY_CONTEXT_CLOSE_TAG: &str = "</memory-context>";
@@ -13,11 +14,8 @@ const MEMORY_CONTEXT_CLOSE_TAG: &str = "</memory-context>";
 /// Strip fence-escape sequences from provider output.
 pub fn sanitize_context(text: &str) -> String {
     let mut scrubber = StreamingContextScrubber::new();
-    let mut stripped = scrubber.feed(text) + &scrubber.flush();
-    if let Some(re) = FENCE_TAG_RE.as_ref() {
-        stripped = re.replace_all(&stripped, "").into_owned();
-    }
-    stripped
+    let stripped = scrubber.feed(text) + &scrubber.flush();
+    FENCE_TAG_RE.replace_all(&stripped, "").into_owned()
 }
 
 /// Stateful scrubber for streamed assistant deltas that may contain
@@ -159,7 +157,7 @@ pub fn build_memory_context_block(raw_context: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if FENCE_TAG_RE.as_ref().is_some_and(|re| re.is_match(trimmed)) {
+    if FENCE_TAG_RE.is_match(trimmed) {
         tracing::warn!("Memory provider returned pre-wrapped memory-context; stripping wrapper");
     }
     let clean = super::redact_memory_text(&sanitize_context(trimmed));

@@ -7,7 +7,7 @@ use regex::Regex;
 
 use super::SymbolInfo;
 
-type PatternTable = Vec<(&'static str, Option<Regex>)>;
+type PatternTable = Vec<(&'static str, Regex)>;
 
 const EXT_LANGUAGES: &[(&str, &str)] = &[
     ("rs", "rust"),
@@ -96,7 +96,7 @@ static GO_PATTERNS: LazyLock<PatternTable> = LazyLock::new(|| {
 fn compile_patterns(specs: &[(&'static str, &'static str)]) -> PatternTable {
     specs
         .iter()
-        .map(|(kind, pat)| (*kind, Regex::new(pat).ok()))
+        .map(|(kind, pat)| (*kind, Regex::new(pat).expect("symbol pattern is valid")))
         .collect()
 }
 
@@ -146,23 +146,17 @@ pub(super) fn extract_symbols(path: &Path, content: &str) -> Vec<SymbolInfo> {
 fn extract_with_patterns(
     line: &str,
     line_no: usize,
-    patterns: &[(&'static str, Option<Regex>)],
+    patterns: &[(&'static str, Regex)],
     out: &mut Vec<SymbolInfo>,
 ) {
     for (kind, re) in patterns {
-        capture_symbol(line, line_no, kind, re.as_ref(), out);
+        capture_symbol(line, line_no, kind, re, out);
     }
 }
 
-fn capture_symbol(
-    line: &str,
-    line_no: usize,
-    kind: &str,
-    re: Option<&Regex>,
-    out: &mut Vec<SymbolInfo>,
-) {
+fn capture_symbol(line: &str, line_no: usize, kind: &str, re: &Regex, out: &mut Vec<SymbolInfo>) {
     let Some(name) = re
-        .and_then(|rx| rx.captures(line))
+        .captures(line)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str())
     else {
@@ -191,16 +185,14 @@ pub(super) fn looks_like_identifier(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 pub(super) fn contains_identifier(line: &str, ident: &str) -> bool {
-    let bytes = line.as_bytes();
     line.match_indices(ident).any(|(start, _)| {
-        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
         let end = start + ident.len();
-        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        before_ok && after_ok
+        !line[..start].chars().next_back().is_some_and(is_ident_char)
+            && !line[end..].chars().next().is_some_and(is_ident_char)
     })
 }

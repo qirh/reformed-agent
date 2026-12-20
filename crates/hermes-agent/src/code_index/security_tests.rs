@@ -49,6 +49,21 @@ fn refresh_on_missing_workspace_returns_empty() {
 }
 
 #[test]
+fn refresh_after_workspace_removal_drops_indexed_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).expect("create repo");
+    fs::write(root.join("lib.rs"), "fn seeded() {}\n").expect("write lib.rs");
+    let mut index = CodeIndex::new(&root, CodeIndexConfig::default());
+    index.refresh_full();
+    assert_eq!(index.list_file_symbols(Path::new("lib.rs"), 4).len(), 1);
+
+    fs::remove_dir_all(&root).expect("remove repo");
+    assert_eq!(index.refresh_full(), IndexStats::default());
+    assert!(index.list_file_symbols(Path::new("lib.rs"), 4).is_empty());
+}
+
+#[test]
 fn read_bounded_utf8_rejects_toctou_growth_and_invalid_utf8() {
     assert_eq!(
         read_bounded_utf8(Cursor::new(b"fn ok() {}"), 10),
@@ -62,7 +77,7 @@ fn read_bounded_utf8_rejects_toctou_growth_and_invalid_utf8() {
 }
 
 #[test]
-fn find_references_ascii_boundary_scan_matches_exact_identifiers() {
+fn find_references_unicode_boundary_scan_matches_exact_identifiers() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let source = concat!(
         "run\n",
@@ -71,6 +86,9 @@ fn find_references_ascii_boundary_scan_matches_exact_identifiers() {
         "let run_2 = 3;\n",
         "call(run);\n",
         "let unicode_adj = \"庭\"; run();\n",
+        "let runé = 4;\n",
+        "érun();\n",
+        "“run”\n",
     );
     fs::write(tmp.path().join("scan.rs"), source).expect("write scan.rs");
 
@@ -82,7 +100,7 @@ fn find_references_ascii_boundary_scan_matches_exact_identifiers() {
         .into_iter()
         .map(|hit| hit.line)
         .collect();
-    assert_eq!(lines, vec![1, 5, 6]);
+    assert_eq!(lines, vec![1, 5, 6, 9]);
 }
 
 #[test]
