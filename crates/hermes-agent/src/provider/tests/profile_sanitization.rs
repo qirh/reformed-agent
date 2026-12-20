@@ -684,7 +684,9 @@ fn partial_reply_metadata_stays_local_without_renaming_a_tool() {
     named.name = Some("agent1".into());
     let messages = [partial, tool, named];
     for enabled in [false, true] {
-        let wire = GenericProvider::sanitize_messages_for_api(&messages, enabled, "gpt-4o", None, None);
+        let wire = GenericProvider::sanitize_messages_for_api(
+            &messages, enabled, "gpt-4o", None, None, None,
+        );
         assert!(wire[0].get("name").is_none());
         assert_eq!(wire[0]["content"], "unfinished");
         assert_eq!(wire[1]["name"], Message::PARTIAL_REPLY_NAME);
