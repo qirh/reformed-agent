@@ -34,6 +34,28 @@ type DiagnosticsMap = Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>;
 type DocVersionsMap = Arc<Mutex<HashMap<String, i32>>>;
 type SharedWriter = Arc<AsyncMutex<Pin<Box<dyn AsyncWrite + Send>>>>;
 
+struct PendingRequest<'a>(&'a PendingMap, i64);
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
+// An interrupted write may have sent a partial frame. Never reuse that stream.
+struct WritingFrame<'a>(Option<&'a RpcTransport>);
+
+impl Drop for WritingFrame<'_> {
+    fn drop(&mut self) {
+        if let Some(transport) = self.0 {
+            transport.stop_reader();
+        }
+    }
+}
+
 struct InboundState {
     reply_tx: mpsc::Sender<Vec<u8>>,
     pending: PendingMap,
@@ -157,19 +179,17 @@ impl RpcTransport {
         if self.is_dead() {
             return Err(LspError::Transport("LSP transport is closed".to_string()));
         }
+        let mut writing = WritingFrame(Some(self));
         match tokio::time::timeout_at(deadline, write_frame(&mut *guard, &body)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                self.dead.store(true, Ordering::SeqCst);
-                Err(LspError::Transport(format!("write LSP frame failed: {e}")))
+            Ok(Ok(())) => {
+                writing.0 = None;
+                Ok(())
             }
-            Err(_) => {
-                self.dead.store(true, Ordering::SeqCst);
-                Err(LspError::Timeout {
-                    method: method.to_string(),
-                    timeout,
-                })
-            }
+            Ok(Err(e)) => Err(LspError::Transport(format!("write LSP frame failed: {e}"))),
+            Err(_) => Err(LspError::Timeout {
+                method: method.to_string(),
+                timeout,
+            }),
         }
     }
 
@@ -208,24 +228,16 @@ impl RpcTransport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
+        let _pending = PendingRequest(&self.pending, id);
         let req = make_request(id, method, params);
-        if let Err(e) = self.send_value_until(&req, deadline, method, timeout).await {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            return Err(e);
-        }
+        self.send_value_until(&req, deadline, method, timeout)
+            .await?;
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(LspError::Transport(
                 "LSP server closed before replying".to_string(),
             )),
             Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
                 let cancel = make_notification("$/cancelRequest", json!({"id": id}));
                 if let Ok(bytes) = serde_json::to_vec(&cancel) {
                     let _ = self.reply_tx.try_send(bytes);
@@ -322,11 +334,14 @@ fn handle_publish_diagnostics(params: &Value, state: &InboundState) {
         .and_then(Value::as_i64)
         .is_some_and(|v| versions.get(uri).is_some_and(|cur| v < i64::from(*cur)));
     if !stale {
+        let Ok(diagnostics) = parse_diagnostics(&params["diagnostics"]) else {
+            return;
+        };
         state
             .diagnostics
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(uri.to_string(), parse_diagnostics(params));
+            .insert(uri.to_string(), diagnostics);
         drop(versions);
         state.diag_notify.notify_waiters();
     }
@@ -342,12 +357,13 @@ fn dispatch_inbound(value: &Value, state: &InboundState) -> bool {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&req_id)
                 {
-                    let outcome = match response.error {
-                        Some(err) => Err(LspError::Remote {
+                    let outcome = match (response.result, response.error) {
+                        (None, Some(err)) => Err(LspError::Remote {
                             code: err.code,
                             message: err.message,
                         }),
-                        None => Ok(response.result.unwrap_or(Value::Null)),
+                        (Some(result), None) if value.get("error").is_none() => Ok(result),
+                        _ => Err(LspError::Transport("malformed JSON-RPC response".into())),
                     };
                     let _ = tx.send(outcome);
                 }

@@ -434,6 +434,10 @@ async fn lsp_client_enforces_size_limit_frame_errors_and_child_shutdown() {
     small_cfg.max_document_bytes = 32;
     let (capped, srv) = connect_mock_with_cfg(small_cfg, MockServerOpts::default()).await;
     let big_err = capped.diagnostics("huge.rs").await.unwrap_err();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    assert!(
+        matches!(capped.diagnostics("folder").await, Err(LspError::Transport(message)) if message.contains("not a regular document"))
+    );
     assert!(big_err.to_string().contains("exceeds LSP document limit"));
     assert!(matches!(
         capped.diagnostics("missing.rs").await,

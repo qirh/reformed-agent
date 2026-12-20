@@ -89,14 +89,15 @@ async fn connect_flag_client(
     (client, s2c_w, fail)
 }
 
-async fn wait_cached(client: &LspClient, uri: &str) {
-    for _ in 0..40 {
-        if client.transport_cached_diagnostics(uri).is_some() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("expected diagnostics for {uri} after rollback");
+fn assert_rollback(client: &LspClient, uri: &str, expected: Option<i32>) {
+    // A partial write closes the reader, so inspect the version directly.
+    let transport = client.test_transport();
+    assert!(transport.is_dead());
+    assert!(transport.tasks.lock().unwrap().is_empty());
+    assert_eq!(
+        transport.doc_versions.lock().unwrap().get(uri).copied(),
+        expected
+    );
 }
 
 #[tokio::test]
@@ -105,26 +106,21 @@ async fn sync_notify_failure_rolls_back_did_open_and_did_change_versions() {
     let file = dir.path().join("rb.rs");
     std::fs::write(&file, "fn v1() {}\n").expect("write");
 
-    let (client_open, s2c_open, fail_open) = connect_flag_client(dir.path()).await;
+    let (client_open, _s2c_open, fail_open) = connect_flag_client(dir.path()).await;
     let uri = client_open.policy().path_to_uri(&file).expect("uri");
     fail_open.store(true, Ordering::SeqCst);
     assert!(matches!(
         client_open.hover(&uri, 0, 0).await,
         Err(LspError::Transport(_))
     ));
+    assert_rollback(&client_open, &uri, None);
+
+    let (client_chg, s2c_chg, fail_chg) = connect_flag_client(dir.path()).await;
     let missing_uri = make_notification(
         "textDocument/publishDiagnostics",
         json!({"diagnostics": []}),
     );
-    send_val(&s2c_open, &missing_uri).await;
-    let diag_v0 = make_notification(
-        "textDocument/publishDiagnostics",
-        json!({"uri": uri, "version": 0, "diagnostics": []}),
-    );
-    send_val(&s2c_open, &diag_v0).await;
-    wait_cached(&client_open, &uri).await;
-
-    let (client_chg, s2c_chg, fail_chg) = connect_flag_client(dir.path()).await;
+    send_val(&s2c_chg, &missing_uri).await;
     client_chg.hover(&uri, 0, 0).await.expect("open v1");
     std::fs::write(&file, "fn v2() {}\n").expect("write v2");
     fail_chg.store(true, Ordering::SeqCst);
@@ -132,12 +128,7 @@ async fn sync_notify_failure_rolls_back_did_open_and_did_change_versions() {
         client_chg.hover(&uri, 0, 0).await,
         Err(LspError::Transport(_))
     ));
-    let diag_v1 = make_notification(
-        "textDocument/publishDiagnostics",
-        json!({"uri": uri, "version": 1, "diagnostics": []}),
-    );
-    send_val(&s2c_chg, &diag_v1).await;
-    wait_cached(&client_chg, &uri).await;
+    assert_rollback(&client_chg, &uri, Some(1));
 }
 
 #[tokio::test]

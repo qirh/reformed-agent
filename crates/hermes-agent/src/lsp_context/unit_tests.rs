@@ -223,6 +223,9 @@ fn protocol_parsers_handle_locations_hover_and_diagnostics() {
     assert!(parse_hover(&json!({"contents": {"kind": "plaintext", "value": "  "}})).is_none());
     assert!(parse_hover(&Value::Null).is_none());
 
+    assert!(parse_diagnostics(&Value::Null).is_err());
+    assert!(parse_diagnostics(&json!([{}])).is_err());
+    assert!(parse_diagnostics(&json!([])).unwrap().is_empty());
     let diags = parse_diagnostics(&json!({
         "items": [
             {"range": range, "severity": 1, "code": "E0308", "source": "rustc", "message": "mismatch"},
@@ -231,7 +234,7 @@ fn protocol_parsers_handle_locations_hover_and_diagnostics() {
             {"range": range, "severity": 4, "message": "hint"},
             {"range": range, "code": true, "message": "other"},
         ]
-    }));
+    })["items"]).unwrap();
     let labels: Vec<&str> = diags.iter().map(Diagnostic::severity_label).collect();
     assert_eq!(labels, ["error", "warning", "info", "hint", "diagnostic"]);
     assert_eq!(diags[0].code.as_deref(), Some("E0308"));

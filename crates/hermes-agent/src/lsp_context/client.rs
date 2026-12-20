@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::protocol::{
@@ -107,8 +107,8 @@ impl LspClient {
     }
 
     #[cfg(test)]
-    pub(super) fn transport_cached_diagnostics(&self, uri: &str) -> Option<Vec<Diagnostic>> {
-        self.transport.cached_diagnostics(uri)
+    pub(super) fn test_transport(&self) -> &RpcTransport {
+        &self.transport
     }
 
     /// Workspace URI confinement policy enforced by this client.
@@ -207,6 +207,12 @@ impl LspClient {
         let meta = tokio::fs::metadata(path)
             .await
             .map_err(|e| LspError::Transport(format!("failed to stat {}: {e}", path.display())))?;
+        if !meta.is_file() {
+            return Err(LspError::Transport(format!(
+                "not a regular document: {}",
+                path.display()
+            )));
+        }
         if meta.len() > self.config.max_document_bytes {
             return Err(LspError::Transport(format!(
                 "file {} ({} bytes) exceeds LSP document limit ({} bytes)",
@@ -215,9 +221,19 @@ impl LspClient {
                 self.config.max_document_bytes
             )));
         }
-        let text = tokio::fs::read_to_string(path)
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| LspError::Transport(format!("failed to open {}: {e}", path.display())))?;
+        let mut text = String::new();
+        file.take(self.config.max_document_bytes.saturating_add(1))
+            .read_to_string(&mut text)
             .await
             .map_err(|e| LspError::Transport(format!("failed to read {}: {e}", path.display())))?;
+        if text.len() as u64 > self.config.max_document_bytes {
+            return Err(LspError::Transport(
+                "file grew beyond LSP document limit".into(),
+            ));
+        }
         self.sync_text(path, uri, text).await
     }
 
@@ -241,7 +257,7 @@ impl LspClient {
                     self.config.request_timeout,
                 )
                 .await?;
-            return Ok(parse_diagnostics(&res));
+            return parse_diagnostics(&res["items"]);
         }
         if let Some(cached) = self.transport.cached_diagnostics(&uri) {
             return Ok(cached);
@@ -260,7 +276,16 @@ impl LspClient {
                 }
             }
         }
-        Ok(self.transport.cached_diagnostics(&uri).unwrap_or_default())
+        self.transport.cached_diagnostics(&uri).ok_or_else(|| {
+            if self.transport.is_dead() {
+                LspError::Transport("server closed before publishing diagnostics".into())
+            } else {
+                LspError::Timeout {
+                    method: "textDocument/publishDiagnostics".into(),
+                    timeout: self.config.diagnostics_wait,
+                }
+            }
+        })
     }
 
     /// Query `textDocument/definition` and keep only locations inside the workspace root.

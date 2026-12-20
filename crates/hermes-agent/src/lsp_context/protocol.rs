@@ -277,13 +277,15 @@ fn parse_one_diagnostic(value: &Value) -> Option<Diagnostic> {
     })
 }
 
-/// Parse diagnostics from either a `diagnostics` array or a pull-diagnostics report.
-pub fn parse_diagnostics(value: &Value) -> Vec<Diagnostic> {
-    let items = value
+/// A missing or malformed array is not a clean diagnostics report.
+pub fn parse_diagnostics(value: &Value) -> Result<Vec<Diagnostic>, LspError> {
+    value
         .as_array()
-        .or_else(|| value.get("diagnostics").and_then(Value::as_array))
-        .or_else(|| value.get("items").and_then(Value::as_array));
-    items
-        .map(|arr| arr.iter().filter_map(parse_one_diagnostic).collect())
-        .unwrap_or_default()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(parse_one_diagnostic)
+                .collect::<Option<_>>()
+        })
+        .ok_or_else(|| LspError::Transport("invalid diagnostics array".into()))
 }

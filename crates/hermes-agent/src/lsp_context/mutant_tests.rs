@@ -16,7 +16,7 @@ use super::super::framing::{
 };
 use super::super::protocol::{
     make_notification, make_response_ok, parse_diagnostics, parse_hover, parse_locations,
-    Diagnostic, Position, Range, METHOD_NOT_FOUND,
+    Diagnostic, LspError, Position, Range, METHOD_NOT_FOUND,
 };
 use super::super::tool::{build_lsp_context_note_with_client, format_lsp_diagnostics_section};
 use super::super::transport::{
@@ -255,7 +255,7 @@ async fn transport_drop_stop_notify_and_child_stderr_mutants() {
     );
     let link = json!({"targetUri": "file:///a.rs", "targetRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}});
     assert_eq!(parse_locations(&link).len(), 1);
-    assert_eq!(parse_diagnostics(&json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "m"}])).len(), 1);
+    assert_eq!(parse_diagnostics(&json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "m"}])).unwrap().len(), 1);
 
     // uri_to_path rejects query-only and fragment-only file URIs independently (kills || -> && at uri.rs:163).
     let policy = WorkspaceUriPolicy::new(dir.path()).unwrap();
@@ -338,7 +338,10 @@ async fn client_init_caps_version_zero_wait_exact_size_and_context_toggles() {
     .expect("init");
 
     assert_eq!(client.stderr_lines(), vec!["client-stderr".to_string()]);
-    assert!(client.diagnostics("exact.rs").await.unwrap().is_empty());
+    assert!(matches!(
+        client.diagnostics("exact.rs").await,
+        Err(LspError::Timeout { .. })
+    ));
     client
         .notify_change("exact.rs", "fn exact_sym_v2() {}\n")
         .await

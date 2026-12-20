@@ -56,6 +56,50 @@ async fn send_val<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
 }
 
 #[tokio::test]
+async fn cancelling_partial_write_closes_stream_and_removes_request() {
+    let (_server, reader) = tokio::io::duplex(32);
+    let (mut sink, writer) = tokio::io::duplex(1);
+    let transport = RpcTransport::start(reader, writer);
+    {
+        let request = transport.request("partial", Value::Null, Duration::from_secs(1));
+        tokio::pin!(request);
+        let mut byte = [0];
+        tokio::select! {
+            result = &mut request => panic!("unexpected result: {result:?}"),
+            read = tokio::io::AsyncReadExt::read_exact(&mut sink, &mut byte) => { read.unwrap(); }
+        }
+    }
+    assert!(transport.is_dead());
+    assert!(transport.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_replies_are_not_null_successes() {
+    for reply in [
+        json!({"id":1}),
+        json!({"id":1,"error":{"message":"failed"}}),
+        json!({"id":1,"error":null,"result":null}),
+        json!({"id":1,"error":{"code":-1,"message":"failed"},"result":null}),
+    ] {
+        let (mut server, reader) = tokio::io::duplex(4096);
+        let (mut sink, writer) = tokio::io::duplex(4096);
+        let transport = RpcTransport::start(reader, writer);
+        let (result, ()) = tokio::join!(
+            transport.request("initialize", Value::Null, Duration::from_secs(1)),
+            async {
+                tokio::io::AsyncReadExt::read_exact(&mut sink, &mut [0])
+                    .await
+                    .unwrap();
+                send_val(&mut server, &reply).await;
+            }
+        );
+        assert!(
+            matches!(result, Err(LspError::Transport(message)) if message.contains("malformed"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn stalled_write_and_timeout_cancel_never_hang() {
     let (_s2c_w, s2c_r) = tokio::io::duplex(4096);
     let (_c2s_r, c2s_w) = tokio::io::duplex(16);
