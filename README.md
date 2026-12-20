@@ -10,7 +10,7 @@
 <div align="center">
 
 [![CI](https://github.com/yungSNAT/reformed-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yungSNAT/reformed-agent/actions/workflows/ci.yml?query=branch%3Amain) [![Codecov](https://codecov.io/gh/yungSNAT/reformed-agent/branch/main/graph/badge.svg)](https://app.codecov.io/gh/yungSNAT/reformed-agent/tree/main) [![Mutation score (cron notifications)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FyungSNAT%2Freformed-agent%2Fmain%2F.github%2Fmutation-score%2Fbadge.json)](.github/mutation-score/report.md) [![Audit](https://github.com/yungSNAT/reformed-agent/actions/workflows/audit.yml/badge.svg?branch=main)](https://github.com/yungSNAT/reformed-agent/actions/workflows/audit.yml?query=branch%3Amain) [![SonarCloud](https://sonarcloud.io/api/project_badges/measure?project=yungSNAT_reformed-agent&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=yungSNAT_reformed-agent)<br> [![VirusTotal lookup](.github/assets/badges/virustotal.svg)](https://www.virustotal.com/gui/home/search)
-[![rust: 1.100.1](.github/assets/badges/rust.svg)](docs/releases/v0.25.0.md#rust-11001) [![licence: MIT](.github/assets/badges/licence.svg)](#licence)
+[![rust: 1.99.1](.github/assets/badges/rust.svg)](./rust-toolchain.toml) [![licence: MIT](.github/assets/badges/licence.svg)](#licence)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/reformed-agent/)
 
 [![CodeQL](https://github.com/yungSNAT/reformed-agent/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/yungSNAT/reformed-agent/actions/workflows/github-code-scanning/codeql) [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/yungSNAT/reformed-agent?label=Scorecard&labelColor=000000&style=flat)](https://scorecard.dev/viewer/?uri=github.com/yungSNAT/reformed-agent) [![Glama MCP server](https://glama.ai/mcp/servers/yungSNAT/reformed-agent/badges/score.svg)](https://glama.ai/mcp/servers/yungSNAT/reformed-agent)
@@ -52,10 +52,10 @@ brew install local/reformed/reformed-agent
 
 The repository copy of the formula is [`packaging/homebrew/reformed-agent.rb`](./packaging/homebrew/reformed-agent.rb).
 
-Debian, Ubuntu, Fedora and Rocky Linux (`x86_64`, `aarch64`): from the first release after
-v0.22.0, each release also carries a `.deb` and an `.rpm` per architecture, such as
-`reformed-agent-linux-x86_64.deb` and `reformed-agent-linux-aarch64.rpm`. They are not in v0.22.0. Each is listed in
-`SHA256SUMS` and signed and attested like the archives. Each installs `reformed` to
+Debian, Ubuntu, Fedora and Rocky Linux packages are available for `x86_64` and `aarch64`.
+Current releases include a `.deb` and an `.rpm` for each architecture, such as
+`reformed-agent-linux-x86_64.deb` and `reformed-agent-linux-aarch64.rpm`.
+The packages are listed in `SHA256SUMS`, signed and attested like the archives. Each installs `reformed` to
 `/usr/bin` and puts the licence files in `/usr/share/doc/reformed-agent`. Install with your system package manager (with administrator privileges):
 
 ```bash
@@ -82,10 +82,10 @@ archive's own `<archive>.sigstore.json` bundle with `cosign verify-blob --bundle
 `HERMES_REQUIRE_SIGNATURE=true` to refuse any install that cannot be verified that way.
 `install.sh` refuses a cosign older than 3.1.3 (2.6.5 on the 2 line), which can accept a
 forged signature bundle.
-Both installers and the default Cargo build expose `reformed`. Until the first
-release with the new names, the installers and the Homebrew commands above
-install the v0.22.0 binary under the name `reformed`; it keeps v0.22.0's home
-`~/.hermes-agent-ultra` and welcome screen. For a source-built compatibility wrapper, select the `legacy-cli` feature and the `hermes` target explicitly.
+
+The installers, Homebrew and the default Cargo build provide `reformed`.
+The default home directory is `~/.reformed-agent`. To build the compatibility
+wrapper from source, select the `legacy-cli` feature and the `hermes` target explicitly.
 
 To update an installed binary in place on Linux or macOS, run `reformed update --apply`.
 It installs only releases of `yungSNAT/reformed-agent` signed by that repository's release
@@ -103,13 +103,12 @@ update running at the same time, Homebrew, Nix, cargo and system-package install
 Windows; use the installers or the package manager for those. `reformed update` alone
 only reports whether a newer release exists, and names the repository it checked.
 
-Each release archive also carries a build provenance attestation. To confirm that this
-repository's release workflow built a downloaded archive, run the command below with that
-archive's name. v0.22.0's Linux archive is `hermes-linux-x86_64.tar.gz`; from the first
-release with the new names it is `reformed-agent-linux-x86_64.tar.gz`:
+To verify the build provenance of a current release archive, run this command
+with the name of your download. It checks both the repository and the release
+workflow that signed the attestation.
 
 ```bash
-gh attestation verify hermes-linux-x86_64.tar.gz --repo yungSNAT/reformed-agent
+gh attestation verify reformed-agent-linux-x86_64.tar.gz --repo yungSNAT/reformed-agent --signer-workflow yungSNAT/reformed-agent/.github/workflows/release.yml
 ```
 
 ### Container image
@@ -552,7 +551,7 @@ What Reformed has against [OpenClaw v2026.11.4](https://github.com/openclaw/open
 - **Command and home.** Run `reformed`. Its default home is `~/.reformed-agent`.
 - **Parity:** the [parity dashboard](./docs/parity/PARITY_DASHBOARD.md) reports the latest checked comparison against the [pinned upstream revision](./docs/parity/upstream-reference.txt). See the [slash-command divergences](./docs/parity/slash-command-divergence.json) for missing commands, the [intentional divergence rules](./docs/parity/intentional-divergence.json) for omitted files, the [shared-file backlog](./docs/parity/shared-diff-backlog.md) for deferred reviews and the [test coverage audit](./docs/parity/test-coverage-audit.md) for missing or outdated evidence. The [global parity proof](./docs/parity/global-parity-proof.md) records the release gate result and the checks that determine it.
 - **Drift:** upstream has moved since the pin. The daily [Parity Audit](https://github.com/yungSNAT/reformed-agent/actions/workflows/parity-audit.yml) run reports the current gap against upstream `main` in its job summary.
-- **Windows:** hosted CI only cross-builds for Windows. The tests of `hermes-config`, `hermes-cron`, `hermes-environments` and `hermes-tools` pass in a local Windows run (`cargo test -p hermes-config -p hermes-cron -p hermes-environments -p hermes-tools`); the other crates' tests have not been run on Windows. Local shell commands and cron scripts need a POSIX `sh` from Git for Windows or MSYS2 on PATH. They run without shell init files.
+- **Windows CI** runs CLI integration tests and tests for selected crates on `windows-latest`. The [Windows job](./.github/workflows/ci-ready.yml) lists the crates. It skips the test commands when a ready pull request has no Rust changes. Local shell commands and cron scripts need a POSIX `sh` from Git for Windows or MSYS2 on `PATH`. They run without shell init files.
 - **Code analysis:** the [SonarCloud](https://sonarcloud.io/project/overview?id=yungSNAT_reformed-agent) ratings cover the Rust crates in `crates/` and the other files outside the excluded paths. Content inherited from the Rust port (`scripts/`, `skills/`, `optional-skills/`, `ui-tui/`, `plugins/`, `tests/` and `website/`) and the vendored crates in `third_party/` are excluded from analysis; [`.sonarcloud.properties`](./.sonarcloud.properties) lists each path and why.
 
 ## Footprint
