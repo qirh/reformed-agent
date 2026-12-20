@@ -82,6 +82,47 @@ fn pass_env_and_cwd_are_runtime_only_and_compared() {
 }
 
 #[tokio::test]
+async fn cancelled_calls_keep_the_charge_only_after_dispatch() {
+    let budget = Arc::new(SpendBudget::new(
+        HashMap::from([("render".to_string(), 20.0)]),
+        20.0,
+        "credits",
+    ));
+    let mut config = McpServerConfig::stdio("fake", vec![]);
+    config.spend_budget = Some(Arc::clone(&budget));
+    let mut client = McpClient::new(config);
+    assert!(client.call_tool("render", json!({})).await.is_err());
+    assert_eq!(budget.spent(), 0.0);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let transport = || {
+        FakeTransport::new_with_sent(vec![], Arc::new(AtomicBool::new(false)), Arc::clone(&sent))
+    };
+    let mut broken = transport();
+    broken.broken_pipe = true;
+    client.transport = Some(Box::new(broken));
+    assert!(client.call_tool("render", json!({})).await.is_err());
+    assert_eq!(budget.spent(), 0.0);
+    let mut slow = transport();
+    slow.page_delay = Duration::from_secs(60);
+    client.transport = Some(Box::new(slow));
+    // Poll the call through send, then drop it while the response is pending.
+    tokio::select! {
+        biased;
+        result = client.call_tool("render", json!({})) => panic!("unexpected reply: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(budget.spent(), 20.0);
+    assert!(client
+        .call_tool("render", json!({}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("spend limit"));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn spend_budget_refuses_at_the_tool_boundary_and_counts_every_sent_call() {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let transport = FakeTransport::new_with_sent(
@@ -158,6 +199,11 @@ async fn spend_budget_refuses_at_the_tool_boundary_and_counts_every_sent_call() 
         text.contains("it costs 20 credits and 40 credits is already spent, which would pass the spend limit of 50 credits"),
         "{text}"
     );
+    let direct = manager
+        .call_tool("renders", "render", json!({}))
+        .await
+        .unwrap_err();
+    assert!(direct.to_string().contains("spend limit"), "{direct}");
     assert_eq!(budget.spent(), 40.0);
     assert_eq!(calls(), 2);
 }

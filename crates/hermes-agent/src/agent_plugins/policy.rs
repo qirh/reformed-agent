@@ -11,6 +11,75 @@ use serde_json::{Map, Value};
 
 use super::Diagnostic;
 
+// The policy API exposes f64. Compare each amount with its original JSON
+// literal before a rounded cost or an underflowed limit can reach a grant.
+pub(super) fn check_spend_literals(text: &str) -> Result<(), String> {
+    use serde_json::value::RawValue;
+
+    fn fields(text: &str) -> Result<BTreeMap<String, &RawValue>, String> {
+        // Structural errors get the usual policy diagnostics below.
+        if !text.trim_start().starts_with('{') {
+            return Ok(BTreeMap::new());
+        }
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    }
+
+    fn amount(raw: &RawValue) -> Result<(), String> {
+        let text = raw.get();
+        if text.starts_with('[') {
+            let range: Vec<&RawValue> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            for item in range {
+                amount(item)?;
+            }
+        } else if let Ok(Value::Number(number)) = serde_json::from_str(text) {
+            let rounded = number.as_f64().map(|v| v.to_string());
+            let exact = decimal(text);
+            if exact.is_none() || exact != rounded.as_deref().and_then(decimal) {
+                return Err("plugin.json spend amount loses decimal precision".into());
+            }
+        }
+        Ok(())
+    }
+
+    let mut current = text;
+    for key in ["extensions", HERMES_EXTENSION, "servers"] {
+        let Some(value) = fields(current)?.remove(key) else {
+            return Ok(());
+        };
+        current = value.get();
+    }
+    for server in fields(current)?.values() {
+        let declaration = fields(server.get())?;
+        if let Some(limit) = declaration.get("spend_limit") {
+            amount(limit)?;
+        }
+        if let Some(costs) = declaration.get("costs") {
+            for cost in fields(costs.get())?.values() {
+                let credits = fields(cost.get())?.remove("credits").unwrap_or(cost);
+                amount(credits)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A JSON number as significant digits and a power of ten.
+fn decimal(text: &str) -> Option<(String, i32)> {
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let mut exponent = exponent.parse::<i32>().ok()?;
+    if let Some((_, fraction)) = mantissa.split_once('.') {
+        exponent = exponent.checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    }
+    let digits = mantissa.trim_start_matches('-').replace('.', "");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((String::new(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let zeros = i32::try_from(digits.len() - significant.len()).ok()?;
+    Some((significant.to_string(), exponent.checked_add(zeros)?))
+}
+
 pub(super) const HERMES_EXTENSION: &str = "com.nousresearch.hermes";
 const DECLARATION_KEYS: [&str; 8] = [
     "app",

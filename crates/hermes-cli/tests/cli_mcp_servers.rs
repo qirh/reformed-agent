@@ -222,6 +222,24 @@ fn package_server_starts_only_once_trusted() {
     assert!(!marker.exists(), "the untrusted package server started");
     assert!(!refused.contains(FIXTURE_REPLY), "{refused}");
 
+    // A pipe cannot approve a grant, even when its input says yes.
+    let review = assert_cmd::Command::cargo_bin("reformed")
+        .expect("reformed binary")
+        .env("HERMES_HOME", home.path())
+        .args(["plugins", "trust", "fixture-pkg", "pkgfixture"])
+        .write_stdin("yes\n")
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("trust preview");
+    let preview = String::from_utf8_lossy(&review.stdout);
+    assert!(
+        preview.contains(SERVE_FLAG) && preview.contains(PACKAGE_COMMIT),
+        "{preview}"
+    );
+    assert!(!review.status.success());
+    assert!(!hermes_agent::agent_plugins::trust::trust_path(home.path()).exists());
+    assert!(!marker.exists());
+
     hermes_agent::agent_plugins::trust::grant(
         home.path(),
         "fixture-pkg",

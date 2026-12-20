@@ -97,8 +97,20 @@ pub fn lock_state(home: &Path) -> Result<std::fs::File, String> {
 
 /// Trust `server` of `plugin` at `commit`, in place of any earlier grant for it.
 pub fn grant(hermes_home: &Path, plugin: &str, server: &str, commit: &str) -> Result<(), String> {
+    grant_if(hermes_home, plugin, server, commit, |_| Ok(()))
+}
+
+/// Check the reviewed grant and package under the same lock as the update.
+pub fn grant_if(
+    hermes_home: &Path,
+    plugin: &str,
+    server: &str,
+    commit: &str,
+    validate: impl FnOnce(&[Grant]) -> Result<(), String>,
+) -> Result<(), String> {
     let _lock = lock_state(hermes_home)?;
     let mut grants = load_grants(hermes_home)?;
+    validate(&grants)?;
     grants.retain(|g| !(g.plugin == plugin && g.server == server));
     grants.push(Grant {
         plugin: plugin.into(),

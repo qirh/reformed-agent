@@ -84,7 +84,7 @@ fn trusted_package_servers_become_mcp_configs_with_their_policy() {
     let budget = stdio.spend_budget.as_ref().unwrap();
     assert_eq!(budget.check("renders", "draw").unwrap(), 20.0);
     assert_eq!(budget.check("renders", "animate").unwrap(), 20.0);
-    budget.add(20.0);
+    budget.add(20.0).unwrap();
     assert!(budget.check("renders", "draw").is_err());
     let (name, http) = &configs[1];
     assert_eq!(name, "web");
@@ -284,12 +284,17 @@ fn list_rows_show_user_packages_as_portable_packages() {
 }
 
 fn trust(home: &Path, grant: bool, plugin: &str, server: &str) -> Result<Vec<String>, String> {
-    package_trust_lines(home, grant, Some(plugin.into()), Some(server.into())).map_err(
-        |e| match e {
-            hermes_core::AgentError::Config(why) => why,
-            other => panic!("{other:?}"),
-        },
+    package_trust_lines(
+        home,
+        grant,
+        Some(plugin.into()),
+        Some(server.into()),
+        |_| true,
     )
+    .map_err(|e| match e {
+        hermes_core::AgentError::Config(why) => why,
+        other => panic!("{other:?}"),
+    })
 }
 
 #[test]
@@ -297,13 +302,13 @@ fn trust_refuses_what_cannot_be_tied_to_a_reviewed_commit() {
     let home = TempDir::new().unwrap();
     let h = home.path();
     assert_eq!(
-        package_trust_lines(h, true, Some("demo".into()), None)
+        package_trust_lines(h, true, Some("demo".into()), None, |_| panic!())
             .unwrap_err()
             .to_string(),
         "Configuration error: Usage: reformed plugins trust <plugin> <server>"
     );
     assert_eq!(
-        package_trust_lines(h, false, None, None)
+        package_trust_lines(h, false, None, None, |_| panic!())
             .unwrap_err()
             .to_string(),
         "Configuration error: Usage: reformed plugins untrust <plugin> <server>"
@@ -343,6 +348,54 @@ fn trust_refuses_what_cannot_be_tied_to_a_reviewed_commit() {
 }
 
 #[test]
+fn confirming_after_a_revocation_preserves_the_newer_decision() {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    let root = install(h, "demo", renders(), Some(renders_servers()));
+    record(h, &root, Some(COMMIT));
+    trust(h, true, "demo", "renders").unwrap();
+    let err = package_trust_lines(h, true, Some("demo".into()), Some("renders".into()), |_| {
+        trust(h, false, "demo", "renders").unwrap();
+        trust(h, true, "demo", "web").unwrap();
+        true
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("Trust changed during review"));
+    let grants = package_trust_store::load_grants(h).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].server, "web");
+}
+
+#[test]
+fn consent_sees_the_command_before_any_grant_and_rejects_changes() {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    let root = install(h, "demo", renders(), Some(renders_servers()));
+    record(h, &root, Some(COMMIT));
+    for changed in [false, true] {
+        let result = package_trust_lines(
+            h,
+            true,
+            Some("demo".into()),
+            Some("renders".into()),
+            |review| {
+                assert!(!h.join("plugin-trust.json").exists());
+                assert!(review.iter().any(|line| line.contains("npx -y renderer")));
+                assert!(review.iter().any(|line| line.contains(COMMIT)));
+                if changed {
+                    fs::write(root.join("mcp.json"), "{}").unwrap();
+                }
+                changed
+            },
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Trust unchanged"), "{error}");
+        assert_eq!(error.contains("changed during review"), changed);
+        assert!(!h.join("plugin-trust.json").exists());
+    }
+}
+
+#[test]
 fn trust_shows_what_it_grants_and_untrust_removes_it() {
     let home = TempDir::new().unwrap();
     let h = home.path();
@@ -364,7 +417,8 @@ fn trust_shows_what_it_grants_and_untrust_removes_it() {
     assert!(lines
         .iter()
         .any(|line| line.contains("`npx` can download code")));
-    assert_eq!(lines[lines.len() - 2], APPROVAL);
+    assert_eq!(lines[lines.len() - 3], APPROVAL);
+    assert_eq!(lines[lines.len() - 2], format!("    commit: {COMMIT}"));
     assert_eq!(
         lines[lines.len() - 1],
         "Trusted at commit abcdefabcdef: it starts from the next session. An update to the plugin drops this grant; `reformed plugins untrust demo renders` removes it. Edits made after a session starts take effect only in a new session and are not checked until then."

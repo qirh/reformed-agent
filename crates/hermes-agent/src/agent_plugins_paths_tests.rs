@@ -66,6 +66,57 @@ fn server_names_are_trimmed_and_a_blank_one_is_refused() {
 }
 
 #[test]
+fn manifest_amounts_must_survive_conversion_without_rounding() {
+    let f = fixture(
+        manifest(json!({})),
+        Some(mcp(json!({"srv": stdio("node")}))),
+    );
+    let source = manifest(json!({"extensions": {"com.nousresearch.hermes": {
+        "servers": {"srv":{"spend_limit":9007199254740992_u64,
+            "costs":{"render":{"credits":[0, "AMOUNT"]}}}}
+    }}}))
+    .to_string();
+    for token in [
+        "9007199254740993",
+        "0.10000000000000001",
+        "1e-400",
+        "1.00e-1",
+    ] {
+        fs::write(
+            f.root.join("plugin.json"),
+            source.replace("\"AMOUNT\"", token),
+        )
+        .unwrap();
+        let result = load(&f.root, &f.data);
+        if token == "1.00e-1" {
+            assert_eq!(result.unwrap().servers[0].policy.costs["render"].high, 0.1);
+        } else {
+            assert!(result.unwrap_err().contains("decimal precision"), "{token}");
+        }
+    }
+}
+
+#[test]
+fn parsed_commands_use_the_fingerprinted_buffer_even_if_the_file_is_replaced() {
+    let f = fixture(
+        manifest(json!({})),
+        Some(mcp(json!({"srv": stdio("node")}))),
+    );
+    let expected = fingerprint(&f.root).unwrap();
+    let mut parsed = None;
+    let captured = fingerprint_with(&f.root, |name, bytes| {
+        if name == "mcp.json" {
+            fs::write(f.root.join(name), "{}").unwrap();
+            parsed = Some(read_json(bytes, name));
+        }
+    })
+    .unwrap();
+    assert_eq!(expected, captured);
+    assert_ne!(captured, fingerprint(&f.root).unwrap());
+    assert_eq!(read_mcp(parsed, &mut Vec::new())["srv"]["command"], "node");
+}
+
+#[test]
 fn the_fingerprint_is_the_folder_as_it_was_read() {
     let f = fixture(
         manifest(json!({})),

@@ -14,6 +14,14 @@ pub(crate) const LITTER: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 /// tree, the folder itself included, is an error: what it leads to would not
 /// be in the fingerprint. See the plugin docs for the exact algorithm.
 pub fn fingerprint(plugin_dir: &Path) -> io::Result<String> {
+    fingerprint_with(plugin_dir, |_, _| {})
+}
+
+/// Inspect each regular file from the same buffer used for the fingerprint.
+pub(crate) fn fingerprint_with(
+    plugin_dir: &Path,
+    mut inspect: impl FnMut(&str, Option<&[u8]>),
+) -> io::Result<String> {
     if is_link(&std::fs::symlink_metadata(plugin_dir)?) {
         return Err(linked(&format!("{:?}", plugin_dir.to_string_lossy())));
     }
@@ -27,9 +35,13 @@ pub fn fingerprint(plugin_dir: &Path) -> io::Result<String> {
         hash.update([tag]);
         put(&mut hash, relative.as_bytes());
         match tag {
-            b'F' => put(&mut hash, &normalise(std::fs::read(&path)?)),
+            b'F' => {
+                let bytes = std::fs::read(&path)?;
+                inspect(&relative, Some(&bytes));
+                put(&mut hash, &normalise(bytes));
+            }
             b'H' => put(&mut hash, head_commit(&path).as_bytes()),
-            _ => {}
+            _ => inspect(&relative, None),
         }
     }
     Ok(hex::encode(hash.finalize()))

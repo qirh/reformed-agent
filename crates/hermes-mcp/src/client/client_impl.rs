@@ -201,7 +201,7 @@ impl McpClient {
     /// content items are joined into a single string value; other content
     /// types are returned as raw JSON.
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, McpError> {
-        self.call_tool_tracking_send(name, arguments)
+        self.call_tool_tracking_send("MCP", name, arguments)
             .await
             .map_err(|(err, _)| err)
     }
@@ -210,6 +210,7 @@ impl McpClient {
     /// reached the server, so a caller resends only a call that cannot have run.
     async fn call_tool_tracking_send(
         &mut self,
+        server: &str,
         name: &str,
         arguments: Value,
     ) -> Result<Value, (McpError, bool)> {
@@ -222,6 +223,14 @@ impl McpClient {
         });
 
         let timeout = mcp_call_timeout_for(self.config.timeout);
+        self.transport_mut().map_err(|err| (err, false))?;
+        // Reserve before the first send can yield. Dropping a pending future
+        // cannot tell us whether the server has already acted.
+        let budget = self.config.spend_budget.as_deref();
+        let cost = budget
+            .map(|b| b.reserve(server, name))
+            .transpose()
+            .map_err(|err| (McpError::Config(err.to_string()), false))?;
         let started = Instant::now();
         let result = if self.uses_modern_protocol() {
             self.send_modern_request("tools/call", params, timeout)
@@ -229,6 +238,13 @@ impl McpClient {
                 .map_err(|err| (err, true))?
         } else {
             match tokio::time::timeout(timeout, self.send_legacy_tool_call(params)).await {
+                Ok(Err((err, false))) => {
+                    // A failed legacy pipe write is known unsent and may be retried.
+                    if let (Some(budget), Some(cost)) = (&self.config.spend_budget, cost) {
+                        budget.refund_unsent(cost);
+                    }
+                    return Err((err, false));
+                }
                 Ok(res) => res?,
                 Err(_) => {
                     let elapsed = started.elapsed().as_secs_f64();
@@ -1400,7 +1416,6 @@ struct RegisteredMcpToolHandler {
     available: Arc<AtomicBool>,
     untrusted: bool,
     approval_gate: Option<crate::boundary::McpApprovalGate>,
-    spend_budget: Option<Arc<crate::boundary::SpendBudget>>,
 }
 
 #[async_trait::async_trait]
@@ -1432,24 +1447,15 @@ impl ToolHandler for RegisteredMcpToolHandler {
         )?;
 
         let mut client = self.client.lock().await;
-        // Checked under the client's lock, so calls to this server are
-        // counted one at a time.
-        let cost = match &self.spend_budget {
-            Some(budget) => budget.check(&self.server_name, &self.original_tool_name)?,
-            None => 0.0,
-        };
-        let result = client.call_tool(&self.original_tool_name, params).await;
-        // Sent, so charged whatever came back: the server may have done the
-        // work before it failed or the wait ran out.
-        if let Some(budget) = &self.spend_budget {
-            budget.add(cost);
-        }
-        let result = result.map_err(|err| {
-            ToolError::ExecutionFailed(crate::boundary::sanitize_model_text(&format!(
-                "MCP tool '{}' failed: {}",
-                self.original_tool_name, err
-            )))
-        })?;
+        let result = client
+            .call_tool_tracking_send(&self.server_name, &self.original_tool_name, params)
+            .await
+            .map_err(|(err, _)| {
+                ToolError::ExecutionFailed(crate::boundary::sanitize_model_text(&format!(
+                    "MCP tool '{}' failed: {}",
+                    self.original_tool_name, err
+                )))
+            })?;
         let sanitized = crate::boundary::sanitize_model_value(result);
         Ok(match sanitized {
             Value::String(text) => text,

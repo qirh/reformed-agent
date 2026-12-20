@@ -35,7 +35,7 @@ fn report_shows_trust_variables_dropped_secrets_and_the_timeout_cap() {
             "    timeout: 900s".into(),
             "    Not started until you review it and run `reformed plugins trust demo api`.".into(),
             "  MCP server 'srv' (stdio, Trusted): node".into(),
-            "    env (names only): API_TOKEN (dropped at start), FWD_API_KEY <- ${DEMO_KEY}, MODE, PLUGIN_DATA, PLUGIN_ROOT".into(),
+            "    env (names only): API_TOKEN (passed only in the relaxed sandbox), FWD_API_KEY <- ${DEMO_KEY}, MODE, PLUGIN_DATA, PLUGIN_ROOT".into(),
             "    spend limit: none".into(),
             "    timeout: 900s (the package asks for 1000s; 900s is the most allowed)".into(),
         ]

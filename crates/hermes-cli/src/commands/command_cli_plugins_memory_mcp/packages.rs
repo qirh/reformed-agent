@@ -96,9 +96,8 @@ fn package_server_details(server: &PackageServer, trusted: bool) -> Vec<String> 
                     .collect();
                 format!("{} <- {}", shown(name), variables.join(" "))
             }
-            // The sandbox drops a secret-named key it is not forwarding.
             None if env && hermes_mcp::transport::is_sensitive_env_key(name) => {
-                format!("{} (dropped at start)", shown(name))
+                format!("{} (passed only in the relaxed sandbox)", shown(name))
             }
             None => shown(name),
         })
@@ -321,7 +320,23 @@ pub fn handle_cli_plugin_package_trust(
     plugin: Option<String>,
     server: Option<String>,
 ) -> Result<(), hermes_core::AgentError> {
-    for line in package_trust_lines(&hermes_config::hermes_home(), grant, plugin, server)? {
+    use std::io::IsTerminal;
+
+    let lines = package_trust_lines(
+        &hermes_config::hermes_home(),
+        grant,
+        plugin,
+        server,
+        |review| {
+            for line in review {
+                println!("{line}");
+            }
+            std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && prompt_session_confirmation("Trust this server at this commit?", false)
+        },
+    )?;
+    if let Some(line) = lines.last() {
         println!("{line}");
     }
     Ok(())
@@ -332,6 +347,7 @@ fn package_trust_lines(
     grant: bool,
     plugin: Option<String>,
     server: Option<String>,
+    confirm: impl FnOnce(&[String]) -> bool,
 ) -> Result<Vec<String>, hermes_core::AgentError> {
     let refuse = |why: String| hermes_core::AgentError::Config(why);
     let verb = if grant { "trust" } else { "untrust" };
@@ -404,18 +420,47 @@ fn package_trust_lines(
             provenance.describe(&package.name, &folder)
         )));
     }
-    let Some(commit) = provenance.entry.and_then(|entry| entry.commit) else {
+    let Some(commit) = provenance
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.commit.as_deref())
+    else {
         return Err(refuse(format!(
             "Plugin package '{p}' has no recorded commit, so a grant could not be tied to the version you reviewed; reinstall it from its source."
         )));
     };
     let grants = package_trust_store::load_grants(hermes_home).map_err(refuse)?;
-    let now = package_trust_store::is_granted(&grants, &plugin, &server, Some(commit.as_str()));
+    let now = package_trust_store::is_granted(&grants, &plugin, &server, Some(commit));
     let mut lines = vec![format!(
         "Trusting MCP server '{s}' of plugin package '{p}':"
     )];
     lines.extend(package_server_details(found, now));
-    package_trust_store::grant(hermes_home, &plugin, &server, &commit).map_err(refuse)?;
+    lines.push(format!("    commit: {commit}"));
+    if !confirm(&lines) {
+        return Err(refuse(
+            "Trust unchanged. Confirm in an interactive terminal to grant trust.".into(),
+        ));
+    }
+    package_trust_store::grant_if(hermes_home, &plugin, &server, commit, |latest| {
+        let same_server =
+            |g: &&package_trust_store::Grant| g.plugin == plugin && g.server == server;
+        if !latest
+            .iter()
+            .filter(same_server)
+            .eq(grants.iter().filter(same_server))
+        {
+            return Err("Trust changed during review. Review this server again.".into());
+        }
+        let current = hermes_agent::plugin_provenance::load(hermes_home);
+        if hermes_agent::plugin_provenance::present(&folder.join(".disabled"))
+            || hermes_agent::plugin_provenance::check(&current, &folder, &package.name)
+                != provenance
+        {
+            return Err("The package changed during review. Trust unchanged.".into());
+        }
+        Ok(())
+    })
+    .map_err(refuse)?;
     lines.push(format!(
         "Trusted at commit {}: it starts from the next session. An update to the plugin drops this grant; `reformed plugins untrust {p} {s}` removes it. Edits made after a session starts take effect only in a new session and are not checked until then.",
         &commit[..12]

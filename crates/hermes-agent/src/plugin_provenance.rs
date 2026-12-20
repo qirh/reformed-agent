@@ -29,8 +29,8 @@ pub use account::{account, Accounted};
 pub use advice::{advice, shown};
 #[cfg(test)]
 use files::head_commit;
-pub(crate) use files::LITTER;
 pub use files::{disable, fingerprint, plain_dir, plain_file, present, read_text};
+pub(crate) use files::{fingerprint_with, LITTER};
 pub use source::canonical_source;
 use source::plain_absolute;
 

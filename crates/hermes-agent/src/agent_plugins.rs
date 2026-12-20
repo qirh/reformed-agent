@@ -17,7 +17,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::plugin_provenance::{fingerprint, plain_dir, plain_file, present, LITTER};
+#[cfg(test)]
+use crate::plugin_provenance::fingerprint;
+use crate::plugin_provenance::{fingerprint_with, plain_dir, plain_file, present, LITTER};
 
 pub mod load;
 mod policy;
@@ -129,7 +131,7 @@ pub struct Package {
     pub servers: Vec<PackageServer>,
     pub skill_count: usize,
     pub diagnostics: Vec<Diagnostic>,
-    /// The folder's fingerprint, taken before any of its files was read.
+    /// The folder's fingerprint, including the exact inputs parsed for this package.
     pub fingerprint: String,
 }
 
@@ -168,15 +170,21 @@ pub fn load(root: &Path, data_root: &Path) -> Result<Package, String> {
     if !plain_dir(root) {
         return Err("the plugin folder must be a folder, not a link".into());
     }
-    // Taken first, so the files validated below are the ones the provenance
-    // check compares. Refuses a link or junction anywhere in the folder.
-    let fingerprint =
-        fingerprint(root).map_err(|e| format!("the plugin folder cannot be read safely: {e}"))?;
+    // Never reopen either file after fingerprinting. A replacement must not
+    // supply commands under the previous package's grant.
+    let mut manifest = None;
+    let mut mcp = None;
+    let fingerprint = fingerprint_with(root, |name, bytes| match name {
+        "plugin.json" => manifest = Some(read_json(bytes, name)),
+        "mcp.json" => mcp = Some(read_json(bytes, name)),
+        _ => {}
+    })
+    .map_err(|e| format!("the plugin folder cannot be read safely: {e}"))?;
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let mut diagnostics = Vec::new();
-    let manifest = read_json(&root.join("plugin.json"), "plugin.json")?;
+    let manifest = manifest.unwrap_or_else(|| read_json(None, "plugin.json"))?;
     let (name, version, description, hermes) = validate_manifest(manifest, &mut diagnostics)?;
-    let raw_servers = read_mcp(&root, &mut diagnostics);
+    let raw_servers = read_mcp(mcp, &mut diagnostics);
     // Grants use the trimmed server name. Refuse ambiguity before any
     // transport can be selected for review or started under that grant.
     let mut names = BTreeSet::new();
@@ -220,20 +228,25 @@ pub fn load(root: &Path, data_root: &Path) -> Result<Package, String> {
     })
 }
 
-fn read_json(path: &Path, label: &str) -> Result<Map<String, Value>, String> {
-    if !plain_file(path) {
+fn read_json(bytes: Option<&[u8]>, label: &str) -> Result<Map<String, Value>, String> {
+    let Some(bytes) = bytes else {
         return Err(format!(
             "{label} must be a regular file in the plugin folder"
         ));
-    }
-    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
-    if size > MAX_JSON_BYTES as u64 {
+    };
+    if bytes.len() > MAX_JSON_BYTES {
         return Err(format!("{label} is larger than {MAX_JSON_BYTES} bytes"));
     }
-    let text = std::fs::read_to_string(path)
+    let text = std::str::from_utf8(bytes)
         .map_err(|e| format!("{label} is not valid readable JSON: {e}"))?;
-    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-        Ok(Value::Object(map)) => Ok(map),
+    let text = text.trim_start_matches('\u{feff}');
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => {
+            if label == "plugin.json" && map.contains_key("extensions") {
+                policy::check_spend_literals(text)?;
+            }
+            Ok(map)
+        }
         Ok(_) => Err(format!("{label} must contain a JSON object")),
         Err(e) => Err(format!("{label} is not valid readable JSON: {e}")),
     }

@@ -59,12 +59,19 @@ async fn exercise_package_installs(root: &Path, home: &Path) {
     plugins("enable", Some("coverage-url-package"))
         .await
         .unwrap();
-    super::handle_cli_plugin_package_trust(
+    let lines = super::package_trust_lines(
+        home,
         true,
         Some("coverage-url-package".into()),
         Some("srv".into()),
+        |review| {
+            review
+                .iter()
+                .any(|line| line.contains("stdio, Not trusted): node"))
+        },
     )
     .unwrap();
+    println!("{}", lines.last().unwrap());
     plugins("update", Some("coverage-url-package"))
         .await
         .unwrap();

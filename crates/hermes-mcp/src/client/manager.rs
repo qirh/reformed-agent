@@ -196,7 +196,6 @@ fn register_mcp_tools_in_registry(
             available: Arc::clone(&available),
             untrusted: config.untrusted,
             approval_gate: config.approval_gate.clone(),
-            spend_budget: config.spend_budget.clone(),
         });
         registry.register(
             &registered_name,
@@ -595,7 +594,7 @@ impl McpManager {
             let mut client = managed.client.lock().await;
             let was_modern = client.uses_modern_protocol();
             match client
-                .call_tool_tracking_send(tool_name, args.clone())
+                .call_tool_tracking_send(server_name, tool_name, args.clone())
                 .await
             {
                 Ok(value) => return Ok(value),
@@ -653,7 +652,10 @@ impl McpManager {
             return Err(err);
         }
         let mut client = managed.client.lock().await;
-        client.call_tool(tool_name, args).await
+        client
+            .call_tool_tracking_send(server_name, tool_name, args)
+            .await
+            .map_err(|(err, _)| err)
     }
 
     /// List resources available on a connected server.

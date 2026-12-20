@@ -4,12 +4,14 @@ use super::*;
 
 /// The server entries of root `mcp.json`, or none with one diagnostic when
 /// the file itself is unusable.
-pub(super) fn read_mcp(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Map<String, Value> {
-    let path = root.join("mcp.json");
-    if !present(&path) {
+pub(super) fn read_mcp(
+    file: Option<Result<Map<String, Value>, String>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Map<String, Value> {
+    let Some(file) = file else {
         return Map::new();
-    }
-    let servers = read_json(&path, "mcp.json").and_then(|mut config| {
+    };
+    let servers = file.and_then(|mut config| {
         let mut keys: Vec<&str> = config.keys().map(String::as_str).collect();
         keys.sort_unstable();
         if keys != ["$schema", "mcpServers"] {

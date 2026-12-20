@@ -223,7 +223,6 @@ fn registered_tool_schema_returns_an_independent_copy() {
         available: Arc::new(AtomicBool::new(true)),
         untrusted: false,
         approval_gate: None,
-        spend_budget: None,
     };
     let mut copy = handler.schema();
     assert_eq!(copy.name, "local_echo");
@@ -255,7 +254,7 @@ async fn legacy_tool_call_reports_unsent_only_for_a_failed_stdio_write() {
         });
         client.config = config;
         let (_, sent) = client
-            .call_tool_tracking_send("echo", json!({}))
+            .call_tool_tracking_send("local", "echo", json!({}))
             .await
             .unwrap_err();
         assert_eq!(sent, may_have_run);
