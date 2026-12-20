@@ -291,4 +291,24 @@ mod tests {
             assert!(!target.path().join("roster.json").exists());
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_refuses_a_symlink_to_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "{}").expect("write target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod target");
+        let link = dir.path().join("roster.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink roster");
+        assert!(create_private(&link).is_err(), "a symlink must be refused");
+        let mode = std::fs::metadata(&target)
+            .expect("target meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "the link target's mode must not change");
+    }
 }

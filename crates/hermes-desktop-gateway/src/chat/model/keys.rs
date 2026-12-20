@@ -259,4 +259,15 @@ mod sec_tests {
             );
         }
     }
+
+    #[test]
+    fn env_file_values_reads_a_file_of_many_kib() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let padding = "x".repeat(64 * 1024);
+        std::fs::write(dir.path().join(".env"), format!("A=1\n# {padding}\n")).expect("write env");
+        assert_eq!(
+            env_file_values(dir.path()),
+            Some(HashMap::from([(env_name_key("A"), "1".to_string())]))
+        );
+    }
 }

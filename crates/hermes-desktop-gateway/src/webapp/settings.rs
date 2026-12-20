@@ -403,4 +403,17 @@ mod tests {
         let on = read(linked.path());
         assert!(on.enabled && on.reason.is_none(), "{on:?}");
     }
+
+    #[test]
+    fn read_accepts_a_config_of_many_kib() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let padding = "x".repeat(64 * 1024);
+        std::fs::write(
+            home.path().join("config.yaml"),
+            format!("webapp:\n  enabled: true\n# {padding}\n"),
+        )
+        .expect("write config");
+        let on = read(home.path());
+        assert!(on.enabled && on.reason.is_none(), "{on:?}");
+    }
 }

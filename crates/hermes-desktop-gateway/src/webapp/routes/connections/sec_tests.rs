@@ -59,6 +59,12 @@ fn store_guard_rejects_oversized_fifo_and_foreign_owner_and_tightens_mode() {
     let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "store permissions were not tightened");
 
+    // A store of many KiB, well under the limit, is read.
+    let padded = format!("{{\"connections\":[]}}{}", " ".repeat(64 * 1024));
+    write_with_mode(&path, padded.as_bytes(), 0o600);
+    let (doc, corrupt) = read_doc(&path).expect("read padded store");
+    assert!(doc.is_some() && !corrupt, "expected padded doc");
+
     // Oversized store is refused before loading unbounded memory.
     let big = vec![b' '; MAX_STORE_BYTES + 1];
     write_with_mode(&path, &big, 0o600);
