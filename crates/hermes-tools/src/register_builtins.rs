@@ -961,6 +961,8 @@ pub(crate) mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
+            // Loading config.yaml can also set the runtime value of a guarded key.
+            hermes_core::runtime_env::clear_override(self.key);
             unsafe {
                 if let Some(value) = &self.original {
                     std::env::set_var(self.key, value);
