@@ -19,7 +19,7 @@ use super::{Chat, Handler, RpcError};
 /// Upstream's code for a roster that could not be written.
 const ROSTER_WRITE_FAILED: i64 = 5090;
 
-/// Maximum deduplicated agent rows kept in `bot_relay/roster.json`.
+/// Most agents (distinct connection and profile) a roster may hold; a larger one is refused.
 const MAX_ROSTER_AGENTS: usize = 1_000;
 
 /// This area's methods.
@@ -111,7 +111,7 @@ fn normalize(row: &Value) -> Option<Map<String, Value>> {
     Some(out)
 }
 
-fn collect_roster_rows(agents: Option<&Value>) -> Vec<Map<String, Value>> {
+fn collect_roster_rows(agents: Option<&Value>) -> Result<Vec<Map<String, Value>>, String> {
     let mut by_key: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
     for row in agents
         .and_then(Value::as_array)
@@ -119,9 +119,6 @@ fn collect_roster_rows(agents: Option<&Value>) -> Vec<Map<String, Value>> {
         .flatten()
         .filter_map(normalize)
     {
-        if by_key.len() >= MAX_ROSTER_AGENTS {
-            break;
-        }
         let key = (
             row["connection_id"]
                 .as_str()
@@ -129,9 +126,12 @@ fn collect_roster_rows(agents: Option<&Value>) -> Vec<Map<String, Value>> {
                 .to_string(),
             row["profile"].as_str().unwrap_or_default().to_string(),
         );
+        if by_key.len() == MAX_ROSTER_AGENTS && !by_key.contains_key(&key) {
+            return Err(format!("roster holds more than {MAX_ROSTER_AGENTS} agents"));
+        }
         by_key.entry(key).or_insert(row);
     }
-    by_key.into_values().collect()
+    Ok(by_key.into_values().collect())
 }
 
 #[cfg(windows)]
@@ -165,7 +165,7 @@ fn ensure_roster_dir(root: &Path) -> Result<PathBuf, String> {
 
 /// Writes `agents` as the roster under `root` and returns how many rows were kept.
 fn write_roster(root: &Path, agents: Option<&Value>) -> Result<usize, String> {
-    let rows = collect_roster_rows(agents);
+    let rows = collect_roster_rows(agents)?;
     let count = rows.len();
     let updated_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -226,13 +226,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_roster_caps_agent_count_at_max() {
+    fn write_roster_keeps_max_agents_and_refuses_more() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let many: Vec<Value> = (0..MAX_ROSTER_AGENTS + 50)
-            .map(|i| json!({"profile": format!("p{i}"), "connection_id": "conn1"}))
-            .collect();
-        let count = write_roster(dir.path(), Some(&Value::Array(many))).expect("write roster");
+        let agent = |i: usize| json!({"profile": format!("p{i}"), "connection_id": "conn1"});
+        let mut full: Vec<Value> = (0..MAX_ROSTER_AGENTS).map(agent).collect();
+        full.push(agent(0));
+        let count = write_roster(dir.path(), Some(&Value::Array(full))).expect("write roster");
         assert_eq!(count, MAX_ROSTER_AGENTS);
+        let over: Vec<Value> = (0..=MAX_ROSTER_AGENTS).map(agent).collect();
+        let err = write_roster(dir.path(), Some(&Value::Array(over))).expect_err("over the cap");
+        assert!(err.contains("more than"), "{err}");
         // Second write exercises the existing real bot_relay directory branch.
         let count_empty = write_roster(dir.path(), None).expect("overwrite roster");
         assert_eq!(count_empty, 0);
@@ -248,6 +251,8 @@ mod tests {
     fn write_roster_rejects_non_dir_and_symlinked_bot_relay_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("bot_relay"), "not-a-dir").expect("write file");
+        let err = ensure_roster_dir(dir.path()).expect_err("a file is not the roster folder");
+        assert!(err.contains("real directory"), "{err}");
         assert!(write_roster(dir.path(), None).is_err());
 
         let file_root = dir.path().join("file_root");
