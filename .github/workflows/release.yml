@@ -562,7 +562,19 @@ jobs:
           done
           HERMES_HOME="${RUNNER_TEMP}/desktop-smoke-home" "${mounted_app}/Contents/MacOS/reformed-desktop" --version | grep -F "${ver}"
           HERMES_HOME="${RUNNER_TEMP}/desktop-smoke-home" "${mounted_app}/Contents/MacOS/reformed" --version | grep -F "${ver}"
-          HERMES_HOME="${RUNNER_TEMP}/desktop-smoke-home" "${mounted_app}/Contents/MacOS/reformed-desktop" --exit-after-first-frame
+      # Its own step, so a web view that never reports a frame fails in minutes
+      # rather than holding the job to its limit.
+      - name: Smoke the DMG app's first frame
+        if: matrix.platform == 'macos'
+        timeout-minutes: 3
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          mnt="${RUNNER_TEMP}/dmg-first-frame"
+          mkdir -p "${mnt}"
+          hdiutil attach -readonly -nobrowse -mountpoint "${mnt}" "dist/${ARTIFACT}"
+          trap 'hdiutil detach "${mnt}" -quiet || true' EXIT
+          HERMES_HOME="${RUNNER_TEMP}/desktop-smoke-home" "${mnt}/Reformed Agent Desktop.app/Contents/MacOS/reformed-desktop" --exit-after-first-frame
       - name: Package and smoke Linux AppImage (appimagetool 1.9.1 + pinned runtime 20251108)
         if: matrix.platform == 'linux'
         env:
