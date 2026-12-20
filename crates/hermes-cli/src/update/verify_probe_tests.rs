@@ -200,27 +200,14 @@ async fn require_fixed_cosign_scrubs_parent_secrets() {
 
     let (dir, script) = make_script_async(
         "fake-cosign",
-        "env > \"$(dirname \"$0\")/captured.env\"\necho 'GitVersion:    v3.1.6'",
-        "set > \"%~dp0captured.env\"\r\necho GitVersion:    v3.1.6",
+        "test -z \"${OPENAI_API_KEY+x}\" || exit 1\ntest -z \"${GITHUB_TOKEN+x}\" || exit 1\ntest -z \"${COSIGN_TRUSTED_ROOT+x}\" || exit 1\necho 'GitVersion:    v3.1.6'",
+        "if defined OPENAI_API_KEY exit /b 1\r\nif defined GITHUB_TOKEN exit /b 1\r\nif defined COSIGN_TRUSTED_ROOT exit /b 1\r\necho GitVersion:    v3.1.6",
     )
     .await;
 
     require_fixed_cosign(&script, Duration::from_secs(10))
         .await
         .expect("fixed cosign version probe passes");
-
-    let captured = tokio::fs::read_to_string(dir.path().join("captured.env"))
-        .await
-        .expect("read captured env");
-    let vars = parse_env_pairs(&captured);
-    for forbidden in ["OPENAI_API_KEY", "GITHUB_TOKEN", "COSIGN_TRUSTED_ROOT"] {
-        assert!(
-            vars.iter().all(|(k, _)| k != forbidden),
-            "{forbidden} leaked to cosign version probe"
-        );
-    }
-    assert!(!captured.contains("probe-scrub-sentinel-a"));
-    assert!(!captured.contains("probe-scrub-sentinel-b"));
 
     let missing_err = require_fixed_cosign(
         &dir.path().join("nonexistent-cosign"),
@@ -241,29 +228,16 @@ async fn reports_version_scrubs_parent_secrets_and_checks_version() {
     std::env::set_var("OPENAI_API_KEY", "staged-probe-sentinel-a");
     std::env::set_var("GITHUB_TOKEN", "staged-probe-sentinel-b");
 
-    let (dir, script) = make_script_async(
+    let (_dir, script) = make_script_async(
         "staged-reformed",
-        "env > \"$(dirname \"$0\")/captured.env\"\necho 'reformed 1.5.0'",
-        "set > \"%~dp0captured.env\"\r\necho reformed 1.5.0",
+        "test -z \"${OPENAI_API_KEY+x}\" || exit 1\ntest -z \"${GITHUB_TOKEN+x}\" || exit 1\necho 'reformed 1.5.0'",
+        "if defined OPENAI_API_KEY exit /b 1\r\nif defined GITHUB_TOKEN exit /b 1\r\necho reformed 1.5.0",
     )
     .await;
 
     super::super::install::reports_version(&script, "1.5.0", Duration::from_secs(10))
         .await
         .expect("matching staged binary version passes");
-
-    let captured = tokio::fs::read_to_string(dir.path().join("captured.env"))
-        .await
-        .expect("read staged env");
-    let vars = parse_env_pairs(&captured);
-    for forbidden in ["OPENAI_API_KEY", "GITHUB_TOKEN"] {
-        assert!(
-            vars.iter().all(|(k, _)| k != forbidden),
-            "{forbidden} leaked to staged binary probe"
-        );
-    }
-    assert!(!captured.contains("staged-probe-sentinel-a"));
-    assert!(!captured.contains("staged-probe-sentinel-b"));
 
     let mismatch =
         super::super::install::reports_version(&script, "9.9.9", Duration::from_secs(10))
@@ -288,7 +262,12 @@ async fn confine_removes_secrets_and_trust_vars_while_setting_tuf_root() {
     std::env::set_var("TUF_ROOT", "/untrusted/cache");
     std::env::set_var("HERMES_TEST_UNRELATED", "kept-for-verify");
 
-    let (dir, script) = make_script_async("env-dump", "env", "set").await;
+    let (dir, script) = make_script_async(
+        "env-dump",
+        "test -z \"${OPENAI_API_KEY+x}\" || exit 1\ntest -z \"${AWS_SECRET_ACCESS_KEY+x}\" || exit 1\ntest -z \"${COSIGN_TRUSTED_ROOT+x}\" || exit 1\necho \"TUF_ROOT=$TUF_ROOT\"\necho \"HERMES_TEST_UNRELATED=$HERMES_TEST_UNRELATED\"",
+        "if defined OPENAI_API_KEY exit /b 1\r\nif defined AWS_SECRET_ACCESS_KEY exit /b 1\r\nif defined COSIGN_TRUSTED_ROOT exit /b 1\r\nsetlocal EnableDelayedExpansion\r\necho TUF_ROOT=!TUF_ROOT!\r\necho HERMES_TEST_UNRELATED=!HERMES_TEST_UNRELATED!",
+    )
+    .await;
     let cache_dir = dir.path().join("trust-cache");
     let mut command = tokio::process::Command::new(&script);
     confine(&mut command, &cache_dir);
@@ -299,26 +278,17 @@ async fn confine_removes_secrets_and_trust_vars_while_setting_tuf_root() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let vars = parse_env_pairs(&stdout);
-    for blocked in [
-        "OPENAI_API_KEY",
-        "AWS_SECRET_ACCESS_KEY",
-        "COSIGN_TRUSTED_ROOT",
-    ] {
-        assert!(
-            vars.iter().all(|(k, _)| k != blocked),
-            "{blocked} reached confined command"
-        );
-    }
+    // The script exits on forbidden keys and emits only the two test values.
     assert!(
         vars.iter()
             .any(|(k, v)| k == "HERMES_TEST_UNRELATED" && v == "kept-for-verify"),
-        "expected unrelated var preserved: {vars:?}"
+        "expected unrelated var preserved"
     );
     let expected_cache = cache_dir.to_string_lossy().into_owned();
     assert!(
         vars.iter()
             .any(|(k, v)| k == "TUF_ROOT" && v == &expected_cache),
-        "expected TUF_ROOT={expected_cache}, got {vars:?}"
+        "expected TUF_ROOT to match the test cache directory"
     );
 }
 
