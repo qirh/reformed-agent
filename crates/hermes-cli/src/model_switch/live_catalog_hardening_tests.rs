@@ -25,6 +25,7 @@ async fn live_openai_compatible_catalog_fetches_loopback_with_bearer_and_blocks_
         .await;
 
     let models = fetch_openai_compatible_live_models(
+        "",
         &format!("{}/v1", server.uri()),
         Some(" catalog-secret-canary "),
     )
@@ -43,6 +44,7 @@ async fn live_openai_compatible_catalog_fetches_loopback_with_bearer_and_blocks_
             .mount(&server)
             .await;
         let out = fetch_openai_compatible_live_models(
+            "",
             &format!("{}{route}", server.uri()),
             Some("catalog-secret-canary"),
         )
@@ -60,23 +62,25 @@ async fn live_openai_compatible_catalog_fetches_loopback_with_bearer_and_blocks_
 #[tokio::test]
 async fn live_catalog_falls_back_empty_on_invalid_url_bad_key_and_deadline_overflow() {
     assert!(
-        fetch_openai_compatible_live_models("http://example.com/v1", None)
+        fetch_openai_compatible_live_models("", "http://example.com/v1", None)
             .await
             .is_empty()
     );
     assert!(
-        fetch_openai_compatible_live_models(" http://127.0.0.1:9/v1", None)
+        fetch_openai_compatible_live_models("", " http://127.0.0.1:9/v1", None)
             .await
             .is_empty()
     );
     let server = MockServer::start().await;
     let ep = validated_catalog_endpoint(&server.uri(), &[]).unwrap();
     let policy = live_catalog_http_policy();
-    assert!(fetch_model_catalog_ids_with_policy(&ep, Some("   "), &policy)
-        .await
-        .is_empty());
     assert!(
-        fetch_model_catalog_ids_with_policy(&ep, Some("bad\nkey"), &policy)
+        fetch_model_catalog_ids_with_policy("", &ep, Some("   "), &policy)
+            .await
+            .is_empty()
+    );
+    assert!(
+        fetch_model_catalog_ids_with_policy("", &ep, Some("bad\nkey"), &policy)
             .await
             .is_empty()
     );
@@ -86,9 +90,14 @@ async fn live_catalog_falls_back_empty_on_invalid_url_bad_key_and_deadline_overf
         1024,
         LIVE_CATALOG_USER_AGENT,
     );
-    assert!(fetch_model_catalog_ids_with_policy(&ep, None, &overflow)
-        .await
-        .is_empty());
+    assert!(
+        fetch_model_catalog_ids_with_policy("", &ep, None, &overflow)
+            .await
+            .is_empty()
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.get("authorization").is_none());
 }
 
 #[tokio::test]
@@ -110,9 +119,11 @@ async fn live_catalog_falls_back_empty_when_body_exceeds_cap() {
         16,
         LIVE_CATALOG_USER_AGENT,
     );
-    assert!(fetch_model_catalog_ids_with_policy(&cap_ep, None, &small)
-        .await
-        .is_empty());
+    assert!(
+        fetch_model_catalog_ids_with_policy("", &cap_ep, None, &small)
+            .await
+            .is_empty()
+    );
     server.verify().await;
 }
 
@@ -128,10 +139,7 @@ async fn live_nous_catalog_fetches_loopback_and_falls_back_when_unconfigured_or_
         "NOUS_INFERENCE_BASE_URL",
     ]);
     std::env::set_var("HERMES_HOME", sandbox.path());
-    std::env::set_var(
-        "HERMES_AUTH_FILE",
-        sandbox.path().join("missing-auth.json"),
-    );
+    std::env::set_var("HERMES_AUTH_FILE", sandbox.path().join("missing-auth.json"));
     std::env::remove_var("HERMES_NOUS_OAUTH_FILE");
     std::env::remove_var("NOUS_API_KEY");
     std::env::remove_var("NOUS_INFERENCE_BASE_URL");
@@ -163,7 +171,7 @@ async fn live_nous_catalog_fetches_loopback_and_falls_back_when_unconfigured_or_
 }
 
 #[tokio::test]
-async fn live_catalog_config_readers_preserve_malformed_whitespace() {
+async fn live_catalog_config_readers_reject_malformed_whitespace_before_use() {
     let _guard = crate::test_env_lock::lock_async().await;
     let _raw_env = crate::test_env_lock::EnvGuard::capture(&[
         "OLLAMA_BASE_URL",
@@ -177,12 +185,47 @@ async fn live_catalog_config_readers_preserve_malformed_whitespace() {
 
     std::env::set_var("DEEPINFRA_API_KEY", "k");
     std::env::set_var("DEEPINFRA_BASE_URL", " https://api.deepinfra.com/v1\n");
-    let (di_raw, _) = openai_compatible_catalog_credentials("deepinfra").unwrap();
-    assert!(validated_catalog_endpoint(&di_raw, &[]).is_err());
+    assert_eq!(openai_compatible_catalog_credentials("deepinfra"), None);
 
     std::env::set_var("HF_BASE_URL", " https://router.huggingface.co/v1\n");
-    let (hf_raw, _) = resolve_huggingface_catalog_endpoint_and_token();
+    let (hf_raw, _) = resolve_huggingface_catalog_endpoint_and_token().unwrap();
     assert!(validated_catalog_endpoint(&hf_raw, &[]).is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn non_unicode_catalogue_overrides_never_select_another_host() {
+    let _guard = crate::test_env_lock::lock();
+    let _vars = crate::test_env_lock::EnvGuard::capture(&[
+        "OLLAMA_BASE_URL",
+        "DEEPINFRA_API_KEY",
+        "DEEPINFRA_BASE_URL",
+        "HF_BASE_URL",
+        "HUGGINGFACE_BASE_URL",
+    ]);
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    std::env::set_var("DEEPINFRA_API_KEY", "fixture");
+    std::env::set_var("HUGGINGFACE_BASE_URL", "https://secondary.example/v1");
+    for key in ["OLLAMA_BASE_URL", "DEEPINFRA_BASE_URL", "HF_BASE_URL"] {
+        std::env::set_var(key, &invalid);
+    }
+    assert!(local_provider_resolved_base_url("ollama-local").is_none());
+    assert!(openai_compatible_catalog_credentials("deepinfra").is_none());
+    assert!(resolve_huggingface_catalog_endpoint_and_token().is_none());
+    std::env::set_var("HF_BASE_URL", "");
+    assert_eq!(
+        resolve_huggingface_catalog_endpoint_and_token().unwrap().0,
+        "https://secondary.example/v1"
+    );
 }
 
 async fn run_live_catalog_proxy_child() {
@@ -206,7 +249,7 @@ async fn run_live_catalog_proxy_child() {
         .expect(1)
         .mount(&server)
         .await;
-    let out = fetch_openai_compatible_live_models(&server.uri(), Some("proxy-test-key")).await;
+    let out = fetch_openai_compatible_live_models("", &server.uri(), Some("proxy-test-key")).await;
     assert_eq!(out, vec!["loop-model"]);
     server.verify().await;
 }
@@ -256,14 +299,20 @@ async fn live_catalog_bypasses_proxy_for_loopback_in_subprocess() {
         .output()
         .await
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains(MARKER));
     let trap = tokio::time::timeout(Duration::from_secs(2), proxy_srv)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert!(tokio::time::timeout(Duration::from_millis(50), trap.accept())
-        .await
-        .is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), trap.accept())
+            .await
+            .is_err()
+    );
 }

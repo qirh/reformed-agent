@@ -32,7 +32,9 @@ fn error_display_transient_and_endpoint_debug_redact_queries() {
         ep.origin_key(),
         ("https", "api.example.com".to_string(), 443)
     );
-    assert!(!format!("{ep:?}").contains("query-secret-canary"));
+    let debug = format!("{ep:?}");
+    assert!(debug.contains("api.example.com") && debug.contains("/v1"));
+    assert!(!debug.contains("query-secret-canary"));
 }
 
 #[test]
@@ -73,6 +75,21 @@ fn raw_url_validation_rejects_malformed_authority_and_ports() {
         assert!(validate_http_url(url, false).is_err(), "accepted {url:?}");
     }
     assert!(validate_http_url("https://api.example.com/v1?x=%20ok", true).is_ok());
+}
+
+#[test]
+fn raw_validation_distinguishes_controls_spaces_and_repeated_separators() {
+    assert_eq!(
+        validate_http_url("", false).unwrap_err(),
+        AuthHttpError::InvalidUrl("whitespace or control character")
+    );
+    for path in ["a\x1fb", "a//b"] {
+        assert_eq!(
+            validate_relative_path(path),
+            Err(AuthHttpError::InvalidPath("disallowed path syntax"))
+        );
+    }
+    assert_eq!(validate_relative_path("a b").unwrap(), "/a b");
 }
 
 #[test]
@@ -198,6 +215,12 @@ fn display_url_and_terminal_text_validation_reject_untrusted_inputs() {
         validate_https_host("example.com\x7f").unwrap_err(),
         AuthHttpError::InvalidHost("malformed host")
     );
+    for host in ["", " example.com", "example.com "] {
+        assert_eq!(
+            validate_https_host(host).unwrap_err(),
+            AuthHttpError::InvalidHost("malformed host")
+        );
+    }
     assert_eq!(
         validate_http_url("http://[::ffff:7f00:1]/", false).unwrap_err(),
         AuthHttpError::InvalidUrl("disallowed IPv6 address")

@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 mod validate;
 
+pub(crate) use validate::validate_local_catalog_url;
 pub use validate::{
     host_matches_allowlist, join_endpoint_path, validate_display_url, validate_http_url,
     validate_https_host, validate_relative_path, validate_terminal_text, ValidatedHttpEndpoint,
@@ -184,7 +185,7 @@ fn build_client(
         .referer(false)
         .connect_timeout(connect_limit)
         .user_agent(policy.user_agent);
-    if endpoint.is_loopback() {
+    if endpoint.is_loopback() || !endpoint.is_https() {
         builder = builder.no_proxy();
         if let Some(port) = endpoint.pinned_localhost_port() {
             let addrs = [

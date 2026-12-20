@@ -149,10 +149,64 @@ fn classify_canonical_host(
     Ok((false, None))
 }
 
+const METADATA_IPV6: [std::net::Ipv6Addr; 3] = [
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023),
+    std::net::Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+];
+
+/// Only explicitly local catalogue providers may use a private LAN over HTTP.
+pub(crate) fn validate_local_catalog_url(
+    raw: &str,
+) -> Result<ValidatedHttpEndpoint, AuthHttpError> {
+    validate_endpoint(raw, false, true)
+}
+
+fn local_catalog_host(raw: &str, host: &str) -> Option<bool> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if !raw.eq_ignore_ascii_case(host) {
+        // URL serialisation rewrites IPv4-mapped IPv6 addresses in hexadecimal.
+        let ip = raw
+            .strip_prefix('[')?
+            .strip_suffix(']')?
+            .parse::<Ipv6Addr>()
+            .ok()?;
+        if bare.parse::<Ipv6Addr>().ok()? != ip {
+            return None;
+        }
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_private() => Some(false),
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_loopback() => Some(true),
+        Ok(std::net::IpAddr::V6(ip))
+            if ip.is_loopback() || ip.to_ipv4().is_some_and(|v4| v4.is_loopback()) =>
+        {
+            Some(true)
+        }
+        Ok(std::net::IpAddr::V6(ip))
+            if (ip.segments()[0] & 0xfe00) == 0xfc00 && !METADATA_IPV6.contains(&ip) =>
+        {
+            Some(false)
+        }
+        Err(_) if host.trim_end_matches('.').ends_with(".local") && !host.contains("..") => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 /// Validates a raw HTTP(S) URL before trimming, parsing, or joining.
 pub fn validate_http_url(
     raw: &str,
     allow_query: bool,
+) -> Result<ValidatedHttpEndpoint, AuthHttpError> {
+    validate_endpoint(raw, allow_query, false)
+}
+
+fn validate_endpoint(
+    raw: &str,
+    allow_query: bool,
+    local_catalog: bool,
 ) -> Result<ValidatedHttpEndpoint, AuthHttpError> {
     if raw.is_empty() || raw.trim() != raw || has_control_or_backslash(raw) {
         return Err(AuthHttpError::InvalidUrl("whitespace or control character"));
@@ -182,6 +236,15 @@ pub fn validate_http_url(
     let parsed_host = url.host_str().unwrap_or("");
     let default_port = if is_https { 443 } else { 80 };
     let port = raw_port.unwrap_or(default_port);
+    if local_catalog && parsed_host != "localhost" {
+        let loopback = local_catalog_host(raw_host, parsed_host)
+            .ok_or(AuthHttpError::InvalidUrl("expected a local catalogue host"))?;
+        return Ok(ValidatedHttpEndpoint {
+            url,
+            loopback,
+            pin_localhost: None,
+        });
+    }
     let (loopback, pin_localhost) = classify_canonical_host(raw_host, parsed_host, port)?;
     if !is_https && !loopback {
         return Err(AuthHttpError::InvalidUrl("plain HTTP requires loopback"));

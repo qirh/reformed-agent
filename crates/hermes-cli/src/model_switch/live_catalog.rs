@@ -102,11 +102,17 @@ fn local_provider_api_key(provider: &str) -> Option<String> {
     }
 }
 
+// Choose the first non-empty override before decoding it. An invalid value
+// must not send a request to a fallback host.
+fn catalog_base_override(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
 fn local_provider_resolved_base_url(provider: &str) -> Option<String> {
-    local_provider_base_url_env_var(provider)
-        .and_then(|name| std::env::var(name).ok())
-        .filter(|value| !value.is_empty())
-        .or_else(|| local_provider_default_base_url(provider).map(ToString::to_string))
+    match local_provider_base_url_env_var(provider).and_then(catalog_base_override) {
+        Some(value) => value.into_string().ok(),
+        None => local_provider_default_base_url(provider).map(str::to_owned),
+    }
 }
 
 fn parse_boolish_env(name: &str) -> bool {
@@ -128,66 +134,153 @@ fn huggingface_catalog_limit() -> usize {
         .unwrap_or(120)
 }
 
-fn resolve_huggingface_catalog_endpoint_and_token() -> (String, Option<String>) {
-    let base_url = std::env::var("HF_BASE_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("HUGGINGFACE_BASE_URL").ok())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| HUGGINGFACE_ROUTER_DEFAULT_BASE_URL.to_string());
+fn resolve_huggingface_catalog_endpoint_and_token() -> Option<(String, Option<String>)> {
+    let base_url = catalog_base_override("HF_BASE_URL")
+        .or_else(|| catalog_base_override("HUGGINGFACE_BASE_URL"))
+        .unwrap_or_else(|| HUGGINGFACE_ROUTER_DEFAULT_BASE_URL.into())
+        .into_string()
+        .ok()?;
     let token = std::env::var("HF_TOKEN")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| std::env::var("HUGGINGFACE_API_KEY").ok())
         .filter(|v| !v.trim().is_empty());
-    (base_url, token)
+    Some((base_url, token))
 }
 
-fn openai_compatible_catalog_credentials(provider: &str) -> Option<(String, String)> {
-    let (base_env, default_base, key_envs): (&str, &str, &[&str]) = match provider {
+/// A direct provider's catalogue endpoint: its base URL variable, default base
+/// URL and API key variables. Upstream's CoreWeave profile declares no base URL
+/// variable.
+type CatalogEndpoint = (Option<&'static str>, &'static str, &'static [&'static str]);
+
+fn openai_compatible_catalog_endpoint(provider: &str) -> Option<CatalogEndpoint> {
+    let endpoint: CatalogEndpoint = match provider {
         "gmi" => (
-            "GMI_BASE_URL",
+            Some("GMI_BASE_URL"),
             "https://api.gmi-serving.com/v1",
             &["GMI_API_KEY"],
         ),
         "arcee" => (
-            "ARCEE_BASE_URL",
+            Some("ARCEE_BASE_URL"),
             "https://api.arcee.ai/api/v1",
             &["ARCEEAI_API_KEY", "ARCEE_API_KEY"],
         ),
         "deepinfra" => (
-            "DEEPINFRA_BASE_URL",
+            Some("DEEPINFRA_BASE_URL"),
             "https://api.deepinfra.com/v1/openai",
             &["DEEPINFRA_API_KEY"],
         ),
         "upstage" => (
-            "UPSTAGE_BASE_URL",
+            Some("UPSTAGE_BASE_URL"),
             "https://api.upstage.ai/v1",
             &["UPSTAGE_API_KEY"],
         ),
+        "coreweave" => (
+            None,
+            "https://api.inference.wandb.ai/v1",
+            &["COREWEAVE_API_KEY"],
+        ),
+        "together" => (
+            Some("TOGETHER_BASE_URL"),
+            "https://api.together.ai/v1",
+            &["TOGETHER_API_KEY"],
+        ),
+        "reka" => (
+            Some("REKA_BASE_URL"),
+            "https://api.reka.ai/v1",
+            &["REKA_API_KEY"],
+        ),
+        "bf16" => (
+            Some("BF16_BASE_URL"),
+            "https://api.bf16.ai/v1",
+            &["BF16_API_KEY"],
+        ),
         "xiaomi" => (
-            "XIAOMI_BASE_URL",
+            Some("XIAOMI_BASE_URL"),
             "https://api.xiaomimimo.com/v1",
             &["XIAOMI_API_KEY"],
         ),
         "tencent-tokenhub" => (
-            "TOKENHUB_BASE_URL",
+            Some("TOKENHUB_BASE_URL"),
             "https://tokenhub.tencentmaas.com/v1",
             &["TOKENHUB_API_KEY"],
         ),
         _ => return None,
     };
+    Some(endpoint)
+}
+
+fn is_safe_remote_catalog_base_url(url: &str) -> bool {
+    crate::auth_http::validate_http_url(url, false).is_ok_and(|parsed| parsed.is_https())
+        && hermes_tools::tools::url_safety::is_safe_url(url)
+}
+
+fn parse_http_catalog_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+}
+
+fn is_loopback_catalog_base_url(url: &str) -> bool {
+    let Some(host) = parse_http_catalog_host(url) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host.as_str());
+    match bare_host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_safe_configured_catalog_base_url(catalog_provider: &str, base_url: &str) -> bool {
+    if is_safe_remote_catalog_base_url(base_url) {
+        return true;
+    }
+    if is_local_openai_compatible_provider(catalog_provider) {
+        return crate::auth_http::validate_local_catalog_url(base_url).is_ok();
+    }
+    let is_remote_builtin = curated_provider_slugs()
+        .iter()
+        .any(|slug| slug.eq_ignore_ascii_case(catalog_provider));
+    !is_remote_builtin && is_loopback_catalog_base_url(base_url)
+}
+
+fn openai_compatible_catalog_credentials(provider: &str) -> Option<(String, String)> {
+    let (base_env, default_base, key_envs) = openai_compatible_catalog_endpoint(provider)?;
     let token = key_envs.iter().find_map(|name| {
         std::env::var(name)
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     })?;
-    let base_url = std::env::var(base_env)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| default_base.to_string());
+    let base_url = match base_env.and_then(catalog_base_override) {
+        Some(value) => {
+            let override_url = value.into_string().ok()?;
+            if !is_safe_remote_catalog_base_url(&override_url) {
+                return None;
+            }
+            override_url
+        }
+        None => default_base.to_string(),
+    };
     Some((base_url, token))
+}
+
+/// Providers ported from upstream catalogue plugins. Their listings send no
+/// query, keep model ids exactly as listed, and Together's carries its
+/// plugin's User-Agent.
+fn is_catalogue_plugin_provider(provider: &str) -> bool {
+    matches!(provider, "coreweave" | "together" | "reka" | "bf16")
 }
 
 const LIVE_CATALOG_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -210,9 +303,25 @@ fn validated_catalog_endpoint(
     crate::auth_http::join_endpoint_path(&base, "/models", query)
 }
 
+fn openai_compatible_models_endpoint(
+    provider: &str,
+    base_url: &str,
+) -> Result<crate::auth_http::ValidatedHttpEndpoint, crate::auth_http::AuthHttpError> {
+    let query: &[(&str, &str)] = if is_catalogue_plugin_provider(provider) {
+        &[]
+    } else {
+        &[("output_modalities", "all")]
+    };
+    if is_local_openai_compatible_provider(provider) && !is_safe_remote_catalog_base_url(base_url) {
+        let base = crate::auth_http::validate_local_catalog_url(base_url)?;
+        return crate::auth_http::join_endpoint_path(&base, "/models", query);
+    }
+    validated_catalog_endpoint(base_url, query)
+}
+
 #[cfg(test)]
-fn openai_compatible_models_url(base_url: &str) -> String {
-    validated_catalog_endpoint(base_url, &[("output_modalities", "all")])
+fn openai_compatible_models_url(provider: &str, base_url: &str) -> String {
+    openai_compatible_models_endpoint(provider, base_url)
         .map(|ep| ep.as_str().to_string())
         .unwrap_or_default()
 }
@@ -231,14 +340,20 @@ fn validated_bearer_token(api_key: Option<&str>) -> Result<Option<&str>, ()> {
     Ok(Some(trimmed))
 }
 
-async fn fetch_openai_compatible_live_models(base_url: &str, api_key: Option<&str>) -> Vec<String> {
-    let Ok(endpoint) = validated_catalog_endpoint(base_url, &[("output_modalities", "all")]) else {
+async fn fetch_openai_compatible_live_models(
+    provider: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Vec<String> {
+    let Ok(endpoint) = openai_compatible_models_endpoint(provider, base_url) else {
         return Vec::new();
     };
-    fetch_model_catalog_ids_with_policy(&endpoint, api_key, &live_catalog_http_policy()).await
+    fetch_model_catalog_ids_with_policy(provider, &endpoint, api_key, &live_catalog_http_policy())
+        .await
 }
 
 async fn fetch_model_catalog_ids_with_policy(
+    provider: &str,
     endpoint: &crate::auth_http::ValidatedHttpEndpoint,
     api_key: Option<&str>,
     policy: &crate::auth_http::AuthHttpPolicy,
@@ -252,6 +367,12 @@ async fn fetch_model_catalog_ids_with_policy(
     let payload: Value =
         match crate::auth_http::send_bounded_json(endpoint, policy, deadline, |client, url| {
             let mut request = client.get(url);
+            if provider == "together" {
+                request = request.header(
+                    "User-Agent",
+                    hermes_agent::provider_profiles::TOGETHER_USER_AGENT,
+                );
+            }
             if let Some(key) = bearer {
                 request = request.bearer_auth(key);
             }
@@ -262,21 +383,102 @@ async fn fetch_model_catalog_ids_with_policy(
             Ok(v) => v,
             Err(_) => return Vec::new(),
         };
-    let mut models = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.get("id").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(ToString::to_string)
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
+    catalog_model_ids(provider, &payload)
+}
+
+/// The model ids a `/models` payload (`{"data": [...]}` or a bare array) offers
+/// `provider`'s picker, without repeats. Together keeps only chat models (a row
+/// without a `type` counts as chat) and Reka only models that can run an agent
+/// turn, with its preferred models first. The catalogue plugin providers keep
+/// ids exactly as listed; other providers' ids are trimmed and de-duplicated
+/// ignoring case. A Reka listing also records each model's declared reasoning
+/// levels for its requests.
+fn catalog_model_ids(provider: &str, payload: &Value) -> Vec<String> {
+    let rows = match payload {
+        Value::Array(rows) => rows.as_slice(),
+        _ => payload
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    };
+    let exact = is_catalogue_plugin_provider(provider);
+    let keep = |row: &&Value| match provider {
+        "together" => match row.get("type") {
+            None | Some(Value::Null) => true,
+            Some(kind) => matches!(kind.as_str(), Some("chat" | "")),
+        },
+        "reka" => reka_agent_capable(row),
+        _ => true,
+    };
+    let mut models: Vec<String> = rows
+        .iter()
+        .filter(keep)
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .map(|id| if exact { id } else { id.trim() })
+        .filter(|id| !id.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if provider == "reka" {
+        // Requests read each model's declared reasoning levels; reversed, so
+        // a repeated id keeps its first row's levels, as upstream.
+        for row in rows.iter().rev().filter(|row| reka_agent_capable(row)) {
+            if let (Some(id), Some(levels)) = (
+                row.get("id").and_then(Value::as_str),
+                row.get("reasoning_efforts").and_then(Value::as_array),
+            ) {
+                let levels: Vec<&str> = levels.iter().filter_map(Value::as_str).collect();
+                hermes_agent::provider_profiles::record_reka_reasoning_levels(id, &levels);
+            }
+        }
+        // Reka's bundled models lead in their own order (upstream's picker
+        // order); a stable sort keeps the listing's order for the rest.
+        let preferred = provider_curated_models("reka");
+        models.sort_by_key(|id| {
+            preferred
+                .iter()
+                .position(|model| *model == id.as_str())
+                .unwrap_or(preferred.len())
+        });
+    }
     let mut seen = HashSet::new();
-    models.retain(|model| seen.insert(model.to_ascii_lowercase()));
+    models.retain(|model| {
+        seen.insert(if exact {
+            model.clone()
+        } else {
+            model.to_ascii_lowercase()
+        })
+    });
     models
+}
+
+/// Upstream Reka plugin's `agent_capable`: an exact, well-formed id, not marked
+/// unready, text output when outputs are listed, a whole-number context of at
+/// least 64,000 tokens and declared tool support. A field the row leaves out
+/// counts as undeclared, never as support.
+fn reka_agent_capable(row: &Value) -> bool {
+    const MINIMUM_CONTEXT: u64 = 64_000;
+    let strings = |field: &str| -> Vec<&str> {
+        row.get(field)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    };
+    let well_formed_id = row.get("id").and_then(Value::as_str).is_some_and(|id| {
+        (1..=128).contains(&id.chars().count())
+            && id
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+    });
+    let outputs = strings("output_modalities");
+    well_formed_id
+        && row.get("is_ready") != Some(&Value::Bool(false))
+        && (outputs.is_empty() || outputs.contains(&"text"))
+        && row
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .is_some_and(|context| context >= MINIMUM_CONTEXT)
+        && strings("supported_features").contains(&"tools")
 }
 
 async fn resolve_nous_catalog_endpoint_and_token() -> Option<(String, String)> {
@@ -319,7 +521,7 @@ async fn resolve_nous_catalog_endpoint_and_token() -> Option<(String, String)> {
 
     let base_url = std::env::var("NOUS_INFERENCE_BASE_URL")
         .ok()
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.trim().is_empty())
         .or_else(|| {
             auth_state.as_ref().and_then(|state| {
                 state
@@ -339,9 +541,18 @@ async fn fetch_nous_live_models() -> Vec<String> {
     let Ok(endpoint) = validated_catalog_endpoint(&base_url, &[]) else {
         return Vec::new();
     };
-    fetch_model_catalog_ids_with_policy(&endpoint, Some(token.as_str()), &live_catalog_http_policy())
-        .await
+    fetch_model_catalog_ids_with_policy(
+        "nous",
+        &endpoint,
+        Some(token.as_str()),
+        &live_catalog_http_policy(),
+    )
+    .await
 }
+
+#[cfg(test)]
+#[path = "live_catalog_tests.rs"]
+mod live_catalog_tests;
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "live_catalog_coverage_gen.rs"]

@@ -168,6 +168,7 @@ async fn transport_disconnect_and_invalid_client_builder_fail_closed() {
 
 #[tokio::test]
 async fn body_caps_and_truncated_chunk_stream_enforce_exact_limits() {
+    assert_eq!(PREALLOC_CAP_BYTES, 65_536);
     let mut policy = default_test_policy();
     policy.max_response_bytes = 16;
     let deadline = compute_deadline(policy.total_timeout).unwrap();

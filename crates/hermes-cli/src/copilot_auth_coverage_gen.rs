@@ -216,7 +216,7 @@ async fn device_flow_rejects_zero_and_overflowing_expiry_immediately() {
     assert!(err.to_string().contains("Device authorization timed out"));
 }
 
-async fn assert_device_start_rejected(mut_fn: impl FnOnce(&mut serde_json::Value), expected: &str) {
+async fn device_start_error(mut_fn: impl FnOnce(&mut serde_json::Value)) -> String {
     let server = MockServer::start().await;
     let mut body = device_response(&server);
     mut_fn(&mut body);
@@ -225,9 +225,9 @@ async fn assert_device_start_rejected(mut_fn: impl FnOnce(&mut serde_json::Value
         .await
         .unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     assert!(!msg.contains("secret-desc-canary"));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    msg
 }
 
 #[tokio::test]
@@ -246,13 +246,11 @@ async fn device_flow_validates_device_response_and_rejects_untrusted_destination
         ("user_code", "missing user_code"),
         ("verification_uri", "missing verification_uri"),
     ] {
-        assert_device_start_rejected(
-            |b| {
-                b.as_object_mut().unwrap().remove(field);
-            },
-            expected,
-        )
+        let msg = device_start_error(|b| {
+            b.as_object_mut().unwrap().remove(field);
+        })
         .await;
+        assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     }
     for (field, bad_val, expected) in [
         ("device_code", "bad\ncode", "invalid device_code"),
@@ -265,19 +263,18 @@ async fn device_flow_validates_device_response_and_rejects_untrusted_destination
             "untrusted display destination",
         ),
     ] {
-        assert_device_start_rejected(|b| b[field] = json!(bad_val), expected).await;
+        let msg = device_start_error(|b| b[field] = json!(bad_val)).await;
+        assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     }
-    assert_device_start_rejected(
-        |b| {
-            b["error"] = json!("invalid_client");
-            b["error_description"] = json!("secret-desc-canary");
-        },
-        "GitHub device/code: invalid_client",
-    )
+    let msg = device_start_error(|b| {
+        b["error"] = json!("invalid_client");
+        b["error_description"] = json!("secret-desc-canary");
+    })
     .await;
+    assert!(msg.contains("GitHub device/code: invalid_client"), "{msg}");
 }
 
-async fn assert_poll_failure_stops_immediately(response: ResponseTemplate, expected: &str) {
+async fn poll_failure_message(response: ResponseTemplate) -> String {
     let server = MockServer::start().await;
     mount_device_response(
         &server,
@@ -289,7 +286,6 @@ async fn assert_poll_failure_stops_immediately(response: ResponseTemplate, expec
         .await
         .unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     for canary in [
         "leaked-token-canary",
         "secret-desc-canary",
@@ -299,6 +295,7 @@ async fn assert_poll_failure_stops_immediately(response: ResponseTemplate, expec
         assert!(!msg.contains(canary), "leaked {canary} in {msg}");
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    msg
 }
 
 #[tokio::test]
@@ -327,11 +324,8 @@ async fn device_flow_rejects_error_plus_token_and_permanent_oauth_errors() {
         ),
         (json!({"access_token": "bad\ntok"}), "invalid access_token"),
     ] {
-        assert_poll_failure_stops_immediately(
-            ResponseTemplate::new(200).set_body_json(body),
-            expected,
-        )
-        .await;
+        let msg = poll_failure_message(ResponseTemplate::new(200).set_body_json(body)).await;
+        assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     }
 }
 
@@ -352,17 +346,13 @@ async fn device_flow_rejects_http_400_tokens_and_permanent_errors() {
         ),
         (json!({}), "status 400"),
     ] {
-        assert_poll_failure_stops_immediately(
-            ResponseTemplate::new(400).set_body_json(body),
-            expected,
-        )
-        .await;
+        let msg = poll_failure_message(ResponseTemplate::new(400).set_body_json(body)).await;
+        assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     }
-    assert_poll_failure_stops_immediately(
-        ResponseTemplate::new(400).set_body_string("secret-not-json-canary"),
-        "status 400",
-    )
-    .await;
+    let msg =
+        poll_failure_message(ResponseTemplate::new(400).set_body_string("secret-not-json-canary"))
+            .await;
+    assert!(msg.contains("status 400"), "{msg}");
 }
 
 #[tokio::test]
@@ -383,7 +373,8 @@ async fn device_flow_stops_on_403_invalid_json_and_307_redirect_with_zero_hits()
             "not valid JSON",
         ),
     ] {
-        assert_poll_failure_stops_immediately(resp, expected).await;
+        let msg = poll_failure_message(resp).await;
+        assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(50), trap.accept())
@@ -509,4 +500,47 @@ async fn device_poll_truncated_http_400_body_retries_transient_transport() {
         .unwrap()
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn device_prompt_shows_the_user_code_and_bounded_wait() {
+    const TEST_CHILD: &str = "HERMES_TEST_COPILOT_PROMPT";
+    if std::env::var_os(TEST_CHILD).is_some() {
+        let mut cfg = fixture_config("http://127.0.0.1:12345".into());
+        cfg.max_expires_in = Duration::from_secs(47);
+        let base = validate_http_url(&cfg.github_base, false).unwrap();
+        let response = serde_json::from_value(json!({
+            "device_code": "private-fixture-value",
+            "user_code": "FIXTURE-1",
+            "verification_uri": "http://127.0.0.1:12345/verify",
+            "expires_in": 900
+        }))
+        .unwrap();
+        validate_device_code_response(response, &base, &cfg).unwrap();
+        return;
+    }
+
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::device_prompt_shows_the_user_code_and_bounded_wait");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(TEST_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prompt = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        prompt
+            .matches("Open: http://127.0.0.1:12345/verify")
+            .count(),
+        1
+    );
+    assert_eq!(prompt.matches("Enter code: FIXTURE-1").count(), 1);
+    assert!(prompt.contains("timeout 47s"));
+    assert!(!prompt.contains("private-fixture-value"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private-fixture-value"));
 }
