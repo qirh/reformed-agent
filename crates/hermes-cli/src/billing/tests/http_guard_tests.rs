@@ -377,3 +377,25 @@ async fn bounded_billing_reads_accept_exactly_the_cap_and_reject_one_more() {
         assert_eq!(over, Err(http_guard::BoundedReadError::TooLarge));
     }
 }
+
+#[tokio::test]
+async fn billing_state_reply_well_under_the_size_limit_is_read() {
+    let _guard = test_env_lock::lock_async().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/billing/state"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"org": {"name": "n".repeat(512 * 1024)}})),
+        )
+        .mount(&server)
+        .await;
+    let _env = set_portal_env(Some(&server.uri()));
+    let client =
+        NousBillingClient::from_state(&sample_state("tok".into(), server.uri())).expect("client");
+    let state = client
+        .get_state()
+        .await
+        .expect("512 KiB is under the 1 MiB limit");
+    assert_eq!(state.org_name.map(|name| name.len()), Some(512 * 1024));
+}

@@ -37,6 +37,8 @@ const REJECTED_BASE_URLS: &[&str] = &[
     "http://[::ffff:127.0.0.1]:8080",
     "http://localhost.:8080",
     "http://sub.localhost:8080",
+    "https://localhost.:8443",
+    "https://sub.localhost:8443",
 ];
 
 struct FailingReader {

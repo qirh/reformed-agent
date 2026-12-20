@@ -468,3 +468,12 @@ async fn rejected_portal_url_is_reported_as_an_error_not_logged_out() {
         Some(fallback_portal_url(DEFAULT_PORTAL_BASE_URL))
     );
 }
+
+#[tokio::test]
+async fn missing_login_reports_logged_out_without_an_error() {
+    let _guard = test_env_lock::lock_async().await;
+    let _env = set_portal_env(None);
+    let state = build_billing_state().await;
+    assert!(!state.logged_in);
+    assert_eq!(state.error, None);
+}
