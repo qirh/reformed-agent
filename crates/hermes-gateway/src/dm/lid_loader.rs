@@ -65,4 +65,30 @@ mod tests {
         assert_eq!(dm.load_whatsapp_lid_mappings_from_home(tmp.path()), 1);
         assert!(super::read_lid_mapping_file_bounded(&session_dir, 4096).is_none());
     }
+
+    #[test]
+    fn lid_loader_caps_mapping_files_not_other_session_files() {
+        let mut dm = DmManager::with_ignore_behavior();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for idx in 0..32 {
+            std::fs::write(tmp.path().join(format!("pre-key-{idx}.json")), "{}")
+                .expect("write session file");
+        }
+        std::fs::write(tmp.path().join("lid-mapping-1001.json"), "\"15550001001\"")
+            .expect("write first mapping");
+        assert_eq!(dm.load_whatsapp_lid_mappings(tmp.path(), 1), 1);
+        std::fs::write(tmp.path().join("lid-mapping-2002.json"), "\"15550002002\"")
+            .expect("write second mapping");
+        assert_eq!(dm.load_whatsapp_lid_mappings(tmp.path(), 1), 1);
+        assert_eq!(dm.load_whatsapp_lid_mappings(tmp.path(), 2), 2);
+    }
+
+    #[test]
+    fn lid_loader_reads_a_file_of_exactly_the_byte_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("lid-mapping-1001.json");
+        std::fs::write(&path, format!("\"{}\"", "9".repeat(4094))).expect("write");
+        assert!(super::read_lid_mapping_file_bounded(&path, 4096).is_some());
+        assert!(super::read_lid_mapping_file_bounded(&path, 4095).is_none());
+    }
 }

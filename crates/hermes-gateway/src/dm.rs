@@ -412,18 +412,24 @@ impl DmManager {
     /// Load WhatsApp LID mapping files from `$HERMES_HOME/whatsapp/session`.
     pub fn load_whatsapp_lid_mappings_from_home(&mut self, home: impl AsRef<Path>) -> usize {
         let session_dir = home.as_ref().join("whatsapp").join("session");
+        self.load_whatsapp_lid_mappings(&session_dir, lid_loader::MAX_WHATSAPP_LID_FILES)
+    }
+
+    /// Load at most `max_files` mapping files; other session files do not count.
+    fn load_whatsapp_lid_mappings(&mut self, session_dir: &Path, max_files: usize) -> usize {
         let Ok(entries) = std::fs::read_dir(session_dir) else {
             return 0;
         };
+        let mappings = entries
+            .flatten()
+            .filter(|entry| entry.file_type().map(|ft| ft.is_file()).unwrap_or(false))
+            .filter_map(|entry| {
+                let path = entry.path();
+                lid_loader::lid_mapping_key(&path).map(|key| (key, path))
+            })
+            .take(max_files);
         let mut loaded = 0;
-        for entry in entries.flatten().take(lid_loader::MAX_WHATSAPP_LID_FILES) {
-            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let path = entry.path();
-            let Some(key) = lid_loader::lid_mapping_key(&path) else {
-                continue;
-            };
+        for (key, path) in mappings {
             let Some(raw) = lid_loader::read_lid_mapping_file_bounded(
                 &path,
                 lid_loader::MAX_WHATSAPP_LID_FILE_BYTES,
