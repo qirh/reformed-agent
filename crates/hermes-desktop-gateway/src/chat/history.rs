@@ -111,32 +111,39 @@ async fn saved_rows(chat: &Arc<Chat>, id: &str) -> Result<Vec<Value>, RpcError> 
     }
 }
 
-async fn has_saved_rows(chat: &Chat, id: &str) -> Result<bool, RpcError> {
+async fn saved_row_count(chat: &Chat, id: &str) -> Result<usize, RpcError> {
     if !super::valid_session_id(id) {
         return Err((RESUME_NOT_FOUND, "session not found".into()));
     }
     let lookup = id.to_string();
-    chat.with_store(move |store| store.has_chat_messages(&lookup))
+    chat.with_store(move |store| store.chat_message_count(&lookup))
         .await
         .and_then(|read| read.map_err(|e| e.to_string()))
         .map_err(|e| (RESUME_STORAGE, e))
 }
 
-async fn resolve_resume_session(chat: &Arc<Chat>, id: &str) -> Result<Arc<LiveSession>, RpcError> {
+async fn resolve_resume_session(
+    chat: &Arc<Chat>,
+    id: &str,
+    request: display_bounds::HistoryPageRequest,
+) -> Result<Arc<LiveSession>, RpcError> {
     if let Some(session) = chat.lock_sessions().get(id).cloned() {
         return Ok(session);
     }
-    let saved = has_saved_rows(chat, id).await?;
+    let count = saved_row_count(chat, id).await?;
     // One made live during the read is taken as it is.
     let mut sessions = chat.lock_sessions();
-    if !saved && !sessions.contains_key(id) {
+    if let Some(session) = sessions.get(id) {
+        return Ok(Arc::clone(session));
+    }
+    if count == 0 {
         return Err((RESUME_NOT_FOUND, "session not found".into()));
     }
-    Ok(Arc::clone(
-        sessions
-            .entry(id.to_owned())
-            .or_insert_with(|| chat.restore_session(id)),
-    ))
+    // A rejected cursor must not bring a saved session back to life.
+    request.end(count)?;
+    let session = chat.restore_session(id);
+    sessions.insert(id.to_owned(), Arc::clone(&session));
+    Ok(session)
 }
 
 /// Replaces each oversized inline image in a saved row's string `content` with a short notice,
@@ -155,13 +162,23 @@ fn resume(req: Request) -> Reply {
         // Nothing changes before the first wait, so a handler dropped there (a busy
         // connection's) leaves no subscription.
         tokio::task::yield_now().await;
-        let session = resolve_resume_session(&req.chat, &id).await?;
+        let session = resolve_resume_session(&req.chat, &id, page_request).await?;
+        // A turn can compress the history, even after a cold probe. Keep the cursor
+        // check and the subscribed read on the same side of that turn's save.
+        let publication = if page_request.before.is_some() {
+            let guard = session.publication.lock().await;
+            page_request.end(saved_row_count(&req.chat, &id).await?)?;
+            Some(guard)
+        } else {
+            None
+        };
         // The session streams to this connection before the rows that answer are read, so a
         // turn that ends meanwhile, on this or another connection, is not lost: its last
         // events follow this reply, and may repeat what the rows already hold. The
         // subscription stays on a failed read: the connection may have streamed it already.
         session.subscribe(req.conn.id, &req.conn.outbox);
         let rows = saved_rows(&req.chat, &id).await?;
+        drop(publication);
         let ((running, _, _), _) = session.status(&id);
         let page = display_bounds::build_resume_page(rows, page_request)?;
         Ok(display_bounds::build_resume_reply(

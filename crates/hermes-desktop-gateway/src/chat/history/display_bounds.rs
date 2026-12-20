@@ -31,6 +31,19 @@ pub(super) struct HistoryPageRequest {
     pub(super) before: Option<usize>,
 }
 
+impl HistoryPageRequest {
+    pub(super) fn end(self, total_messages: usize) -> Result<usize, RpcError> {
+        let end = self.before.unwrap_or(total_messages);
+        if end > total_messages {
+            return Err((
+                INVALID_PARAMS,
+                format!("before must be at most {total_messages}"),
+            ));
+        }
+        Ok(end)
+    }
+}
+
 /// Deterministic page slice returned for a session history request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HistoryPage {
@@ -90,13 +103,7 @@ pub(super) fn paginate_history(
     max_page_size: usize,
 ) -> Result<HistoryPage, RpcError> {
     let total_messages = rows.len();
-    let end = request.before.unwrap_or(total_messages);
-    if end > total_messages {
-        return Err((
-            INVALID_PARAMS,
-            format!("before must be at most {total_messages}"),
-        ));
-    }
+    let end = request.end(total_messages)?;
     let page_limit = if request == HistoryPageRequest::default() {
         total_messages
     } else {
@@ -246,7 +253,7 @@ fn parse_inline_image_at(input: &str, start: usize) -> Option<InlineImageMatch<'
     if !found_marker.eq_ignore_ascii_case(marker) {
         return None;
     }
-    let payload_end = scan_while(bytes, marker_end, is_base64_byte);
+    let payload_end = scan_payload(bytes, marker_end);
     Some(InlineImageMatch {
         subtype: &input[subtype_start..subtype_end],
         payload: &input[marker_end..payload_end],
@@ -266,8 +273,31 @@ fn is_subtype_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'+' | b'_')
 }
 
-fn is_base64_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+/// Count the encoded URL bytes. Padding can be escaped and ends the payload even
+/// when a caption starts immediately with another base64 character.
+fn scan_payload(bytes: &[u8], start: usize) -> usize {
+    let mut rest = &bytes[start..];
+    let mut padded = false;
+    loop {
+        let (padding, tail) = match rest {
+            [b'=', tail @ ..] => (true, tail),
+            [b'%', high, low, tail @ ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                (*high == b'3' && low.eq_ignore_ascii_case(&b'd'), tail)
+            }
+            [byte, tail @ ..]
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_') =>
+            {
+                (false, tail)
+            }
+            _ => break,
+        };
+        if padded && !padding {
+            break;
+        }
+        padded = padding;
+        rest = tail;
+    }
+    bytes.len() - rest.len()
 }
 
 fn markdown_image_span(
@@ -301,7 +331,9 @@ fn markdown_image_span(
 
 fn format_omitted_image_placeholder(subtype: &str, payload: &str) -> String {
     let normalized = subtype.to_ascii_lowercase();
-    let unpadded = payload.trim_end_matches('=').len();
+    let unpadded = percent_encoding::percent_decode_str(payload)
+        .take_while(|&byte| byte != b'=')
+        .count();
     let approx_bytes = unpadded.saturating_mul(3) / 4;
     let approx_kib = approx_bytes.div_ceil(1024).max(1);
     format!("[inline image omitted: image/{normalized}, ~{approx_kib} KiB]")

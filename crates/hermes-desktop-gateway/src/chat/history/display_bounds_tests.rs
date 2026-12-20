@@ -70,6 +70,48 @@ fn oversized_markdown_and_bare_inline_images_are_replaced_with_placeholders() {
 }
 
 #[test]
+fn image_padding_ends_before_a_caption_or_another_image() {
+    let prefix = "data:image/png;base64,";
+    let omitted = "[inline image omitted: image/png, ~1 KiB]";
+    for end in ["AAA=", "AA==", "AA%3D%3d", "AA=%3D"] {
+        let image = format!("{prefix}AAAA{end}");
+        let text = format!("{image}Caption+1 {image}{image}next");
+        assert_eq!(
+            bound_inline_images_in_text(&text, 7).as_ref(),
+            format!("{omitted}Caption+1 {omitted}{omitted}next")
+        );
+    }
+    let small = format!("{prefix}AA==Caption");
+    assert!(matches!(
+        bound_inline_images_in_text(&small, 4),
+        Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn escaped_image_payloads_count_towards_the_encoded_limit() {
+    let image = "data:image/png;base64,%69VB%2B%2fAAA";
+    let size = "%69VB%2B%2fAAA".len();
+    assert!(matches!(
+        bound_inline_images_in_text(image, size),
+        Cow::Borrowed(_)
+    ));
+    let omitted = "[inline image omitted: image/png, ~1 KiB]";
+    for suffix in ["%", "%G0", "%0G", "%2", "…"] {
+        let text = format!("{image}{suffix}");
+        assert_eq!(
+            bound_inline_images_in_text(&text, size - 1).as_ref(),
+            format!("{omitted}{suffix}")
+        );
+    }
+    let text = format!("![photo](data:image/png;base64,{})", "%41".repeat(1600));
+    assert_eq!(
+        bound_inline_images_in_text(&text, 4096),
+        "[inline image omitted: image/png, ~2 KiB]"
+    );
+}
+
+#[test]
 fn small_thumbnails_non_image_and_malformed_data_urls_are_preserved() {
     let exact_limit = format!("![ok](data:image/png;base64,{})", fake_b64(64));
     assert!(matches!(
@@ -140,8 +182,8 @@ fn markdown_span_edges_preserve_surrounding_syntax_and_utf8_boundaries() {
 
 #[test]
 fn every_base64_and_subtype_byte_is_taken_into_the_replaced_image() {
-    // Each listed byte sits mid-payload or mid-subtype: one not taken would leave a tail.
-    for payload in ["AA+AA", "AA/AA", "AA-AA", "AA_AA", "AA=AA"] {
+    // Missing a base64 byte or the terminal padding would leave a tail.
+    for payload in ["AA+AA", "AA/AA", "AA-AA", "AA_AA", "AAAA="] {
         let text = format!("<data:image/png;base64,{payload}>");
         assert_eq!(
             bound_inline_images_in_text(&text, 4).as_ref(),
@@ -429,6 +471,7 @@ async fn resume_rpc_rejects_bad_params_empty_sessions_and_invalid_ids() {
         (json!({}), SESSION_ID_REQUIRED),
         (json!({"session_id": sid, "limit": -5}), INVALID_PARAMS),
         (json!({"session_id": sid, "limit": 0}), INVALID_PARAMS),
+        (json!({"session_id": sid, "before": 2}), INVALID_PARAMS),
         (json!({"session_id": empty_sid}), RESUME_NOT_FOUND),
         (json!({"session_id": "../bad"}), RESUME_NOT_FOUND),
     ];
