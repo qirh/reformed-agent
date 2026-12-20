@@ -7,9 +7,10 @@ use hermes_core::Message;
 use serde_json::{json, Map, Value};
 
 use super::display_bounds::{
-    bound_inline_images_in_text, build_resume_page, build_resume_page_with_limits,
-    build_resume_reply, paginate_history, parse_page_request, prepare_resume_message,
-    HistoryPageRequest, DEFAULT_MAX_INLINE_IMAGE_BYTES, MAX_HISTORY_PAGE_SIZE,
+    bound_inline_images_in_text, bound_row_content, build_resume_page,
+    build_resume_page_with_limits, build_resume_reply, paginate_history, parse_page_request,
+    prepare_resume_message, HistoryPageRequest, DEFAULT_MAX_INLINE_IMAGE_BYTES,
+    MAX_HISTORY_PAGE_SIZE,
 };
 use super::{resume, Chat, Request, INVALID_PARAMS, RESUME_NOT_FOUND, SESSION_ID_REQUIRED};
 use crate::chat::Conn;
@@ -90,6 +91,14 @@ fn image_padding_ends_before_a_caption_or_another_image() {
 
 #[test]
 fn escaped_image_payloads_count_towards_the_encoded_limit() {
+    // Percent-encoded '0' and 'M' share one hex digit with '=', but neither ends a payload.
+    for escaped in ["%30", "%4D"] {
+        let image = format!("data:image/png;base64,AA{escaped}A==caption");
+        assert_eq!(
+            bound_inline_images_in_text(&image, 5),
+            "[inline image omitted: image/png, ~1 KiB]caption"
+        );
+    }
     let image = "data:image/png;base64,%69VB%2B%2fAAA";
     let size = "%69VB%2B%2fAAA".len();
     assert!(matches!(
@@ -205,6 +214,28 @@ fn every_base64_and_subtype_byte_is_taken_into_the_replaced_image() {
         bound_inline_images_in_text(&text, 4).as_ref(),
         format!("[inline image omitted: image/{longest}, ~1 KiB]"),
     );
+}
+
+#[test]
+fn saved_rows_limit_only_string_images_larger_than_four_kib() {
+    for row in [json!({}), json!({"content": null}), json!({"content": 42})] {
+        let mut actual = row.clone();
+        bound_row_content(&mut actual, DEFAULT_MAX_INLINE_IMAGE_BYTES);
+        assert_eq!(actual, row);
+    }
+    for (size, omitted) in [(4096, false), (4097, true)] {
+        let url = format!("data:image/png;base64,{}", fake_b64(size));
+        let mut row = json!({"content": url});
+        bound_row_content(&mut row, DEFAULT_MAX_INLINE_IMAGE_BYTES);
+        assert_eq!(
+            row["content"],
+            if omitted {
+                "[inline image omitted: image/png, ~3 KiB]"
+            } else {
+                &url
+            }
+        );
+    }
 }
 
 #[test]

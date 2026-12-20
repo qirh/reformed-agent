@@ -197,14 +197,17 @@ pub(super) fn bound_inline_images_in_text(
     let bytes = input.as_bytes();
     let mut out: Option<String> = None;
     let mut cursor = 0usize;
-    let mut scan = 0usize;
-    while let Some(url_start) = find_data_image_prefix(bytes, scan) {
+    let prefix = DATA_IMAGE_PREFIX.as_bytes();
+    let mut payload_end = 0;
+    for (url_start, window) in bytes.windows(prefix.len()).enumerate() {
+        if url_start < payload_end || !window.eq_ignore_ascii_case(prefix) {
+            continue;
+        }
         let Some(found) = parse_inline_image_at(input, url_start) else {
-            scan = url_start + DATA_IMAGE_PREFIX.len();
             continue;
         };
+        payload_end = found.end;
         if found.payload.len() <= max_inline_image_bytes {
-            scan = found.end;
             continue;
         }
         let (replace_start, replace_end) = markdown_image_span(input, cursor, url_start, found.end);
@@ -215,7 +218,6 @@ pub(super) fn bound_inline_images_in_text(
             found.payload,
         ));
         cursor = replace_end;
-        scan = replace_end;
     }
     match out {
         Some(mut buf) => {
@@ -226,27 +228,17 @@ pub(super) fn bound_inline_images_in_text(
     }
 }
 
-fn find_data_image_prefix(bytes: &[u8], from: usize) -> Option<usize> {
-    let prefix = DATA_IMAGE_PREFIX.as_bytes();
-    let last_start = bytes.len().checked_sub(prefix.len())?;
-    let mut idx = from;
-    while idx <= last_start {
-        if bytes[idx..idx + prefix.len()].eq_ignore_ascii_case(prefix) {
-            return Some(idx);
-        }
-        idx += 1;
-    }
-    None
-}
-
 fn parse_inline_image_at(input: &str, start: usize) -> Option<InlineImageMatch<'_>> {
     let bytes = input.as_bytes();
     let subtype_start = start + DATA_IMAGE_PREFIX.len();
-    let subtype_end = scan_while(bytes, subtype_start, is_subtype_byte);
-    let subtype_len = subtype_end - subtype_start;
+    let subtype_len = bytes[subtype_start..]
+        .iter()
+        .take_while(|&&byte| is_subtype_byte(byte))
+        .count();
     if subtype_len == 0 || subtype_len > MAX_IMAGE_SUBTYPE_LEN {
         return None;
     }
+    let subtype_end = subtype_start + subtype_len;
     let marker = BASE64_MARKER.as_bytes();
     let marker_end = subtype_end + marker.len();
     let found_marker = bytes.get(subtype_end..marker_end)?;
@@ -259,14 +251,6 @@ fn parse_inline_image_at(input: &str, start: usize) -> Option<InlineImageMatch<'
         payload: &input[marker_end..payload_end],
         end: payload_end,
     })
-}
-
-fn scan_while(bytes: &[u8], start: usize, predicate: fn(u8) -> bool) -> usize {
-    let mut idx = start;
-    while idx < bytes.len() && predicate(bytes[idx]) {
-        idx += 1;
-    }
-    idx
 }
 
 fn is_subtype_byte(byte: u8) -> bool {
