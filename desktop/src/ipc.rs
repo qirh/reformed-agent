@@ -50,6 +50,8 @@ use crate::state::ThemePreference;
 mod connect;
 
 const ATTACH_MANAGED: &str = "Attach mode connects to the shared gateway on its own.";
+const ATTACH_RESTARTED: &str =
+    "Reconnecting to the shared gateway; this window connects once it answers.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,8 +156,10 @@ pub async fn connect_gateway<R: Runtime>(
     url: Option<String>,
 ) -> Result<ConnectOutcome, String> {
     // The attach loop's endpoint takes one-use tickets, never the profile's long-lived token.
-    if crate::owned::attach_loop_active(&app) {
-        return Err(ATTACH_MANAGED.to_owned());
+    match crate::owned::attach_loop_takes_connect(&app) {
+        Some(false) => return Err(ATTACH_MANAGED.to_owned()),
+        Some(true) => return Err(ATTACH_RESTARTED.to_owned()),
+        None => {}
     }
     connect_gateway_with_credential(app, url, None)
         .await

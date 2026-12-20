@@ -38,6 +38,8 @@ const OWNED_RECORD: &str = "desktop-interrupted.json";
 const SHARED_RECORD: &str = "desktop-detached.json";
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_ID_BYTES: usize = 128;
+/// How many completions in the session are remembered before the acknowledgement arrives.
+const EARLY_COMPLETIONS: usize = 8;
 
 const READ_ERROR: &str = "Could not verify the previous turn. A tool may already have run. \
                           Check the saved turn in this profile before reconnecting.";
@@ -202,8 +204,8 @@ struct Held {
     /// The turn may still finish on a connection; its completion retires the record.
     live: bool,
     admission_id: Option<String>,
-    /// The last admission that completed in this session before `admission_id` was known.
-    completed: Option<String>,
+    /// The first admissions that completed in this session before `admission_id` was known.
+    completed: Vec<String>,
 }
 
 /// Clears the held record. A record that changed on disk stays held, so nothing is sent over it.
@@ -298,7 +300,7 @@ impl TurnLedger {
             session_id: Some(session_id.to_owned()),
             live: true,
             admission_id: None,
-            completed: None,
+            completed: Vec::new(),
         });
         Ok(())
     }
@@ -314,7 +316,8 @@ impl TurnLedger {
         let settled = match reply {
             Ok(ack) if ack["status"] != "terminal" => {
                 turn.admission_id = ack["admission_id"].as_str().map(str::to_owned);
-                turn.admission_id.is_some() && turn.admission_id == turn.completed
+                let ours = turn.admission_id.as_ref();
+                ours.is_some_and(|id| turn.completed.contains(id))
             }
             Ok(_) | Err(RpcError::Rpc { .. }) => true,
             Err(_) => false,
@@ -339,7 +342,8 @@ impl TurnLedger {
         let finished = match (&turn.admission_id, sessions::explicit_message_id(note)) {
             (Some(ours), Some(theirs)) => *ours == theirs,
             (None, Some(theirs)) => {
-                turn.completed = Some(theirs);
+                turn.completed.push(theirs);
+                turn.completed.truncate(EARLY_COMPLETIONS);
                 false
             }
             (_, None) => true,
@@ -408,7 +412,7 @@ impl TurnLedger {
             session_id,
             live: admission_id.is_some(),
             admission_id,
-            completed: None,
+            completed: Vec::new(),
         };
         let mut held = self.lock();
         *held = Some(turn);

@@ -12,6 +12,8 @@ use crate::rpc::GatewayNotification;
 use crate::rpc::RpcError;
 use crate::state::AppState;
 
+use super::EARLY_COMPLETIONS;
+use super::MAX_ID_BYTES;
 use super::MAX_RECORD_BYTES;
 use super::OWNED_RECORD;
 use super::Outcome;
@@ -190,9 +192,20 @@ fn a_completion_before_the_acknowledgement_retires_only_a_matching_turn() {
 
     ledger.begin(&state, "s-1", "sub-2", "e").expect("records");
     ledger.complete(&complete("s-1", Some("adm-2")));
+    ledger.complete(&complete("s-1", Some("adm-other")));
     assert!(path.exists(), "the admission is not known yet");
     ledger.settle_submit(&Ok(json!({ "status": "started", "admission_id": "adm-2" })));
-    assert!(!path.exists() && !is_held(&ledger));
+    assert!(
+        !path.exists() && !is_held(&ledger),
+        "a later completion does not hide ours"
+    );
+
+    ledger.begin(&state, "s-1", "sub-3", "e").expect("records");
+    for n in 0..=EARLY_COMPLETIONS {
+        ledger.complete(&complete("s-1", Some(format!("adm-{n}").as_str())));
+    }
+    let remembered = ledger.lock().as_ref().map(|turn| turn.completed.len());
+    assert_eq!(remembered, Some(EARLY_COMPLETIONS), "the memory is bounded");
 }
 
 #[test]
@@ -256,6 +269,13 @@ fn untrusted_records_never_reach_the_gateway() {
     let valid = record_json(home.path(), "s-1").to_string();
     fs::write(&target.path, &valid).expect("write");
     assert!(matches!(read_saved(&target), Saved::Valid { .. }));
+    let longest = record_json(home.path(), &"a".repeat(MAX_ID_BYTES)).to_string();
+    fs::write(&target.path, &longest).expect("write");
+    assert!(matches!(read_saved(&target), Saved::Valid { .. }));
+    let mut largest = valid.as_bytes().to_vec();
+    largest.resize(usize::try_from(MAX_RECORD_BYTES).expect("fits"), b' ');
+    fs::write(&target.path, largest).expect("write");
+    assert!(matches!(read_saved(&target), Saved::Valid { .. }));
 
     let mut unknown_field = record_json(home.path(), "s-1");
     unknown_field["text"] = json!("the prompt");
@@ -267,7 +287,7 @@ fn untrusted_records_never_reach_the_gateway() {
         "{".to_owned(),
         valid[..valid.len() / 2].to_owned(),
         record_json(home.path(), "../escape").to_string(),
-        record_json(home.path(), &"a".repeat(129)).to_string(),
+        record_json(home.path(), &"a".repeat(MAX_ID_BYTES + 1)).to_string(),
         unknown_field.to_string(),
         other_profile.to_string(),
         odd_epoch.to_string(),

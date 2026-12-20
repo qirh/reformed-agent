@@ -39,10 +39,12 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// A ticket-only mock gateway and an attach-mode app whose resolver hands out `ticket`,
-/// counting each discovery and logging every published status.
+/// A ticket-only mock gateway and an attach-mode app whose resolver permanently refuses the
+/// first `refusals` discoveries and then hands out `ticket`, counting each discovery and logging
+/// every published status.
 fn attach_fixture(
     ticket: &str,
+    refusals: usize,
 ) -> (
     BlockingMockGateway,
     TempDir,
@@ -65,7 +67,9 @@ fn attach_fixture(
     let counted = Arc::clone(&calls);
     let ticket = ticket.to_owned();
     let resolve: Resolve = Arc::new(move || {
-        counted.fetch_add(1, Ordering::SeqCst);
+        if counted.fetch_add(1, Ordering::SeqCst) < refusals {
+            return Err("permanent: no shared gateway yet".to_owned());
+        }
         Ok((addr, GatewayToken::ticket(ticket.clone()).expect("ticket")))
     });
     let temp = TempDir::new().expect("tempdir");
@@ -78,7 +82,7 @@ fn attach_fixture(
 
 #[test]
 fn attach_mode_connects_with_the_ticket_and_reattaches_after_a_loss() {
-    let (server, _temp, app, calls, _) = attach_fixture(TICKET);
+    let (server, _temp, app, calls, _) = attach_fixture(TICKET, 0);
     let state = || app.state::<AppState>().gateway_status();
     wait_for("the first attachment", || state().state == "connected");
     assert_eq!(state().endpoint.as_deref(), Some(server.url.as_str()));
@@ -100,8 +104,29 @@ fn attach_mode_connects_with_the_ticket_and_reattaches_after_a_loss() {
 }
 
 #[test]
+fn a_stopped_attach_loop_restarts_on_connect() {
+    let (server, _temp, app, calls, _) = attach_fixture(TICKET, 1);
+    let state = || app.state::<AppState>().gateway_status();
+    wait_for("the refusal to stop the loop", || {
+        state().state == "stopped"
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let manual = tauri::async_runtime::block_on(connect_gateway(app.handle().clone(), None));
+    let restarted = manual
+        .map(|_| ())
+        .expect_err("never dialled with the profile token");
+    assert!(restarted.starts_with("Reconnecting"), "{restarted}");
+    wait_for("the reattachment", || state().state == "connected");
+    assert_eq!(state().endpoint.as_deref(), Some(server.url.as_str()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    shutdown(app.handle());
+}
+
+#[test]
 fn a_refused_ticket_is_reported_and_retried_not_connected() {
-    let (_server, _temp, app, calls, statuses) = attach_fixture("0123456789abcdef0123456789abcdef");
+    let (_server, _temp, app, calls, statuses) =
+        attach_fixture("0123456789abcdef0123456789abcdef", 0);
     wait_for("a retry", || calls.load(Ordering::SeqCst) >= 2);
     shutdown(app.handle());
     let states: Vec<String> = statuses

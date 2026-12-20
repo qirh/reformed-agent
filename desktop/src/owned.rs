@@ -30,6 +30,8 @@ struct OwnedSlot {
     active_run: u64,
     connected_gen: u64,
     stopped: bool,
+    /// The attach loop's resolver and clock, kept so Connect can restart a loop that stopped.
+    attach: Option<(Resolve, Arc<dyn Clock>)>,
 }
 
 /// Managed Tauri state owning the child gateway supervisor and its clean shutdown path.
@@ -53,6 +55,7 @@ impl OwnedGateway {
                 active_run: 0,
                 connected_gen: 0,
                 stopped: false,
+                attach: None,
             }),
         }
     }
@@ -145,6 +148,11 @@ pub(crate) fn start_attached_with_clock<R: Runtime>(
     clock: Option<Arc<dyn Clock>>,
 ) {
     let clock = clock.unwrap_or_else(|| Arc::new(SystemClock(std::time::Instant::now())));
+    app.state::<OwnedGateway>()
+        .inner
+        .lock()
+        .expect("owned gateway lock should not be poisoned")
+        .attach = Some((Arc::clone(&resolve), Arc::clone(&clock)));
     start_supervised(app, |on_change| {
         Supervisor::attach(resolve, clock, on_change)
     });
@@ -270,14 +278,28 @@ pub(crate) fn try_claim_run_generation<R: Runtime>(
     true
 }
 
-/// Whether the attach loop, not the user, connects this window to the shared gateway.
-pub(crate) fn attach_loop_active<R: Runtime>(app: &AppHandle<R>) -> bool {
-    let owned = app.state::<OwnedGateway>();
-    let slot = owned
-        .inner
-        .lock()
-        .expect("owned gateway lock should not be poisoned");
-    !app.state::<AppState>().is_owned_mode() && slot.supervisor.is_some()
+/// Whether the attach loop, not the user, connects this window to the shared gateway: `None`
+/// when it does not, `Some(true)` when a stopped loop was started again with its resolver.
+pub(crate) fn attach_loop_takes_connect<R: Runtime>(app: &AppHandle<R>) -> Option<bool> {
+    if app.state::<AppState>().is_owned_mode() {
+        return None;
+    }
+    let restart = {
+        let owned = app.state::<OwnedGateway>();
+        let slot = owned
+            .inner
+            .lock()
+            .expect("owned gateway lock should not be poisoned");
+        match slot.supervisor.as_ref()?.state() {
+            EngineState::Stopped { .. } => slot.attach.clone(),
+            _ => None,
+        }
+    };
+    let Some((resolve, clock)) = restart else {
+        return Some(false);
+    };
+    start_attached_with_clock(app, resolve, Some(clock));
+    Some(true)
 }
 
 /// Retires owned automatic recovery when the user commits an explicit gateway connection,
