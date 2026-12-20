@@ -761,6 +761,8 @@ mod tests {
         let ok = tmp.path().join("ok.json");
         std::fs::write(&ok, b"{}").expect("write ok");
         assert!(dead_targets::read_regular_file_bounded(&ok, 16).is_some());
+        assert!(dead_targets::read_regular_file_bounded(&ok, 2).is_some());
+        assert!(dead_targets::read_regular_file_bounded(&ok, 1).is_none());
 
         let big = tmp.path().join("big.json");
         std::fs::write(&big, vec![b' '; 32]).expect("write big");

@@ -409,6 +409,16 @@ mod mention_cache_tests {
     }
 
     #[test]
+    fn mention_pattern_cache_ignores_a_repeated_key() {
+        let mut cache = MentionPatternCache::new();
+        let key = vec!["hermes_repeat".to_string()];
+        cache.insert(key.clone(), Arc::new(Vec::new()));
+        cache.insert(key, Arc::new(Vec::new()));
+        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.map.len(), 1);
+    }
+
+    #[test]
     fn mention_pattern_compiler_enforces_regex_size_limit() {
         let oversized = vec!["a{1000}{1000}".to_string()];
         let compiled = compile_slack_mention_patterns(&oversized);
