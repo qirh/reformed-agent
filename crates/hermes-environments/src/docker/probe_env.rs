@@ -40,15 +40,19 @@ pub(super) const PROBE_BASE_ENV_KEYS: &[&str] = &[
     "PROGRAMFILES",
 ];
 
-/// Non-secret Docker CLI client routing and TLS path variables.
+/// Non-secret Docker CLI routing, trust policy and TLS settings.
 ///
 /// Secret-bearing variables such as `DOCKER_AUTH_CONFIG`, `DOCKER_PASSWORD`,
-/// `DOCKER_TOKEN`, and content-trust passphrases are intentionally excluded.
+/// `DOCKER_TOKEN`, content-trust passphrases and the SSH agent socket are
+/// intentionally excluded. SSH contexts must authenticate without an agent.
 pub(super) const DOCKER_CLIENT_ENV_KEYS: &[&str] = &[
     "DOCKER_HOST",
     "DOCKER_CONFIG",
     "DOCKER_CONTEXT",
+    "DOCKER_TLS",
     "DOCKER_TLS_VERIFY",
+    "DOCKER_CONTENT_TRUST",
+    "DOCKER_CONTENT_TRUST_SERVER",
     "DOCKER_CERT_PATH",
     "DOCKER_API_VERSION",
     "DOCKER_DEFAULT_PLATFORM",

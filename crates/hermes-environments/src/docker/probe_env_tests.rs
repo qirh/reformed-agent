@@ -51,7 +51,10 @@ fn expected_docker_child_vars() -> BTreeMap<&'static str, &'static str> {
         ("DOCKER_HOST", "tcp://127.0.0.1:2375"),
         ("DOCKER_CONFIG", "/tmp/probe-docker-cfg"),
         ("DOCKER_CONTEXT", "probe-ctx"),
+        ("DOCKER_TLS", "1"),
         ("DOCKER_TLS_VERIFY", "1"),
+        ("DOCKER_CONTENT_TRUST", "1"),
+        ("DOCKER_CONTENT_TRUST_SERVER", "https://trust.example.test"),
         ("DOCKER_CERT_PATH", "/tmp/probe-docker-certs"),
         ("XDG_RUNTIME_DIR", "/tmp/probe-xdg-run"),
     ])
