@@ -122,7 +122,6 @@ fn ha_new_validates_base_url() {
         "",
         "ftp://homeassistant.local:8123",
         cred.as_str(),
-        "http://ha.example.com:8123",
         "http://127.1:8123",
         "https://ha.example.com#frag",
         "https://ha.example.com?token=1",
@@ -148,16 +147,16 @@ fn ha_new_validates_base_url() {
         "http://[fe80::1]:8123",
         "http://localhost:8123",
         "https://ha.example.com",
+        "http://100.100.1.2:8123",
+        "http://ha.fritz.box:8123",
+        "http://ha.tailnet.ts.net:8123",
+        "http://ha.example.com:8123",
+        "http://93.184.216.34:8123",
+        "http://[2001:db8::1]:8123",
     ] {
         assert!(
             HomeAssistantAdapter::new(ha_config(ok.into())).is_ok(),
             "{ok}"
-        );
-    }
-    for bad_public in ["http://93.184.216.34:8123", "http://[2001:db8::1]:8123"] {
-        assert!(
-            HomeAssistantAdapter::new(ha_config(bad_public.into())).is_err(),
-            "{bad_public}"
         );
     }
 }

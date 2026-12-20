@@ -27,11 +27,7 @@ use hermes_core::traits::{ParseMode, PlatformAdapter};
 use crate::adapter::{AdapterProxyConfig, BasePlatformAdapter};
 use crate::gateway::IncomingMessage;
 
-#[cfg(feature = "whatsapp")]
-use super::whatsapp::http_guard;
-#[cfg(not(feature = "whatsapp"))]
-#[path = "whatsapp/http_guard.rs"]
-pub(super) mod http_guard;
+use super::http_guard;
 
 /// Chat id of the inbound event channel; replies to it become persistent notifications.
 pub const EVENTS_CHAT_ID: &str = "ha_events";
@@ -325,7 +321,7 @@ impl HomeAssistantAdapter {
             BasePlatformAdapter::new(&config.long_lived_token).with_proxy(config.proxy.clone());
         base.validate_token()?;
         let client =
-            http_guard::build_local_or_https_client(&base, &config.base_url, "Home Assistant")?;
+            http_guard::build_self_hosted_client(&base, &config.base_url, "Home Assistant")?;
         let set = |items: &[String]| items.iter().cloned().collect::<HashSet<_>>();
         let inner = HaInner {
             watch_domains: set(&config.watch_domains),

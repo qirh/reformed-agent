@@ -24,7 +24,6 @@ fn new_validates_server_url() {
     let cred = userinfo_url("https", "ntfy.sh");
     for bad in [
         "",
-        "http://ntfy.sh",
         cred.as_str(),
         "https://ntfy.sh#frag",
         "https://ntfy.sh?poll=1",
@@ -35,6 +34,41 @@ fn new_validates_server_url() {
             .err()
             .expect("invalid server URL must fail");
         assert!(err.to_string().contains("Invalid ntfy server URL"), "{err}");
+    }
+    for ok in [
+        "http://192.168.1.5",
+        "http://100.100.1.2:8080",
+        "http://ntfy.lan",
+        "http://ntfy",
+        "http://ntfy.sh",
+    ] {
+        assert!(
+            NtfyAdapter::new(test_config(ok.to_string())).is_ok(),
+            "{ok}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn consume_stream_caps_partial_line_length() {
+    for (len, capped) in [
+        (STREAM_LINE_MAX_BYTES, false),
+        (STREAM_LINE_MAX_BYTES + 1, true),
+    ] {
+        let line = vec![b'x'; len];
+        let (addr, srv) = spawn_raw_http_once(chunked_response("200 OK", &[line.as_slice()])).await;
+        let adapter = NtfyAdapter::new(test_config(format!("http://{addr}"))).expect("adapter");
+        adapter.inner.base.mark_running();
+        match NtfyAdapter::consume_stream(adapter.inner.clone()).await {
+            Ok(()) => assert!(!capped, "{len}-byte partial line must be refused"),
+            Err(e) => assert!(
+                capped
+                    && e.to_string()
+                        .contains("ntfy stream line exceeds 65536-byte limit"),
+                "{len}: {e}"
+            ),
+        }
+        srv.await.expect("srv");
     }
 }
 

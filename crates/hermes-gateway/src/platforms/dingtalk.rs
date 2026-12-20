@@ -26,13 +26,7 @@ use hermes_core::traits::{ParseMode, PlatformAdapter};
 use crate::adapter::{AdapterProxyConfig, BasePlatformAdapter};
 use crate::gateway::IncomingMessage;
 
-#[cfg(all(not(feature = "whatsapp"), feature = "homeassistant"))]
-use super::homeassistant::http_guard;
-#[cfg(feature = "whatsapp")]
-use super::whatsapp::http_guard;
-#[cfg(not(any(feature = "whatsapp", feature = "homeassistant")))]
-#[path = "whatsapp/http_guard.rs"]
-pub(super) mod http_guard;
+use super::http_guard;
 
 const CHATBOT_TOPIC: &str = "/v1.0/im/bot/messages/get";
 const SESSION_WEBHOOK_RE: &str = r"^https://api\.dingtalk\.com/";

@@ -115,28 +115,12 @@ fn is_parsed_loopback_host(host: Host<&str>) -> bool {
         )
 }
 
-fn is_local_network_host(host: Host<&str>) -> bool {
-    match host {
-        Host::Ipv4(ip) => ip.is_private() || ip.is_link_local(),
-        Host::Ipv6(ip) => {
-            (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80
-        }
-        Host::Domain(domain) => {
-            let bare = domain.trim_end_matches('.').to_ascii_lowercase();
-            !bare.contains('.')
-                || bare.ends_with(".local")
-                || bare.ends_with(".lan")
-                || bare.ends_with(".home.arpa")
-        }
-    }
-}
-
 fn check_loopback_and_scheme(
     scheme: &str,
     raw_host: &str,
     url: &Url,
     label: &str,
-    allow_lan_http: bool,
+    allow_any_http: bool,
 ) -> Result<bool, GatewayError> {
     let parsed_loopback = url.host().is_some_and(is_parsed_loopback_host);
     if parsed_loopback && !is_canonical_loopback(raw_host) {
@@ -144,8 +128,7 @@ fn check_loopback_and_scheme(
             "Invalid {label} URL: non-canonical loopback host"
         )));
     }
-    let lan_http = allow_lan_http && url.host().is_some_and(is_local_network_host);
-    if scheme.eq_ignore_ascii_case("http") && !parsed_loopback && !lan_http {
+    if scheme.eq_ignore_ascii_case("http") && !parsed_loopback && !allow_any_http {
         return Err(GatewayError::ConnectionFailed(format!(
             "Invalid {label} URL: must use https:// outside loopback"
         )));
@@ -156,7 +139,7 @@ fn check_loopback_and_scheme(
 fn validate_endpoint_url(
     raw: &str,
     label: &str,
-    allow_lan_http: bool,
+    allow_any_http: bool,
 ) -> Result<bool, GatewayError> {
     reject_bad_chars(raw, label)?;
     let (scheme, raw_host) = parse_raw_host(raw, label)?;
@@ -167,7 +150,7 @@ fn validate_endpoint_url(
             "Invalid {label} URL: query and fragment components are not allowed"
         )));
     }
-    check_loopback_and_scheme(scheme, raw_host, &url, label, allow_lan_http)
+    check_loopback_and_scheme(scheme, raw_host, &url, label, allow_any_http)
 }
 
 fn build_client(base: &BasePlatformAdapter, is_loopback: bool) -> Result<Client, GatewayError> {
@@ -183,7 +166,7 @@ fn build_client(base: &BasePlatformAdapter, is_loopback: bool) -> Result<Client,
     crate::adapter::build(builder)
 }
 
-#[cfg(any(feature = "whatsapp", feature = "dingtalk", feature = "ntfy", test))]
+#[cfg(any(feature = "whatsapp", feature = "dingtalk", test))]
 pub(crate) fn build_https_or_loopback_client(
     base: &BasePlatformAdapter,
     raw_url: &str,
@@ -193,8 +176,11 @@ pub(crate) fn build_https_or_loopback_client(
     build_client(base, is_loopback)
 }
 
-#[cfg(feature = "homeassistant")]
-pub(crate) fn build_local_or_https_client(
+/// For user-configured self-hosted servers: plain `http://` is accepted for
+/// any host (LAN, Tailscale, router domains), as the Home Assistant tool
+/// backend does. Redirect blocking, URL checks and loopback pinning still apply.
+#[cfg(any(feature = "homeassistant", feature = "ntfy"))]
+pub(crate) fn build_self_hosted_client(
     base: &BasePlatformAdapter,
     raw_url: &str,
     label: &str,
@@ -438,6 +424,31 @@ mod tests {
         let c3 = build_https_or_loopback_client(&base, remote_url, "remote").expect("c3");
         assert!(c3.get(remote_url).send().await.is_err());
         println!("{PROXY_CHILD_MARKER}");
+    }
+
+    #[tokio::test]
+    async fn bounded_readers_accept_a_body_of_exactly_the_limit() {
+        let base = BasePlatformAdapter::new("fixture-token");
+        let err_raw =
+            b"HTTP/1.1 500 Err\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".to_vec();
+        let (addr, srv) = spawn_raw_http_once(err_raw).await;
+        let url = format!("http://{addr}");
+        let client = build_https_or_loopback_client(&base, &url, "limit").expect("client");
+        let resp = client.get(&url).send().await.expect("send");
+        assert_eq!(read_bounded_error_body(resp, 4).await, "abcd");
+        srv.await.expect("srv");
+
+        let json_raw =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}".to_vec();
+        let (addr, srv) = spawn_raw_http_once(json_raw).await;
+        let url = format!("http://{addr}");
+        let client = build_https_or_loopback_client(&base, &url, "limit").expect("client");
+        let resp = client.get(&url).send().await.expect("send");
+        assert_eq!(
+            read_bounded_json_value(resp, 7).await.expect("json")["a"],
+            1
+        );
+        srv.await.expect("srv");
     }
 
     #[tokio::test]

@@ -23,19 +23,7 @@ use hermes_core::traits::{ParseMode, PlatformAdapter, SendMessageOptions};
 use crate::adapter::{AdapterProxyConfig, BasePlatformAdapter};
 use crate::gateway::IncomingMessage;
 
-#[cfg(all(
-    not(feature = "whatsapp"),
-    not(feature = "homeassistant"),
-    feature = "dingtalk"
-))]
-use super::dingtalk::http_guard;
-#[cfg(all(not(feature = "whatsapp"), feature = "homeassistant"))]
-use super::homeassistant::http_guard;
-#[cfg(feature = "whatsapp")]
-use super::whatsapp::http_guard;
-#[cfg(not(any(feature = "whatsapp", feature = "homeassistant", feature = "dingtalk")))]
-#[path = "whatsapp/http_guard.rs"]
-mod http_guard;
+use super::http_guard;
 
 pub const DEFAULT_SERVER: &str = "https://ntfy.sh";
 pub const ECHO_TAG: &str = "hermes-agent";
@@ -44,6 +32,8 @@ pub const MAX_MESSAGE_LENGTH: usize = 4096;
 const DEDUP_WINDOW: Duration = Duration::from_secs(300);
 const DEDUP_MAX: usize = 1000;
 const STREAM_TIMEOUT_SECONDS: u64 = 90;
+/// A partial stream line is never longer than this; messages are at most 4,096 characters.
+const STREAM_LINE_MAX_BYTES: usize = 64 * 1024;
 const RECONNECT_SECS: &[u64] = &[2, 5, 10, 30, 60];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,8 +173,7 @@ impl NtfyAdapter {
         let base =
             BasePlatformAdapter::new(config.token.clone().unwrap_or_else(|| config.topic.clone()))
                 .with_proxy(config.proxy.clone());
-        let client =
-            http_guard::build_https_or_loopback_client(&base, &config.server, "ntfy server")?;
+        let client = http_guard::build_self_hosted_client(&base, &config.server, "ntfy server")?;
         let inner = Arc::new(NtfyInner {
             config,
             client,
@@ -355,6 +344,11 @@ impl NtfyAdapter {
             // A response chunk can end inside a UTF-8 character.
             buffer.extend_from_slice(&chunk);
             Self::drain_stream_lines(&inner, &mut buffer).await;
+            if buffer.len() > STREAM_LINE_MAX_BYTES {
+                return Err(GatewayError::ConnectionFailed(format!(
+                    "ntfy stream line exceeds {STREAM_LINE_MAX_BYTES}-byte limit"
+                )));
+            }
         }
         Ok(())
     }

@@ -18,8 +18,9 @@ use hermes_core::traits::{ParseMode, PlatformAdapter};
 
 use crate::adapter::{AdapterProxyConfig, BasePlatformAdapter};
 
+use super::http_guard;
+
 mod context_trust;
-pub(super) mod http_guard;
 mod status_callbacks;
 pub use context_trust::{
     VerifiedWhatsAppMessage, WhatsAppContextKind, WhatsAppContextTrust, WhatsAppQuotedContext,
