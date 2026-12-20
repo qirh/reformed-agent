@@ -3,14 +3,12 @@
 use std::time::Duration;
 
 use reqwest::redirect::Policy;
-use reqwest::{Client, ClientBuilder, Response};
+use reqwest::{header, Client, ClientBuilder, Response, StatusCode};
 use serde_json::{json, Value};
 
-use crate::lumio::http_guard::{
-    loopback_addrs, validate_base_url, ValidatedBaseUrl, CONNECT_TIMEOUT,
-};
+use crate::http_guard::{loopback_addrs, validate_base_url, ValidatedBaseUrl, CONNECT_TIMEOUT};
 
-use super::{BillingError, DEFAULT_TIMEOUT_SECONDS};
+use super::{read_charge_acknowledgement, BillingError, CHARGE_PATH, DEFAULT_TIMEOUT_SECONDS};
 
 pub(super) const BILLING_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -39,6 +37,7 @@ pub(super) fn build_billing_client(validated: &ValidatedBaseUrl) -> Result<Clien
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs_f64(DEFAULT_TIMEOUT_SECONDS))
+        // Every 3xx is refused (the bearer token must not follow a redirect).
         .redirect(Policy::none())
         .referer(false)
         .user_agent(format!("reformed-agent/{}", env!("CARGO_PKG_VERSION")));
@@ -78,4 +77,57 @@ pub(super) fn parse_lenient_json(bytes: &[u8]) -> Value {
         return json!({});
     }
     serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| json!({}))
+}
+
+pub(super) async fn decode_updating_response(
+    resp: Response,
+    status: StatusCode,
+) -> Result<Value, BillingError> {
+    let bytes = read_bounded_response_bytes(resp, BILLING_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|_| BillingError::invalid_response(status))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| BillingError::invalid_response(status))?;
+    if text.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_str(text).map_err(|_| BillingError::invalid_response(status))
+    }
+}
+
+pub(super) async fn decode_response(
+    portal_base_url: &str,
+    updating: bool,
+    path: &str,
+    resp: Response,
+) -> Result<Value, BillingError> {
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(BillingError::redirect_rejected(status));
+    }
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if path == CHARGE_PATH && status.is_success() {
+        return read_charge_acknowledgement(resp).await;
+    }
+    if updating && status.is_success() {
+        return decode_updating_response(resp, status).await;
+    }
+    if !status.is_success() {
+        let bytes = read_bounded_response_bytes(resp, BILLING_MAX_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        return Err(BillingError::from_response(
+            status,
+            parse_lenient_json(&bytes),
+            retry_after,
+            portal_base_url,
+        ));
+    }
+    let bytes = read_bounded_response_bytes(resp, BILLING_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|_| BillingError::invalid_response(status))?;
+    Ok(parse_lenient_json(&bytes))
 }

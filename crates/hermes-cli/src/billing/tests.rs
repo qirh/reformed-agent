@@ -446,3 +446,25 @@ async fn handle_overview_confirm_and_extract_charge_id_contracts() {
             if msg == "Billing charge submission could not be confirmed. Check the charge in Nous Portal before submitting again."
     ));
 }
+
+#[tokio::test]
+async fn rejected_portal_url_is_reported_as_an_error_not_logged_out() {
+    let _guard = test_env_lock::lock_async().await;
+    let _env = set_portal_env(Some("http://portal.example.com"));
+    save_nous_auth_state(&sample_state(
+        "access".into(),
+        "https://portal.example".to_string(),
+    ))
+    .expect("save state");
+
+    let state = build_billing_state().await;
+    let error = state.error.as_deref().expect("rejected URL is surfaced");
+    assert!(error.contains("valid base URL"), "{error}");
+    let rendered = render_billing_state(&state);
+    assert!(rendered.contains("Last error:"), "{rendered}");
+    assert!(!rendered.contains("portal.example.com"), "{rendered}");
+    assert_eq!(
+        state.portal_url,
+        Some(fallback_portal_url(DEFAULT_PORTAL_BASE_URL))
+    );
+}

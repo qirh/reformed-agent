@@ -417,3 +417,30 @@ fn isolated_child_proves_loopback_bypasses_proxy_and_pins_localhost() {
         "loopback traffic must never hit proxy"
     );
 }
+
+#[test]
+fn bounded_reader_accepts_exactly_the_cap_and_rejects_one_more() {
+    let exact = vec![b'x'; 64];
+    let declared = http_guard::read_bounded_reader(Cursor::new(exact.clone()), Some(64), 64, &[])
+        .expect("declared body of exactly the cap");
+    assert_eq!(declared, exact);
+    let undeclared = http_guard::read_bounded_reader(Cursor::new(exact.clone()), None, 64, &[])
+        .expect("undeclared body of exactly the cap");
+    assert_eq!(undeclared, exact);
+
+    let over = http_guard::read_bounded_reader(Cursor::new(vec![b'x'; 65]), None, 64, &[])
+        .expect_err("undeclared body one byte over the cap");
+    assert!(over.contains("exceeded size limit"));
+}
+
+#[test]
+fn empty_localhost_labels_are_not_loopback_hosts() {
+    for raw in ["http://.localhost", "http://a..localhost"] {
+        let err = http_guard::validate_base_url(raw, "Lumio").expect_err(raw);
+        assert!(err.contains("HTTP is only allowed"), "{raw}: {err}");
+    }
+    for raw in ["https://.localhost", "https://a..localhost"] {
+        let valid = http_guard::validate_base_url(raw, "Lumio").expect(raw);
+        assert!(!valid.is_loopback(), "{raw}");
+    }
+}

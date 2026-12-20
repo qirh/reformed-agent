@@ -337,3 +337,43 @@ async fn isolated_child_proves_billing_loopback_bypasses_proxy() {
         "loopback billing traffic must bypass proxy"
     );
 }
+
+async fn read_raw_reply(
+    reply: String,
+    max_bytes: usize,
+) -> Result<Vec<u8>, http_guard::BoundedReadError> {
+    let (url, task) = spawn_async_raw_server(reply.into_bytes()).await;
+    let resp = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client")
+        .get(&url)
+        .send()
+        .await
+        .expect("raw reply");
+    let read = http_guard::read_bounded_response_bytes(resp, max_bytes).await;
+    task.await.expect("raw server");
+    read
+}
+
+#[tokio::test]
+async fn bounded_billing_reads_accept_exactly_the_cap_and_reject_one_more() {
+    let declared = |len: usize| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{}",
+            "x".repeat(len)
+        )
+    };
+    let chunked = |len: usize| {
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{len:x}\r\n{}\r\n0\r\n\r\n",
+            "x".repeat(len)
+        )
+    };
+    for build in [&declared as &dyn Fn(usize) -> String, &chunked] {
+        let exact = read_raw_reply(build(64), 64).await;
+        assert_eq!(exact.expect("body of exactly the cap").len(), 64);
+        let over = read_raw_reply(build(65), 64).await;
+        assert_eq!(over, Err(http_guard::BoundedReadError::TooLarge));
+    }
+}

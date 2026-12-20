@@ -463,65 +463,6 @@ impl NousBillingClient {
         .await
     }
 
-    async fn decode_updating_response(
-        resp: reqwest::Response,
-        status: StatusCode,
-    ) -> Result<Value, BillingError> {
-        let bytes =
-            http_guard::read_bounded_response_bytes(resp, http_guard::BILLING_MAX_RESPONSE_BYTES)
-                .await
-                .map_err(|_| BillingError::invalid_response(status))?;
-        let text =
-            std::str::from_utf8(&bytes).map_err(|_| BillingError::invalid_response(status))?;
-        if text.trim().is_empty() {
-            Ok(json!({}))
-        } else {
-            serde_json::from_str(text).map_err(|_| BillingError::invalid_response(status))
-        }
-    }
-
-    async fn decode_response(
-        &self,
-        updating: bool,
-        path: &str,
-        resp: reqwest::Response,
-    ) -> Result<Value, BillingError> {
-        let status = resp.status();
-        if status.is_redirection() {
-            return Err(BillingError::redirect_rejected(status));
-        }
-        let retry_after = resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        if path == CHARGE_PATH && status.is_success() {
-            return read_charge_acknowledgement(resp).await;
-        }
-        if updating && status.is_success() {
-            return Self::decode_updating_response(resp, status).await;
-        }
-        if !status.is_success() {
-            let bytes = http_guard::read_bounded_response_bytes(
-                resp,
-                http_guard::BILLING_MAX_RESPONSE_BYTES,
-            )
-            .await
-            .unwrap_or_default();
-            return Err(BillingError::from_response(
-                status,
-                http_guard::parse_lenient_json(&bytes),
-                retry_after,
-                &self.portal_base_url,
-            ));
-        }
-        let bytes =
-            http_guard::read_bounded_response_bytes(resp, http_guard::BILLING_MAX_RESPONSE_BYTES)
-                .await
-                .map_err(|_| BillingError::invalid_response(status))?;
-        Ok(http_guard::parse_lenient_json(&bytes))
-    }
-
     async fn request(
         &self,
         method: Method,
@@ -552,7 +493,7 @@ impl NousBillingClient {
             };
             BillingError::network(message)
         })?;
-        self.decode_response(updating, path, resp).await
+        http_guard::decode_response(&self.portal_base_url, updating, path, resp).await
     }
 }
 
@@ -570,9 +511,13 @@ pub async fn build_billing_state() -> BillingState {
                     .or_else(|| Some(fallback_portal_url(client.portal_base_url()))),
             ),
         },
-        Err(_) => {
+        Err(err) if err.kind == BillingErrorKind::Auth => {
             BillingState::logged_out(Some(fallback_portal_url(&resolve_portal_base_url(None))))
         }
+        Err(err) => BillingState::fail_open(
+            err.to_string(),
+            Some(fallback_portal_url(DEFAULT_PORTAL_BASE_URL)),
+        ),
     }
 }
 

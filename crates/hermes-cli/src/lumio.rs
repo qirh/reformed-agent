@@ -422,9 +422,7 @@ fn exchange_code_blocking(
     code: &str,
     redirect_uri: &str,
 ) -> Result<(String, String), String> {
-    let Ok(validated) = http_guard::validate_base_url(base_url, "Lumio") else {
-        return Err("Could not reach the token endpoint".to_string());
-    };
+    let validated = http_guard::validate_base_url(base_url, "Lumio")?;
     let client = http_guard::build_blocking_client(&validated, http_guard::LUMIO_REQUEST_TIMEOUT)?;
     let body = serde_json::json!({
         "grant_type": "authorization_code",
