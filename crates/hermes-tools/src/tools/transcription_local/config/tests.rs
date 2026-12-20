@@ -80,6 +80,11 @@ fn language_falls_back_from_local_to_global_to_english() {
     assert_eq!(language(json!({"language": ""})), "auto");
     assert_eq!(language(json!({"local": {}})), "en");
     assert_eq!(language(json!({"language": "AUTO"})), "auto");
+    for code in ["", "auto"] {
+        assert!(LocalConfig::from_stt(&json!({"language": code}))
+            .warnings
+            .is_empty());
+    }
     assert_eq!(language(json!({"language": "yue"})), "yue");
     assert_eq!(language(json!({"language": "haw-US"})), "haw");
 

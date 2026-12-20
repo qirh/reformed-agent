@@ -432,6 +432,13 @@ async fn remove_deletes_one_model_or_everything_but_the_lock() {
         remove(&layout, &sources, Some("base"), false).unwrap(),
         "Model base is not installed."
     );
+    std::fs::create_dir(&model).unwrap();
+    let err = error(remove(&layout, &sources, Some("base"), false));
+    assert!(
+        err.starts_with(&format!("cannot remove {}", model.display())),
+        "{err}"
+    );
+    assert!(model.is_dir());
     assert!(remove(&layout, &sources, None, true)
         .unwrap()
         .starts_with("Removed the local"));
@@ -440,6 +447,21 @@ async fn remove_deletes_one_model_or_everything_but_the_lock() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(left, [layout.lock_path()]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_removal_does_not_follow_a_linked_models_folder() {
+    let (_server, pins) = site(Archive::Zip).await;
+    let home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(home.path());
+    std::fs::create_dir_all(&layout.root).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join(pins.models[0].download.file);
+    std::fs::write(&file, b"keep").unwrap();
+    std::os::unix::fs::symlink(outside.path(), layout.models_dir()).unwrap();
+    assert!(error(remove(&layout, &sources(pins), Some("base"), false)).contains("link"));
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
 }
 
 #[test]

@@ -136,10 +136,10 @@ fn warn_gpu_keys(local: &Value, warnings: &mut Vec<String>) {
 }
 
 /// The `stt` block of `config.yaml`, or null when there is none.
-pub fn load_stt_config() -> Value {
-    hermes_config::load_config_keeping_env(None)
-        .map(|config| config.stt)
-        .unwrap_or(Value::Null)
+pub fn load_stt_config() -> Result<Value, String> {
+    hermes_config::loader::load_stt_config().map_err(|_| {
+        "Cannot read speech-to-text settings. Check the configuration before transcribing.".into()
+    })
 }
 
 /// The arguments upstream gives `whisper-cli` (`whisper_cpp.py:53-56`), with the

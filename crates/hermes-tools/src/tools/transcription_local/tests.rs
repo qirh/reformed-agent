@@ -103,7 +103,7 @@ fn nothing_installed_names_the_install_command() {
         err.contains("run `reformed stt install --model small`"),
         "{err}"
     );
-    assert!(!installed(tmp.path(), &stt));
+    assert!(!installed(tmp.path(), &config));
 
     // The binary and model alone are not enough while VAD is on.
     std::fs::write(&binary, b"engine").unwrap();
@@ -113,7 +113,7 @@ fn nothing_installed_names_the_install_command() {
     std::fs::write(layout.file(&pins::VAD), b"vad").unwrap();
     assert!(present(&layout, &config, &host).is_ok());
     // Presence is all autodetection checks; hashes are checked before a run.
-    assert!(installed(tmp.path(), &stt));
+    assert!(installed(tmp.path(), &config));
 
     let unknown = LocalConfig::from_stt(&json!({"local": {"model": "huge"}}));
     let err = present(&layout, &unknown, &host).unwrap_err();
@@ -196,6 +196,13 @@ fn files_and_folders_are_checked_before_use() {
     assert_eq!(sha256_of(&mut &b"engine"[..]).unwrap(), sha);
 }
 
+#[test]
+fn windows_reparse_points_include_junctions() {
+    assert!(!is_reparse_point(0x10));
+    assert!(is_reparse_point(0x400));
+    assert!(is_reparse_point(0x410));
+}
+
 #[cfg(unix)]
 #[test]
 fn links_are_refused() {
@@ -204,6 +211,7 @@ fn links_are_refused() {
     std::fs::write(&file, b"engine").unwrap();
     let link = tmp.path().join("link");
     std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(is_link(&std::fs::symlink_metadata(&link).unwrap()));
     let sha = hex::encode(Sha256::digest(b"engine"));
     assert!(check_file(&link, None, &sha)
         .unwrap_err()
@@ -256,6 +264,17 @@ fn a_model_is_hashed_again_only_when_its_stamp_changes() {
     let when = std::fs::metadata(&path).unwrap().modified().unwrap();
     verify_model(&layout, &download, false).unwrap();
     assert!(layout.stamp_path(&download).is_file());
+    let changed_hash = pin(download.file, b"other bytes");
+    assert!(verify_model(&layout, &changed_hash, false)
+        .unwrap_err()
+        .contains("pinned SHA-256"));
+    let changed_size = Download {
+        size: 10,
+        ..download
+    };
+    assert!(verify_model(&layout, &changed_size, false)
+        .unwrap_err()
+        .contains("not the pinned 10"));
 
     // Same size, time and file: accepted on the record without hashing, so even a
     // same-size change that kept the time passes until something forces a hash.
@@ -287,6 +306,24 @@ fn a_model_is_hashed_again_only_when_its_stamp_changes() {
 }
 
 #[test]
+fn recording_a_pin_never_overwrites_another_file_through_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = Layout::new(tmp.path());
+    let download = pin("ggml-fixture.bin", b"m");
+    std::fs::create_dir_all(layout.models_dir()).unwrap();
+    std::fs::write(layout.file(&download), b"m").unwrap();
+    let other = tmp.path().join("other");
+    std::fs::write(&other, b"keep").unwrap();
+    std::fs::hard_link(&other, layout.stamp_path(&download)).unwrap();
+    verify_model(&layout, &download, false).unwrap();
+    assert_eq!(std::fs::read(other).unwrap(), b"keep");
+    assert_ne!(
+        std::fs::read(layout.stamp_path(&download)).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
 fn a_stamp_that_cannot_be_written_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let layout = Layout::new(tmp.path());
@@ -304,7 +341,7 @@ async fn the_tool_names_the_install_command_when_nothing_is_installed() {
     let tmp = tempfile::tempdir().unwrap();
     let err = run_tool(
         tmp.path(),
-        &json!({"provider": "local"}),
+        LocalConfig::from_stt(&json!({"provider": "local"})),
         "clip.wav",
         Some("en"),
     )

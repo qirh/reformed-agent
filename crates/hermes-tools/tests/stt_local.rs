@@ -133,7 +133,14 @@ impl Fixture {
         audio: &Path,
         language: Option<&str>,
     ) -> Result<String, String> {
-        local::transcribe_on(&self.home, &stt, audio, language, self.host()).await
+        local::transcribe_on(
+            &self.home,
+            local::LocalConfig::from_stt(&stt),
+            audio,
+            language,
+            self.host(),
+        )
+        .await
     }
 
     fn recorded(&self, dir: &Path, what: &str) -> Vec<String> {
@@ -214,7 +221,7 @@ async fn the_tool_result_names_the_local_provider() {
     let f = Fixture::new("ok");
     let out = local::run_tool_on(
         &f.home,
-        &json!({"local": {"vad": false}}),
+        local::LocalConfig::from_stt(&json!({"local": {"vad": false}})),
         &f.audio.to_string_lossy(),
         None,
         f.host(),
@@ -230,6 +237,36 @@ async fn the_tool_result_names_the_local_provider() {
     let args = f.recorded(&f.runtime_dir, "whisper-cli-args.txt");
     assert!(!args.contains(&"--vad".to_string()));
     assert!(args.contains(&"en".to_string()));
+}
+
+#[tokio::test]
+async fn the_tool_runs_and_reports_the_selected_model() {
+    let mut f = Fixture::new("ok");
+    let small = pin("ggml-small.bin", b"selected model");
+    let model = f.layout.file(&small);
+    std::fs::write(&model, b"selected model").unwrap();
+    f.pins.models = leak(vec![Model {
+        name: "small",
+        download: small,
+    }]);
+    let mut config = local::LocalConfig::from_stt(&Value::Null);
+    config.model = "small".into();
+    let out = local::run_tool_on(
+        &f.home,
+        config,
+        f.audio.to_str().unwrap(),
+        Some("fr"),
+        f.host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["model"],
+        "small"
+    );
+    let args = f.recorded(&f.runtime_dir, "whisper-cli-args.txt");
+    assert_eq!(args[1], model.to_str().unwrap());
+    assert!(args.contains(&"fr".to_string()));
 }
 
 #[tokio::test]
@@ -272,6 +309,27 @@ async fn a_time_limit_ends_the_engine_and_everything_it_started() {
     let before = std::fs::metadata(&beat).unwrap().len();
     assert!(before > 0);
     tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(std::fs::metadata(&beat).unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn cancellation_ends_the_helper_tree() {
+    let f = Fixture::new("sleep-with-child");
+    let beat = f.runtime_dir.join("heartbeat.txt");
+    let mut run = Box::pin(f.run(Value::Null, &f.audio, None));
+    tokio::select! {
+        result = &mut run => panic!("helper exited early: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("no heartbeat"),
+        () = async {
+            while !std::fs::metadata(&beat).is_ok_and(|m| m.len() > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    drop(run);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = std::fs::metadata(&beat).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(std::fs::metadata(&beat).unwrap().len(), before);
 }
 
@@ -353,6 +411,43 @@ async fn a_transcription_does_not_start_whilst_files_are_being_changed() {
     assert!(!f.engine_ran());
     drop(installing);
     assert!(f.run(Value::Null, &f.audio, None).await.is_ok());
+}
+
+#[tokio::test]
+async fn relative_recordings_reach_both_helpers_as_absolute_paths() {
+    let f = Fixture::new("ok");
+    std::fs::copy(FAKE, f.bin_dir.join(FFMPEG)).unwrap();
+    let clips = tempfile::tempdir_in(".").unwrap();
+    for (file, dir, log, index) in [
+        ("clip.WAV", &f.runtime_dir, "whisper-cli-args.txt", 3),
+        ("clip.ogg", &f.bin_dir, "ffmpeg-args.txt", 5),
+    ] {
+        let path = Path::new(clips.path().file_name().unwrap()).join(file);
+        std::fs::write(&path, b"recording").unwrap();
+        f.run(Value::Null, &path, None).await.unwrap();
+        assert_eq!(
+            Path::new(&f.recorded(dir, log)[index]),
+            std::path::absolute(&path).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn successful_ffmpeg_exit_cannot_hide_a_missing_or_truncated_recording() {
+    let f = Fixture::new("ok");
+    std::fs::copy(FAKE, f.bin_dir.join(FFMPEG)).unwrap();
+    let ogg = f.root.join("voice.ogg");
+    std::fs::write(&ogg, b"OggS").unwrap();
+    for (mode, message) in [
+        ("limit", "refusing a partial transcript"),
+        ("over", "refusing a partial transcript"),
+        ("no-output", "cannot read converted audio"),
+    ] {
+        std::fs::write(f.bin_dir.join("ffmpeg-mode.txt"), mode).unwrap();
+        let err = f.run(Value::Null, &ogg, None).await.unwrap_err();
+        assert!(err.contains(message), "{err}");
+        assert!(!f.engine_ran());
+    }
 }
 
 #[tokio::test]

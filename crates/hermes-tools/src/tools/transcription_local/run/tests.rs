@@ -39,6 +39,7 @@ fn helpers_get_only_the_variables_they_need() {
     assert_eq!(host.os, std::env::consts::OS);
     assert_eq!(host.arch, std::env::consts::ARCH);
     assert_eq!(host.pins, Pins::OFFICIAL);
+    assert!(host.env.iter().any(|(key, _)| key == "PATH"));
     for (name, _) in &host.env {
         assert!(
             ["PATH", "SYSTEMROOT", "TEMP", "TMP"].contains(&name.to_str().unwrap()),
@@ -118,7 +119,26 @@ async fn helper_stderr_capture_is_capped_at_max_log_bytes() {
     .unwrap();
     assert!(status.success());
     let len = std::fs::metadata(&log).unwrap().len() as usize;
-    assert_eq!(len, MAX_LOG_BYTES);
+    assert_eq!(len, 65_536);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_normal_exit_reaps_the_leader_and_ends_remaining_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let status = run_tree(
+        Path::new("sh"),
+        &["-c".into(), "(sleep 1; echo alive > late) & exit 17".into()],
+        tmp.path(),
+        helper_env(),
+        Duration::from_secs(5),
+        &tmp.path().join("log"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.code(), Some(17));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!tmp.path().join("late").exists());
 }
 
 #[tokio::test]

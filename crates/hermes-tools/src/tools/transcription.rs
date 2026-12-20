@@ -17,7 +17,7 @@
 //! `stt.provider` in `config.yaml`) runs the whisper.cpp engine `reformed stt install`
 //! put on disk; with no provider named, it is chosen only once that install is present.
 //!
-//! The output JSON includes `transport: "managed" | "direct"` for
+//! The output JSON includes `transport: "managed" | "direct" | "local"` for
 //! observability.
 
 use std::path::Path;
@@ -150,13 +150,29 @@ fn requested_provider(argument: Option<&str>, stt: &Value) -> Option<String> {
         })
 }
 
-/// Whether to run the local engine: when `local` is named, or when no provider is named
-/// and the local install is present.
-fn local_selected(provider: Option<&str>, home: &Path, stt: &Value) -> bool {
-    match provider {
-        Some(provider) => normalize_provider_name(provider) == Some("local"),
-        None => transcription_local::installed(home, stt),
+/// Gateway requests without tool arguments use the same routing as the tool.
+pub fn use_local_transcription(home: &Path, stt: &Value) -> bool {
+    local_config(requested_provider(None, stt).as_deref(), home, stt, None).is_some()
+}
+
+/// An override can select an installed model, but must never redirect a local
+/// recording to the cloud just because the requested model is missing.
+fn local_config(
+    provider: Option<&str>,
+    home: &Path,
+    stt: &Value,
+    model: Option<&str>,
+) -> Option<transcription_local::LocalConfig> {
+    if provider.is_some_and(|name| normalize_provider_name(name) != Some("local")) {
+        return None;
     }
+    let mut config = transcription_local::LocalConfig::from_stt(stt);
+    let selected = provider.is_some() || transcription_local::installed(home, &config);
+    if let Some(model) = model {
+        config.model = model.to_owned();
+    }
+    (selected || (model.is_some() && transcription_local::installed(home, &config)))
+        .then_some(config)
 }
 
 pub(crate) fn normalize_stt_model(provider: &str, requested: Option<&str>) -> String {
@@ -401,11 +417,11 @@ impl ToolHandler for TranscriptionHandler {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let stt = transcription_local::load_stt_config();
+        let stt = transcription_local::load_stt_config().map_err(ToolError::ExecutionFailed)?;
         let provider = requested_provider(provider, &stt);
         let home = hermes_config::hermes_home();
-        if local_selected(provider.as_deref(), &home, &stt) {
-            return transcription_local::run_tool(&home, &stt, path, language).await;
+        if let Some(config) = local_config(provider.as_deref(), &home, &stt, model) {
+            return transcription_local::run_tool(&home, config, path, language).await;
         }
 
         let managed = resolve_managed_tool_gateway("openai-audio", ResolveOptions::default());
@@ -541,6 +557,8 @@ mod tests {
                 "MISTRAL_API_KEY",
                 "HERMES_STT_PROVIDER",
                 "STT_PROVIDER",
+                "HERMES_IGNORE_USER_CONFIG",
+                "HERMES_MANAGED_DIR",
                 "STT_OPENAI_MODEL",
                 "STT_GROQ_MODEL",
                 "STT_MISTRAL_MODEL",
@@ -841,10 +859,10 @@ mod tests {
         assert_eq!(requested_provider(None, &stt).as_deref(), Some("mistral"));
 
         let home = tempfile::tempdir().unwrap();
-        assert!(local_selected(Some("LOCAL"), home.path(), &Value::Null));
-        assert!(!local_selected(Some("openai"), home.path(), &Value::Null));
+        assert!(local_config(Some("LOCAL"), home.path(), &Value::Null, None).is_some());
+        assert!(local_config(Some("openai"), home.path(), &Value::Null, None).is_none());
         // With nothing named, local is picked only once it is installed.
-        assert!(!local_selected(None, home.path(), &Value::Null));
+        assert!(local_config(None, home.path(), &Value::Null, None).is_none());
         assert_eq!(normalize_provider_name(" Local "), Some("local"));
     }
 
@@ -881,6 +899,16 @@ mod tests {
 
         let by_argument = json!({"audio_path": audio.to_string_lossy(), "provider": "local"});
         check(h.execute(by_argument).await.unwrap_err());
+        let err = h
+            .execute(json!({
+                "audio_path": audio, "provider": "local", "model": " unlisted "
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("model \"unlisted\" is not one of"),
+            "{err}"
+        );
         let unnamed = json!({"audio_path": audio.to_string_lossy()});
         std::env::set_var("HERMES_STT_PROVIDER", "local");
         check(h.execute(unnamed.clone()).await.unwrap_err());
@@ -892,6 +920,66 @@ mod tests {
         .unwrap();
         check(h.execute(unnamed).await.unwrap_err());
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn broken_settings_never_route_a_recording_to_a_hosted_endpoint() {
+        let scope = EnvScope::new();
+        let server = untouched_server().await;
+        let home = scope._tmp.path();
+        let audio = home.join("clip.wav");
+        std::fs::write(&audio, b"RIFF").unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        std::env::set_var("HERMES_MANAGED_DIR", managed.path());
+        for (path, content) in [
+            (home.join("config.yaml"), "stt: [broken"),
+            (home.join("config.yaml"), "stt: 42"),
+            (home.join("cli-config.yaml"), "stt: {provider: 42}"),
+            (home.join("gateway.json"), "{"),
+            (managed.path().join("config.yaml"), "stt: [broken"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let err = TranscriptionHandler
+                .execute(json!({"audio_path": audio}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Cannot read speech-to-text settings"),
+                "{err}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        server.verify().await;
+    }
+
+    #[test]
+    fn speech_settings_preserve_layer_priority_and_the_managed_override() {
+        let scope = EnvScope::new();
+        let home = scope._tmp.path();
+        let managed = tempfile::tempdir().unwrap();
+        std::env::set_var("HERMES_MANAGED_DIR", managed.path());
+        std::fs::write(
+            home.join("gateway.json"),
+            r#"{"stt":{"provider":"openai","language":"en"}}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("config.yaml"), "stt: {provider: local}").unwrap();
+        std::fs::write(home.join("cli-config.yaml"), "stt: {language: fr}").unwrap();
+        assert_eq!(
+            transcription_local::load_stt_config().unwrap(),
+            json!({"provider": "local", "language": "fr"})
+        );
+        std::fs::write(managed.path().join("config.yaml"), "stt: {language: de}").unwrap();
+        assert_eq!(
+            transcription_local::load_stt_config().unwrap(),
+            json!({"provider": "local", "language": "de"})
+        );
+        std::env::set_var("HERMES_IGNORE_USER_CONFIG", "1");
+        assert_eq!(
+            transcription_local::load_stt_config().unwrap(),
+            json!({"language": "de"})
+        );
     }
 
     #[tokio::test]
@@ -924,6 +1012,45 @@ mod tests {
                 .contains("does not match its pinned SHA-256"),
             "{err}"
         );
+        let request = json!({"audio_path": home.join("clip.wav"), "model": " small "});
+        let err = TranscriptionHandler
+            .execute(request.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("install --model small"), "{err}");
+        std::fs::rename(models.join("ggml-base.bin"), models.join("ggml-small.bin")).unwrap();
+        let err = TranscriptionHandler.execute(request).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match its pinned SHA-256"),
+            "{err}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_tool_sends_a_trimmed_language_hint() {
+        let scope = EnvScope::new();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::body_string_contains(
+            "name=\"language\"\r\n\r\nfr\r\n",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"text": "bonjour"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        std::env::set_var("OPENAI_API_KEY", "fixture");
+        std::env::set_var("STT_OPENAI_BASE_URL", format!("{}/v1", server.uri()));
+        let audio = scope._tmp.path().join("clip.wav");
+        std::fs::write(&audio, b"RIFF").unwrap();
+        TranscriptionHandler
+            .execute(json!({
+                "audio_path": audio, "provider": "openai", "language": " fr "
+            }))
+            .await
+            .unwrap();
         server.verify().await;
     }
 

@@ -226,9 +226,14 @@ fn present(
 }
 
 /// Whether autodetection may pick `local`: everything a transcription needs is on disk.
-pub fn installed(home: &Path, stt: &Value) -> bool {
-    let config = LocalConfig::from_stt(stt);
-    present(&Layout::new(home), &config, &Host::this()).is_ok()
+pub(super) fn installed(home: &Path, config: &LocalConfig) -> bool {
+    present(&Layout::new(home), config, &Host::this()).is_ok()
+}
+
+#[cfg(any(windows, test))]
+fn is_reparse_point(attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// Whether `meta` is a symbolic link or, on Windows, any reparse point (a junction or a
@@ -237,8 +242,7 @@ fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if is_reparse_point(meta.file_attributes()) {
             return true;
         }
     }
@@ -311,7 +315,7 @@ pub fn verify_runtime(dir: &Path, runtime: &Runtime) -> Result<(), String> {
 }
 
 /// The size, modification time and identity of the file at `path`.
-fn stamp(path: &Path) -> Result<String, String> {
+fn stamp(path: &Path, download: &Download) -> Result<String, String> {
     let meta = regular_file(path)?;
     let file = File::open(path).map_err(|e| format!("cannot read {} ({e})", path.display()))?;
     let modified = meta
@@ -321,14 +325,25 @@ fn stamp(path: &Path) -> Result<String, String> {
         .map_or(0, |since| since.as_nanos());
     let id = hermes_config::file_identity_from_file(&file);
     let (volume, number) = id.map_or((0, 0), |id| (id.volume, id.file));
-    Ok(format!("{} {modified} {volume} {number}", meta.len()))
+    Ok(format!(
+        "{} {modified} {volume} {number} {} {}",
+        meta.len(),
+        download.size,
+        download.sha256
+    ))
 }
 
 /// Notes that the model file was just hashed correctly, as it now stands.
 pub fn record_verified(layout: &Layout, download: &Download) -> Result<(), String> {
+    use std::io::Write;
+
     let path = layout.stamp_path(download);
-    std::fs::write(&path, stamp(&layout.file(download))?)
-        .map_err(|e| format!("cannot write {} ({e})", path.display()))
+    let value = stamp(&layout.file(download), download)?;
+    let failed = |e: std::io::Error| format!("cannot write {} ({e})", path.display());
+    let mut temp = tempfile::NamedTempFile::new_in(layout.models_dir()).map_err(failed)?;
+    temp.write_all(value.as_bytes()).map_err(failed)?;
+    temp.persist(&path).map_err(|e| failed(e.error))?;
+    Ok(())
 }
 
 /// Checks a model or VAD file: hashed in full when `force` is set or when its size,
@@ -336,9 +351,12 @@ pub fn record_verified(layout: &Layout, download: &Download) -> Result<(), Strin
 /// accepted on that record.
 pub fn verify_model(layout: &Layout, download: &Download, force: bool) -> Result<(), String> {
     let path = layout.file(download);
-    let current = stamp(&path)?;
-    let recorded = std::fs::read_to_string(layout.stamp_path(download)).ok();
-    if !force && recorded.as_deref() == Some(current.as_str()) {
+    let current = stamp(&path, download)?;
+    let record = layout.stamp_path(download);
+    if !force
+        && regular_file(&record).is_ok_and(|meta| meta.len() == current.len() as u64)
+        && std::fs::read_to_string(&record).is_ok_and(|text| text == current)
+    {
         return Ok(());
     }
     check_file(&path, Some(download.size), download.sha256)?;
@@ -384,18 +402,24 @@ pub async fn transcribe(
     audio: &Path,
     language: Option<&str>,
 ) -> Result<String, String> {
-    transcribe_on(home, stt, audio, language, Host::this()).await
+    transcribe_on(
+        home,
+        LocalConfig::from_stt(stt),
+        audio,
+        language,
+        Host::this(),
+    )
+    .await
 }
 
 /// [`transcribe`] for `host`.
 pub async fn transcribe_on(
     home: &Path,
-    stt: &Value,
+    mut config: LocalConfig,
     audio: &Path,
     language: Option<&str>,
     host: Host,
 ) -> Result<String, String> {
-    let mut config = LocalConfig::from_stt(stt);
     if let Some(language) = language.map(str::trim).filter(|l| !l.is_empty()) {
         config.language = language_code(language, &mut config.warnings);
     }
@@ -432,27 +456,28 @@ pub async fn transcribe_on(
 /// The `transcription` tool's result for the local engine.
 pub async fn run_tool(
     home: &Path,
-    stt: &Value,
+    config: LocalConfig,
     audio_path: &str,
     language: Option<&str>,
 ) -> Result<String, ToolError> {
-    run_tool_on(home, stt, audio_path, language, Host::this()).await
+    run_tool_on(home, config, audio_path, language, Host::this()).await
 }
 
 /// [`run_tool`] for `host`.
 pub async fn run_tool_on(
     home: &Path,
-    stt: &Value,
+    config: LocalConfig,
     audio_path: &str,
     language: Option<&str>,
     host: Host,
 ) -> Result<String, ToolError> {
-    let text = transcribe_on(home, stt, Path::new(audio_path), language, host)
+    let model = config.model.clone();
+    let text = transcribe_on(home, config, Path::new(audio_path), language, host)
         .await
         .map_err(ToolError::ExecutionFailed)?;
     Ok(serde_json::json!({
         "audio_path": audio_path,
-        "model": LocalConfig::from_stt(stt).model,
+        "model": model,
         "provider": "local",
         "text": text,
         "transport": "local",

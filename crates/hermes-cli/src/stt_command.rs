@@ -70,9 +70,12 @@ pub async fn run(action: SttAction) -> Result<(), AgentError> {
             )
             .await?
         }
-        SttAction::Status { verify } => {
-            status(&layout, &sources, &local::load_stt_config(), verify)?
-        }
+        SttAction::Status { verify } => status(
+            &layout,
+            &sources,
+            &local::load_stt_config().map_err(failed)?,
+            verify,
+        )?,
         SttAction::Remove { model, all } => remove(&layout, &sources, model.as_deref(), all)?,
     };
     println!("{report}");
@@ -414,6 +417,9 @@ pub(crate) fn remove(
         ))
     })?;
     let path = layout.file(&model.download);
+    if layout.models_dir().exists() {
+        local::check_dir(&layout.models_dir()).map_err(failed)?;
+    }
     if !path.exists() {
         return Ok(format!("Model {} is not installed.", model.name));
     }
@@ -434,12 +440,17 @@ fn gone(path: &Path, result: std::io::Result<()>) -> Result<(), AgentError> {
 fn remove_all(layout: &Layout) -> Result<String, AgentError> {
     let entries = std::fs::read_dir(&layout.root)
         .map_err(|e| failed(format!("cannot read {} ({e})", layout.root.display())))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| failed(format!("cannot read {} ({e})", layout.root.display())))?;
         let path = entry.path();
         if path == layout.lock_path() {
             continue;
         }
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let is_dir = entry
+            .file_type()
+            .map_err(|e| failed(format!("cannot inspect {} ({e})", path.display())))?
+            .is_dir();
         gone(
             &path,
             if is_dir {

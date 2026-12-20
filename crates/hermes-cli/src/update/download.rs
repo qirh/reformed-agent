@@ -91,7 +91,16 @@ pub(crate) async fn fetch_to_file(
         |e: std::io::Error| AgentError::Io(format!("cannot write {} ({e})", part.0.display()));
     let read_error = |e: reqwest::Error| download_error(&name, e);
     let mut response = open_pinned(client, url, &name, size).await?;
-    let mut file = tokio::fs::File::create(&part.0)
+    // Discard a stale name without ever truncating an existing link target.
+    if let Err(err) = tokio::fs::remove_file(&part.0).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(write_error(err));
+        }
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part.0)
         .await
         .map_err(write_error)?;
     let mut hasher = Sha256::new();

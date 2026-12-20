@@ -106,7 +106,7 @@ pub(super) fn spawn_in_own_session(cmd: &mut Command) -> io::Result<(Child, Proc
 /// process id, and the group id it leads, cannot be reused until the caller
 /// reaps it. Returns false, without waiting, when `pid` cannot be waited on.
 #[cfg(unix)]
-pub(super) async fn wait_unreaped(pid: u32) -> bool {
+pub async fn wait_unreaped(pid: u32) -> bool {
     use tokio::signal::unix::{signal, SignalKind};
 
     wait_unreaped_with(pid, signal(SignalKind::child()).ok()).await
@@ -375,11 +375,13 @@ impl ProcessTree {
     }
 }
 
-/// Sends `signal` to every process in group `group`.
+/// Sends `signal` to every process in group `group`, refusing to signal a
+/// non-positive, broadcast (`1`), or this process's own process group.
 #[cfg(unix)]
 fn kill_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: kill(2) with a negative pid signals a process group and
-    // touches no memory.
+    hermes_core::subprocess::validate_signal_group(group)?;
+    // SAFETY: kill(2) with a negative group > 1 signals another
+    // process group and touches no memory.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if unsafe { libc::kill(-group, signal) } == 0 {
         Ok(())

@@ -244,11 +244,23 @@ impl VoiceManager {
     /// Transcribe an audio file to text (STT).
     pub async fn transcribe(&self, audio_data: &[u8], format: &str) -> Result<String, AgentError> {
         match &self.config.stt_provider {
-            SttProvider::Whisper => self.transcribe_whisper(audio_data, format).await,
+            SttProvider::Whisper | SttProvider::Local => {
+                let stt = hermes_tools::tools::transcription_local::load_stt_config()
+                    .map_err(AgentError::LlmApi)?;
+                if self.config.stt_provider == SttProvider::Local
+                    || hermes_tools::tools::transcription::use_local_transcription(
+                        &hermes_config::hermes_home(),
+                        &stt,
+                    )
+                {
+                    self.transcribe_local(audio_data, format, &stt).await
+                } else {
+                    self.transcribe_whisper(audio_data, format).await
+                }
+            }
             SttProvider::GroqWhisper => self.transcribe_groq(audio_data, format).await,
             SttProvider::MistralVoxtral => self.transcribe_mistral(audio_data, format).await,
             SttProvider::DeepgramNova => self.transcribe_deepgram(audio_data, format).await,
-            SttProvider::Local => self.transcribe_local(audio_data, format).await,
             SttProvider::Custom(url) => self.transcribe_custom(url, audio_data, format).await,
         }
     }
@@ -815,6 +827,7 @@ impl VoiceManager {
         &self,
         audio_data: &[u8],
         format: &str,
+        stt: &serde_json::Value,
     ) -> Result<String, AgentError> {
         let saving =
             |e: std::io::Error| AgentError::Io(format!("Local STT cannot save the audio: {e}"));
@@ -829,7 +842,7 @@ impl VoiceManager {
             .map_err(saving)?;
         hermes_tools::tools::transcription_local::transcribe(
             &hermes_config::hermes_home(),
-            &hermes_tools::tools::transcription_local::load_stt_config(),
+            stt,
             audio.path(),
             self.config.language.as_deref(),
         )

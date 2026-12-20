@@ -31,7 +31,7 @@ pub(super) fn helper_env() -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-/// Ends the process tree when dropped, unless its root already exited.
+/// Ends the process tree on completion, timeout or cancellation.
 struct TreeGuard(Option<ProcessTree>);
 
 impl Drop for TreeGuard {
@@ -68,11 +68,9 @@ async fn drain_capped(
             break;
         }
         let room = cap.saturating_sub(written);
-        if room > 0 {
-            let take = n.min(room);
-            let _ = log_file.write_all(&buf[..take]).await;
-            written += take;
-        }
+        let take = n.min(room);
+        let _ = log_file.write_all(&buf[..take]).await;
+        written += take;
     }
     let _ = log_file.flush().await;
 }
@@ -129,20 +127,36 @@ async fn wait_with_tree(
     limit: Duration,
 ) -> Result<ExitStatus, String> {
     let guard = TreeGuard(Some(tree));
-    let outcome = match tokio::time::timeout(limit, child.wait()).await {
+    let wait = async {
+        // Keep the Unix group leader unreaped until the last group signal.
+        // A Windows job handle stays valid after its leader has been reaped.
+        #[cfg(unix)]
+        {
+            let mut guard = guard;
+            let pid = child.id().expect("newly spawned helper");
+            if !process_tree::wait_unreaped(pid).await {
+                guard.0.take();
+                return Err(std::io::Error::other(
+                    "cannot confirm helper process group ownership",
+                ));
+            }
+            drop(guard);
+        }
+        let status = child.wait().await;
+        #[cfg(windows)]
+        drop(guard);
+        status
+    };
+    match tokio::time::timeout(limit, wait).await {
         Ok(status) => status.map_err(|e| format!("could not wait for {name} ({e})")),
         Err(_) => {
-            drop(guard);
             let _ = child.wait().await;
-            return Err(format!(
+            Err(format!(
                 "{name} did not finish within {} s and was stopped with everything it started",
                 limit.as_secs_f64()
-            ));
+            ))
         }
-    };
-    // Always terminate any surviving descendants so none can keep stderr open after exit.
-    drop(guard);
-    outcome
+    }
 }
 
 fn ffmpeg_args(audio: &Path, wav: &Path) -> Vec<OsString> {
@@ -165,6 +179,24 @@ fn ffmpeg_args(audio: &Path, wav: &Path) -> Vec<OsString> {
     ]
 }
 
+// Windows can fall back to the parent's search path when the child PATH has
+// no match. Only run FFmpeg from an absolute directory on the helper's PATH.
+async fn ffmpeg_path(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let (_, path) = env.iter().find(|(key, _)| key == "PATH")?;
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        let file = dir.join(name);
+        if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
+            return Some(file);
+        }
+    }
+    None
+}
+
 /// `audio` as a file `whisper-cli` reads: WAV as it is, anything else converted to 16 kHz
 /// mono WAV by FFmpeg in `work`, as upstream does (`audio.py:143-155`).
 pub(super) async fn prepare_audio(
@@ -173,7 +205,9 @@ pub(super) async fn prepare_audio(
     limit: Duration,
     env: Vec<(OsString, OsString)>,
 ) -> Result<PathBuf, String> {
-    let meta = tokio::fs::metadata(audio)
+    let audio = std::path::absolute(audio)
+        .map_err(|e| format!("audio file {} cannot be read ({e})", audio.display()))?;
+    let meta = tokio::fs::metadata(&audio)
         .await
         .map_err(|e| format!("audio file {} cannot be read ({e})", audio.display()))?;
     if !meta.is_file() {
@@ -186,12 +220,18 @@ pub(super) async fn prepare_audio(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
     {
-        return Ok(audio.to_path_buf());
+        return Ok(audio);
     }
     let wav = work.join("input.wav");
     let log = work.join("ffmpeg.log");
-    let args = ffmpeg_args(audio, &wav);
-    let status = run_tree(Path::new("ffmpeg"), &args, work, env, limit, &log)
+    let args = ffmpeg_args(&audio, &wav);
+    let ffmpeg = ffmpeg_path(&env).await.ok_or_else(|| {
+        format!(
+            "FFmpeg is needed to convert {} to WAV: could not start ffmpeg from PATH",
+            audio.display()
+        )
+    })?;
+    let status = run_tree(&ffmpeg, &args, work, env, limit, &log)
         .await
         .map_err(|e| {
             format!(
@@ -200,6 +240,13 @@ pub(super) async fn prepare_audio(
             )
         })?;
     if status.success() {
+        // FFmpeg can exit successfully after stopping at -fs.
+        let output = tokio::fs::metadata(&wav)
+            .await
+            .map_err(|e| format!("cannot read converted audio ({e})"))?;
+        if output.len() >= MAX_WAV_BYTES {
+            return Err(format!("converted audio reached the {MAX_WAV_BYTES} byte limit; refusing a partial transcript"));
+        }
         Ok(wav)
     } else {
         Err(format!(

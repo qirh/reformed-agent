@@ -62,11 +62,24 @@ fn record(stem: &str, args: &[String]) {
 }
 
 fn fake_ffmpeg(args: &[String]) {
-    if std::fs::read_to_string(beside_me("ffmpeg-mode.txt")).is_ok_and(|m| m.trim() == "fail") {
-        eprintln!("fake ffmpeg failure");
-        std::process::exit(1);
-    }
     let output = args.last().expect("output path");
+    let mode = std::fs::read_to_string(beside_me("ffmpeg-mode.txt")).unwrap_or_default();
+    match mode.trim() {
+        "fail" => {
+            eprintln!("fake ffmpeg failure");
+            std::process::exit(1);
+        }
+        "no-output" => return,
+        "limit" | "over" => {
+            let limit: u64 = value_after(args, "-fs").unwrap().parse().unwrap();
+            std::fs::File::create(output)
+                .unwrap()
+                .set_len(limit + u64::from(mode == "over"))
+                .unwrap();
+            return;
+        }
+        _ => {}
+    }
     std::fs::write(output, b"RIFF fake wav").expect("converted audio");
 }
 

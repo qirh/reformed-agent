@@ -70,13 +70,16 @@ async fn raw_server(raw: &'static [u8]) -> String {
 #[tokio::test]
 async fn a_matching_file_replaces_the_leftover_part_and_reports_progress() {
     let dir = tempfile::tempdir().unwrap();
-    leftover(dir.path());
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"preserve").unwrap();
+    std::fs::hard_link(&other, dir.path().join(".model.bin.part")).unwrap();
     let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
     let (size, sha256) = pin();
     let url = format!("{}/model.bin", server.uri());
     let (result, seen) = fetch_into(dir.path(), &url, (size, &sha256)).await;
     result.unwrap();
     assert_eq!(std::fs::read(dir.path().join("model.bin")).unwrap(), BODY);
+    assert_eq!(std::fs::read(other).unwrap(), b"preserve");
     assert!(!dir.path().join(".model.bin.part").exists());
     assert_eq!(seen.last(), Some(&size));
 }
