@@ -108,7 +108,7 @@ impl MatrixAdapter {
         );
         if let Some(token) = since {
             url.push_str("&since=");
-            url.push_str(token);
+            url.push_str(&urlencoding::encode(token));
         }
 
         let resp = self

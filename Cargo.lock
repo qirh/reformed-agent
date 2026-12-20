@@ -2960,6 +2960,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "winsafe",
  "wiremock",
  "yaml_serde",
 ]

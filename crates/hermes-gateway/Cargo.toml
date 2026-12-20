@@ -67,6 +67,9 @@ rusqlite = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.19", features = ["kernel"] }
+
 [dev-dependencies]
 aws-lc-rs = "1"
 jsonwebtoken = { workspace = true }

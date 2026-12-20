@@ -279,47 +279,22 @@ async fn matrix_rpc_and_sync_fast_fail_oversized_content_length() {
     sync_handle.await.expect("sync server task");
 }
 
+#[cfg(windows)]
 #[test]
-fn resolve_windows_taskkill_path_validates_system_root() {
-    let fallback = PathBuf::from("C:\\Windows\\System32\\taskkill.exe");
-    assert_eq!(resolve_windows_taskkill_path(Some("C:\\Windows")), fallback);
+fn taskkill_uses_the_windows_system_directory() {
+    let system = PathBuf::from(winsafe::GetSystemDirectory().unwrap());
+    let command = windows_taskkill_command().unwrap();
     assert_eq!(
-        resolve_windows_taskkill_path(Some("  D:\\WinNT\\  ")),
-        PathBuf::from("D:\\WinNT\\System32\\taskkill.exe")
+        Path::new(command.get_program()),
+        system.join("taskkill.exe")
     );
     assert_eq!(
-        resolve_windows_taskkill_path(Some("E:/CustomWin/")),
-        PathBuf::from("E:/CustomWin\\System32\\taskkill.exe")
+        command.get_envs().collect::<Vec<_>>(),
+        vec![(
+            std::ffi::OsStr::new("SystemRoot"),
+            Some(system.parent().unwrap().as_os_str())
+        )]
     );
-    assert_eq!(
-        resolve_windows_system_root(Some("D:\\WinNT\\")),
-        "D:\\WinNT"
-    );
-    assert_eq!(resolve_windows_system_root(Some("..\\evil")), "C:\\Windows");
-
-    let rejected = [
-        None,
-        Some(""),
-        Some("   "),
-        Some("Windows"),
-        Some("relative\\Windows"),
-        Some("\\Windows"),
-        Some("C:Windows"),
-        Some("C:\\"),
-        Some("\\\\attacker\\share\\Windows"),
-        Some("//attacker/share/Windows"),
-        Some("C:\\Windows\\..\\evil"),
-        Some("C:\\Windows/../evil"),
-        Some("C:\\Win\0dows"),
-        Some("1:\\Windows"),
-    ];
-    for candidate in rejected {
-        assert_eq!(
-            resolve_windows_taskkill_path(candidate),
-            fallback,
-            "poisoned SystemRoot {candidate:?} must fall back"
-        );
-    }
 }
 
 #[test]
