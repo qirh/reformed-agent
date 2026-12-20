@@ -216,13 +216,15 @@ async fn audit_skills_reads_linked_skill_folders_and_flags_unresolved_ones() {
     let audits = audit_skills(&skills).await;
     let names: Vec<&str> = audits.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["dangling", "linked", "real"]);
-    let dangling = findings(&audits[0].1);
-    assert_eq!(dangling.len(), 1);
-    assert_eq!(dangling[0].0, "");
-    assert!(dangling[0]
-        .1
-        .starts_with("Not scanned: skill folder could not be resolved ("));
-    assert_eq!(dangling[0].2, "critical");
+    assert_eq!(
+        findings(&audits[0].1),
+        vec![(
+            String::new(),
+            "Not scanned: unreadable skill folder".to_string(),
+            "critical"
+        )],
+        "no error text may leak into the finding"
+    );
     assert_eq!(
         findings(&audits[1].1),
         vec![(
@@ -360,7 +362,7 @@ async fn quality_rows_score_unread_documents_as_fallback() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn quality_rows_score_linked_folders_and_refuse_linked_documents() {
+async fn quality_rows_score_linked_folders_and_keep_broken_or_linked_documents() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let outside = tempfile::tempdir().expect("outside tempdir");
     let skills = tmp.path().join("skills");
@@ -370,11 +372,19 @@ async fn quality_rows_score_linked_folders_and_refuse_linked_documents() {
     std::os::unix::fs::symlink(&outside_doc, skills.join("linked-doc/SKILL.md"))
         .expect("file link");
     std::os::unix::fs::symlink(outside.path(), skills.join("linked-dir")).expect("folder link");
+    std::os::unix::fs::symlink(tmp.path().join("gone"), skills.join("dangling"))
+        .expect("dangling link");
 
     let (found, _) = quality_rows(&skills).await;
     assert_eq!(
         rows(&found),
         vec![
+            (
+                "dangling".to_string(),
+                0,
+                "fallback",
+                strings(&["skill_folder_unreadable"])
+            ),
             (
                 "linked-dir".to_string(),
                 96,

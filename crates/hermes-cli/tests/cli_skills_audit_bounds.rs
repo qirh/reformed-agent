@@ -208,6 +208,15 @@ fn create_file_or_junction_link(link: &Path, target_file: &Path, fallback_target
     }
 }
 
+/// A folder link (a junction on Windows) at `link` whose target under
+/// `scratch` no longer exists.
+fn create_dangling_dir_link(link: &Path, scratch: &Path) {
+    let target = scratch.join("gone");
+    fs::create_dir_all(&target).expect("create link target");
+    create_dir_link(link, &target);
+    fs::remove_dir(&target).expect("remove link target");
+}
+
 fn padded_with_suffix(total_len: usize, prefix: &str, suffix: &str) -> Vec<u8> {
     assert!(
         prefix.len() + suffix.len() <= total_len,
@@ -349,6 +358,7 @@ fn skills_audit_reports_unread_files_as_critical_and_reads_linked_skill_folders(
     );
     write_file(&linked_skill.path().join("SKILL.md"), b"sudo id\n");
     create_dir_link(&skills.join("top-link"), linked_skill.path());
+    create_dangling_dir_link(&skills.join("broken-link"), home);
 
     let out = run_skills_subcommand(home, "audit");
     assert_contains_all(
@@ -359,8 +369,10 @@ fn skills_audit_reports_unread_files_as_critical_and_reads_linked_skill_folders(
             "Not scanned: symlink (not followed)",
             "top-link — 1 critical, 0 warning(s):",
             "Privilege escalation attempt",
-            "Audited 4 skill(s)",
-            "Critical: 4",
+            "broken-link — 1 critical, 0 warning(s):",
+            " — Not scanned: unreadable skill folder\n",
+            "Audited 5 skill(s)",
+            "Critical: 5",
             "Warnings: 1",
             "Action required",
         ],
@@ -489,8 +501,15 @@ fn skills_quality_scores_unread_docs_as_fallback_and_reads_linked_skill_folders(
         &outside_md,
         outside.path(),
     );
+    create_dangling_dir_link(&skills.join("broken-link"), home);
 
     let out = run_skills_subcommand(home, "quality");
+    assert_row_contains(
+        &out,
+        "broken-link",
+        &[" 0 ", "fallback", "skill_folder_unreadable"],
+    );
+    assert!(!out.contains("os error"), "no error text may leak:\n{out}");
     assert_row_contains(&out, "exact-doc", &["contains_placeholder_markers"]);
     assert_row_contains(&out, "delta-fallback", &["fallback"]);
     assert_row_contains(
@@ -502,6 +521,7 @@ fn skills_quality_scores_unread_docs_as_fallback_and_reads_linked_skill_folders(
     assert_row_contains(&out, "linked-dir", &["contains_risky_exec_pattern"]);
     assert_row_contains(&out, "linked-md", &[" 0 ", "fallback", "skill_doc_symlink"]);
     for skill in [
+        "broken-link",
         "delta-fallback",
         "over-doc",
         "bad-utf8",

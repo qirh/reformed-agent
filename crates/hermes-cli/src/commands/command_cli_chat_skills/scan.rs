@@ -330,7 +330,8 @@ async fn audit_skill(root: &Path) -> Vec<AuditFinding> {
 
 /// The name and findings of every skill folder under `skills_dir`. A skill
 /// folder that cannot be resolved, or a listing that stops early, is a
-/// critical finding of its own.
+/// critical finding of its own. An unresolved folder's finding, like its
+/// quality fallback row, names no error text.
 pub(super) async fn audit_skills(skills_dir: &Path) -> Vec<(String, Vec<AuditFinding>)> {
     let (entries, unlisted) = list_skill_entries(skills_dir).await;
     let mut audits = Vec::new();
@@ -338,10 +339,7 @@ pub(super) async fn audit_skills(skills_dir: &Path) -> Vec<(String, Vec<AuditFin
         let findings = match skill_root(&path).await {
             Ok(Some(root)) => audit_skill(&root).await,
             Ok(None) => continue,
-            Err(err) => {
-                let reason = format!("skill folder could not be resolved ({err})");
-                vec![not_scanned(String::new(), reason)]
-            }
+            Err(_) => vec![not_scanned(String::new(), "unreadable skill folder".into())],
         };
         audits.push((entry_name(&path), findings));
     }
@@ -436,9 +434,14 @@ fn unread_row(path: &Path, note: &str) -> QualityRow {
 }
 
 /// The scorecard row for the skills-folder entry `path`; `None` when it is not
-/// a skill folder or has no `SKILL.md`.
+/// a skill folder or has no `SKILL.md`. An entry that cannot be resolved, such
+/// as a dangling link, keeps a fallback row, as the audit keeps a finding.
 async fn quality_row(path: &Path) -> Option<QualityRow> {
-    let dir = skill_root(path).await.ok().flatten()?;
+    let dir = match skill_root(path).await {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(_) => return Some(unread_row(path, "skill_folder_unreadable")),
+    };
     let content = match read_scan_file(&dir.join("SKILL.md")).await {
         Ok(ScanRead::Text(text)) => text,
         // Scored as an empty document, as it always has been.
