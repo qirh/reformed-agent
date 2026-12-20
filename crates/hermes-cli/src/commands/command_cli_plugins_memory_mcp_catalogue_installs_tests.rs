@@ -58,6 +58,9 @@ fn catalogue_installs_and_updates_report_each_outcome() {
             "  \u{2717} Not installed: the source is refused: it holds a user name, password or token; leave it out and use a git credential helper or an SSH key; the fetched clone was removed.",
             "  \u{2717} Not installed: cannot read the fetched commit (simulated unreadable HEAD); the fetched clone was removed.",
             "  \u{2717} Not installed: 'gone' was removed from the plugin catalogue on 2026-11-01: Withdrawn by its maintainer.",
+            "Not installed: git clone failed: simulated clone rejection",
+            "Not installed: the fetched tree cannot be verified:",
+            "no plugin.json at its root; found: nothing",
             &moved,
             &format!("    Updated: {one} -> {two}"),
             "    Update failed: ",
@@ -98,6 +101,9 @@ async fn exercise_catalogue_mock_git(root: &Path, home: &Path) {
             tokened,
             entry("headless", "headless-head-unreadable"),
             entry("aliased", "gone-portable"),
+            entry("rejected", "notes-clone-fail"),
+            entry("linked", "notes-linked"),
+            entry("empty", "notes-missing-manifest"),
         ],
         removed: vec![Removed {
             name: "gone".into(),
@@ -149,7 +155,9 @@ async fn exercise_catalogue_mock_git(root: &Path, home: &Path) {
 
     run("install", Some("notes")).await.unwrap();
     assert_eq!(commit(), Some(pin("1")));
-    for refused in ["tokened", "headless", "aliased"] {
+    for refused in [
+        "tokened", "headless", "aliased", "rejected", "linked", "empty",
+    ] {
         run("install", Some(refused)).await.unwrap();
         assert!(!home.join("plugins").join(refused).exists(), "{refused}");
     }

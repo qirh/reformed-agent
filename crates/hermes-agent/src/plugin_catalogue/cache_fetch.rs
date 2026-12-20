@@ -43,12 +43,6 @@ pub struct Refreshed {
     pub host: String,
 }
 
-/// Fetch the published catalogue into `cache_path`. Only
-/// `hermes plugins refresh` calls this.
-pub async fn refresh(cache_path: &Path) -> Result<Refreshed, AgentError> {
-    refresh_from(cache_path, &OFFICIAL).await
-}
-
 // Keep existing directories open across the request so their file numbers
 // cannot be recycled. Missing directories are valid on first use only if
 // they are still absent when we are ready to create them.

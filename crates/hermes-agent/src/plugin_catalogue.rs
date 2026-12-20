@@ -1,7 +1,7 @@
 //! Upstream Hermes Agent's plugin catalogue, read by Reformed Agent.
 //!
 //! The catalogue is fetched only when a user runs `hermes plugins refresh`
-//! ([`refresh`]): nothing here fetches in the background or on its own. Every
+//! ([`refresh_from`]). Nothing fetches in the background. Every
 //! other command reads the cached copy ([`load_cached`]) with no network.
 //!
 //! Each entry names a repository and the commit it is pinned at. Entries that
@@ -31,9 +31,7 @@ mod entries;
 use built_in::BUILT_IN;
 #[cfg(test)]
 use cache_fetch::allowed;
-pub use cache_fetch::{
-    cache_path, load_cached, refresh, refresh_from, Origin, Refreshed, OFFICIAL,
-};
+pub use cache_fetch::{cache_path, load_cached, refresh_from, Origin, Refreshed, OFFICIAL};
 use entries::{entry_from, removed_from};
 
 /// Where the catalogue is published.

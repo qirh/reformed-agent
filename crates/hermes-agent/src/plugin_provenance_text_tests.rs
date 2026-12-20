@@ -12,6 +12,8 @@ fn only_a_recorded_direct_git_install_can_skip_catalogue_lookup() {
     let source = "https://github.com/example/p";
     let direct = record(home, &dir, "p", Some(source), Some(COMMIT), None, false).unwrap();
     assert!(is_direct_git_install(&load(home), &dir));
+    assert!(record_subfolder(home, &dir, "p", "not a source", COMMIT, None).is_err());
+    assert!(is_direct_git_install(&load(home), &dir));
     assert!(!is_direct_git_install(&load(home), home));
     let write = |entry: serde_json::Value| {
         let doc = serde_json::json!({"version": 1, "plugins": {(key(&dir)): entry}});
