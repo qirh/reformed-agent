@@ -390,6 +390,23 @@ async fn guard_in_and_landing_edge_cases() {
 }
 
 #[test]
+fn windows_path_forms_are_checked_before_filesystem_lookup() {
+    assert_eq!(without_verbatim_drive(r"\\?\C:\work"), r"C:\work");
+    assert_eq!(without_verbatim_drive(r"D:\work"), r"D:\work");
+    assert!(check_windows_form(r"\\?\C:\work").is_ok());
+    for path in [r"\\.\device", r"C:relative", r"C:\work:stream"] {
+        assert!(check_windows_form(path).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn guard_denials_apply_even_if_the_allowlist_grows() {
+    assert!(exec_guard::forbidden_guard_env_key("Example_Token"));
+    assert!(exec_guard::forbidden_guard_env_key("GATEWAY_ALLOWED_USERS"));
+    assert!(!exec_guard::forbidden_guard_env_key("PATH"));
+}
+
+#[test]
 fn scrubbed_guard_env_strips_secrets_and_keeps_safe_allowlist() {
     let pair = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
     let blocked: Vec<&str> = BLOCKED_ENV
@@ -482,6 +499,7 @@ async fn oversized_guard_stdout_fails_closed_as_undecided_and_kills_child() {
 #[tokio::test]
 async fn bounded_stdout_and_pipe_helpers_enforce_exact_limits() {
     let cap = MAX_GUARD_STDOUT_BYTES;
+    assert_eq!(cap, 65_536);
     let at = read_bounded_stdout(&vec![b'a'; cap][..], cap).await;
     assert_eq!(at.expect("at cap").len(), cap);
     let over = read_bounded_stdout(&vec![b'a'; cap + 1][..], cap).await;

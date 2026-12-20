@@ -184,14 +184,14 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| undecided(format!("the path could not be resolved ({e})")))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn is_drive_path(text: &str) -> bool {
     matches!(text.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 /// `\\?\C:\x` names `C:\x`. `canonicalize` gives this form, and the cron
 /// runner passes it on as `TERMINAL_CWD`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn without_verbatim_drive(text: &str) -> &str {
     text.strip_prefix("\\\\?\\")
         .filter(|rest| matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()))
@@ -221,7 +221,7 @@ fn folder(cwd: &Path) -> Result<String, String> {
     Ok(text.to_string())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn check_windows_form(path: &str) -> Result<(), String> {
     let text = without_verbatim_drive(path);
     let slashes = text.replace('\\', "/");

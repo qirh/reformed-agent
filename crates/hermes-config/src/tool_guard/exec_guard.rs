@@ -103,16 +103,17 @@ fn env_key_eq(key: &str, expected: &str) -> bool {
     }
 }
 
-fn has_secret_env_marker(key: &str) -> bool {
+pub(super) fn forbidden_guard_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     SECRET_ENV_NAME_MARKERS
         .iter()
         .any(|marker| upper.contains(marker))
+        || should_strip_subprocess_env_key(key, false)
 }
 
 /// Whether `key` is on the safe allowlist for tool guard subprocesses.
 pub(super) fn is_allowed_guard_env_key(key: &str) -> bool {
-    if has_secret_env_marker(key) || should_strip_subprocess_env_key(key, false) {
+    if forbidden_guard_env_key(key) {
         return false;
     }
     ALLOWED_GUARD_ENV_EXACT
