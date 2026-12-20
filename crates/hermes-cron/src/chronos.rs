@@ -653,7 +653,21 @@ cron:
                 r#"{"kid":42}"#.into(),
                 "Chronos inline JWK parse failed:",
             ),
-            (None, invalid_jwk.to_string(), "Chronos JWK key invalid:"),
+            (
+                None,
+                invalid_jwk.to_string(),
+                "Chronos token is missing required key identifier",
+            ),
+            (
+                Some("fixture"),
+                invalid_jwk.to_string(),
+                "Chronos JWK key invalid:",
+            ),
+            (
+                None,
+                json!({"kty": "RSA", "n": "!", "e": "AQAB"}).to_string(),
+                "Chronos JWK key invalid:",
+            ),
             (None, "fixture PEM".into(), "Chronos PEM key invalid:"),
         ];
         for (kid, source, diagnostic) in cases {
