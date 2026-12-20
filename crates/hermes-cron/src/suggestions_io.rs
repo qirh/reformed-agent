@@ -1,4 +1,6 @@
-//! Bounded, symlink-safe file I/O helpers for the suggestions store.
+//! Bounded file I/O helpers for the suggestions store. A link at the store
+//! path is followed to its target, as the writer does; on Unix the opened
+//! file must also be the one whose type and size were checked.
 
 use std::path::Path;
 
@@ -6,22 +8,14 @@ use super::SuggestionError;
 
 pub(super) const MAX_SUGGESTIONS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// A missing store, or a link to a missing file, reads as `None`. A link loop
+/// is left unresolved and fails as not a regular file.
 pub(super) fn read_suggestions_bounded(path: &Path) -> Result<Option<String>, SuggestionError> {
-    let Some(meta) = symlink_metadata_opt(path)? else {
+    let target = hermes_config::resolve_symlink_target(path);
+    let Some(meta) = symlink_metadata_opt(&target)? else {
         return Ok(None);
     };
-    read_suggestions_entry(path, &meta, meta.file_type().is_symlink())
-}
-
-fn read_suggestions_entry(
-    path: &Path,
-    meta: &std::fs::Metadata,
-    is_symlink: bool,
-) -> Result<Option<String>, SuggestionError> {
-    if is_symlink {
-        return handle_symlink(path);
-    }
-    read_regular_bounded(path, meta).map(Some)
+    read_regular_bounded(&target, &meta).map(Some)
 }
 
 fn symlink_metadata_opt(path: &Path) -> Result<Option<std::fs::Metadata>, SuggestionError> {
@@ -32,19 +26,16 @@ fn symlink_metadata_opt(path: &Path) -> Result<Option<std::fs::Metadata>, Sugges
     }
 }
 
-fn handle_symlink(path: &Path) -> Result<Option<String>, SuggestionError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    Err(SuggestionError::Corrupted(format!(
-        "refusing to follow symlink at {}",
-        path.display()
-    )))
-}
-
 fn read_regular_bounded(path: &Path, meta: &std::fs::Metadata) -> Result<String, SuggestionError> {
     ensure_regular_bounded(path, meta)?;
-    let file = std::fs::File::open(path)?;
+    read_opened_bounded(path, meta, std::fs::File::open(path)?)
+}
+
+fn read_opened_bounded(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    file: std::fs::File,
+) -> Result<String, SuggestionError> {
     let handle_meta = file.metadata()?;
     ensure_regular_bounded(path, &handle_meta)?;
     ensure_same_file(path, meta, &handle_meta)?;
@@ -66,13 +57,13 @@ fn read_bounded_utf8(
         .map_err(|err| SuggestionError::Corrupted(format!("suggestions store is not UTF-8: {err}")))
 }
 
-#[cfg(test)]
-pub(super) fn read_suggestions_entry_for_test(
+#[cfg(all(test, unix))]
+pub(super) fn read_opened_bounded_for_test(
     path: &Path,
     meta: &std::fs::Metadata,
-    is_symlink: bool,
-) -> Result<Option<String>, SuggestionError> {
-    read_suggestions_entry(path, meta, is_symlink)
+    file: std::fs::File,
+) -> Result<String, SuggestionError> {
+    read_opened_bounded(path, meta, file)
 }
 
 #[cfg(test)]
