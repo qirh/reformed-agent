@@ -81,6 +81,26 @@ fn media_delivery_blocks_home_credential_subdir_under_home_exception() {
 }
 
 #[test]
+fn allowed_home_does_not_override_credential_exclusions() {
+    let fixture = PolicyFixture::new();
+    let protected = fixture.write_file(".codex/auth.json", b"fixture-marker");
+    let report = fixture.write_file("work/report.txt", b"report");
+    let mut policy = fixture.policy(Vec::new());
+    policy.allowed_roots.push(fixture.home.clone());
+    policy.recent_window = Duration::ZERO;
+    for strict in [false, true] {
+        policy.strict_mode = strict;
+        assert!(
+            validate_media_delivery_path_with_policy(&protected.to_string_lossy(), &policy)
+                .is_none()
+        );
+        assert!(
+            validate_media_delivery_path_with_policy(&report.to_string_lossy(), &policy).is_some()
+        );
+    }
+}
+
+#[test]
 fn media_delivery_blocks_expanded_home_credential_subpaths_and_dotfiles() {
     let fixture = PolicyFixture::new();
     let policy = fixture.policy(vec![fixture.home.clone()]);

@@ -274,14 +274,12 @@ pub(super) fn validate_media_delivery_path_with_policy(
     policy: &MediaDeliveryPolicy,
 ) -> Option<PathBuf> {
     let resolved = resolve_candidate_regular_file(path, policy.home.as_deref())?;
-    if path_under_allowed_root(&resolved, &policy.allowed_roots) {
-        return Some(resolved);
-    }
     if path_under_denied_prefix(&resolved, policy) {
         return None;
     }
-    let permitted =
-        !policy.strict_mode || file_is_recently_produced(&resolved, policy.recent_window);
+    let permitted = !policy.strict_mode
+        || path_under_allowed_root(&resolved, &policy.allowed_roots)
+        || file_is_recently_produced(&resolved, policy.recent_window);
     permitted.then_some(resolved)
 }
 

@@ -127,8 +127,7 @@ impl ProfilePairingRegistry {
     /// `user_id` is blank.
     #[must_use]
     pub fn state_for(&self, profile_id: &str, user_id: &str) -> Option<PairingState> {
-        let user_id = user_id.trim();
-        if user_id.is_empty() {
+        if user_id.trim().is_empty() {
             return None;
         }
         self.store_for(profile_id)?.state(user_id)

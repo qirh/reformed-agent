@@ -44,12 +44,18 @@ fn registry_fails_closed_for_unregistered_blank_and_invalid_profiles() {
 
     let default_store = PairingManager::new();
     default_store.approve("alice");
+    default_store.deny(" alice ");
     assert!(
         registry.register_profile("default", default_store),
         "default profile should register"
     );
     assert!(!registry.is_empty(), "registry should no longer be empty");
     assert_eq!(registry.len(), 1);
+    assert_eq!(
+        registry.state_for("default", " alice "),
+        Some(PairingState::Denied)
+    );
+    assert!(!registry.is_approved_for("default", " alice "));
     assert!(
         registry.is_approved_for("default", "alice"),
         "approved user on default profile should be authorized"
