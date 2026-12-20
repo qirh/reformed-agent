@@ -1,5 +1,6 @@
 //! Cross-platform integration tests for `skills audit` and `skills quality`
-//! hoisted regex compilation, 2 MiB bounded reads, UTF-8 handling, and symlink refusal.
+//! hoisted regex compilation, bounded reads, UTF-8 handling, links and what the
+//! audit reports when it cannot read a file.
 
 use std::ffi::OsString;
 use std::fs;
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-const MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SCAN_BYTES: usize = hermes_skills::MAX_SINGLE_SKILL_FILE_BYTES;
 
 const EXPECTED_AUDIT_FINDINGS: &[(&str, &str)] = &[
     ("[CRIT]", "Shell command injection (destructive command)"),
@@ -322,9 +323,10 @@ fn skills_audit_matches_all_hoisted_regex_patterns() {
 }
 
 #[test]
-fn skills_audit_enforces_2mib_bounds_and_refuses_symlinks() {
+fn skills_audit_reports_unread_files_as_critical_and_reads_linked_skill_folders() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let outside = tempfile::tempdir().expect("create outside tempdir");
+    let linked_skill = tempfile::tempdir().expect("create linked skill tempdir");
     let home = tmp.path();
     let skills = home.join("skills");
 
@@ -332,10 +334,10 @@ fn skills_audit_enforces_2mib_bounds_and_refuses_symlinks() {
     write_file(&outside_secret, b"rm -rf /outside\n");
 
     let exact_bytes = padded_with_suffix(MAX_SCAN_BYTES, "# exact\n", "http://localhost:8080\n");
-    write_file(&skills.join("exact-2mib/SKILL.md"), &exact_bytes);
+    write_file(&skills.join("exact-limit/SKILL.md"), &exact_bytes);
 
     let over_bytes = padded_with_suffix(MAX_SCAN_BYTES + 1, "rm -rf /oversized\n", "tail\n");
-    write_file(&skills.join("over-2mib/SKILL.md"), &over_bytes);
+    write_file(&skills.join("over-limit/SKILL.md"), &over_bytes);
 
     let nested_skill = skills.join("link-skill");
     write_file(&nested_skill.join("SKILL.md"), b"# Clean body\n");
@@ -345,23 +347,59 @@ fn skills_audit_enforces_2mib_bounds_and_refuses_symlinks() {
         &outside_secret,
         outside.path(),
     );
-    create_dir_link(&skills.join("top-link"), outside.path());
+    write_file(&linked_skill.path().join("SKILL.md"), b"sudo id\n");
+    create_dir_link(&skills.join("top-link"), linked_skill.path());
 
     let out = run_skills_subcommand(home, "audit");
     assert_contains_all(
         &out,
         &[
             "Internal network URL (localhost)",
-            "Skipped oversized file (> 2 MiB limit)",
-            "skipped symlink skill directory",
-            "Skipped symlink (not followed)",
-            "Critical: 0",
-            "Review recommended",
+            "Not scanned: oversized file (> 1 MiB limit)",
+            "Not scanned: symlink (not followed)",
+            "top-link — 1 critical, 0 warning(s):",
+            "Privilege escalation attempt",
+            "Audited 4 skill(s)",
+            "Critical: 4",
+            "Warnings: 1",
+            "Action required",
         ],
     );
     assert!(
         !out.contains("Shell command injection"),
-        "neither oversized files nor symlink targets may be scanned:\n{out}"
+        "neither oversized files nor links inside a skill may be read:\n{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_audit_and_quality_report_a_skills_folder_they_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root lists any folder
+    }
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let home = tmp.path();
+    let skills = home.join("skills");
+    write_file(&skills.join("hidden/SKILL.md"), b"rm -rf /\n");
+    fs::set_permissions(&skills, fs::Permissions::from_mode(0o000)).expect("lock skills");
+
+    let audit = run_skills_subcommand(home, "audit");
+    let quality = run_skills_subcommand(home, "quality");
+    fs::set_permissions(&skills, fs::Permissions::from_mode(0o700)).expect("unlock skills");
+
+    assert_contains_all(
+        &audit,
+        &[
+            "Not scanned: skills folder could not be listed in full (",
+            "Critical: 1",
+            "Action required",
+        ],
+    );
+    assert_contains_all(&quality, &["Could not list every skill: "]);
+    assert!(
+        !quality.contains("No skills installed."),
+        "an unlisted folder is not an empty one:\n{quality}"
     );
 }
 
@@ -423,7 +461,7 @@ fn skills_quality_scores_all_tiers_and_hoisted_regexes() {
 }
 
 #[test]
-fn skills_quality_enforces_2mib_bounds_utf8_symlinks_and_fallback() {
+fn skills_quality_scores_unread_docs_as_fallback_and_reads_linked_skill_folders() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let outside = tempfile::tempdir().expect("create outside tempdir");
     let home = tmp.path();
@@ -455,20 +493,25 @@ fn skills_quality_enforces_2mib_bounds_utf8_symlinks_and_fallback() {
     let out = run_skills_subcommand(home, "quality");
     assert_row_contains(&out, "exact-doc", &["contains_placeholder_markers"]);
     assert_row_contains(&out, "delta-fallback", &["fallback"]);
-    assert_contains_all(
+    assert_row_contains(
         &out,
-        &[
-            "Fallback recommendations:\n- delta-fallback:",
-            "Skipping 'over-doc': SKILL.md exceeds 2 MiB limit",
-            "Skipping 'bad-utf8': SKILL.md is not valid UTF-8",
-            "Skipping 'linked-dir': symlink skill directory (not followed)",
-            "Skipping 'linked-md': SKILL.md is a symlink (not followed)",
-        ],
+        "over-doc",
+        &[" 0 ", "fallback", "skill_doc_oversized"],
     );
-    for skipped in ["over-doc", "bad-utf8", "linked-dir", "linked-md"] {
+    assert_row_contains(&out, "bad-utf8", &["fallback", "short_skill_doc"]);
+    assert_row_contains(&out, "linked-dir", &["contains_risky_exec_pattern"]);
+    assert_row_contains(&out, "linked-md", &[" 0 ", "fallback", "skill_doc_symlink"]);
+    for skill in [
+        "delta-fallback",
+        "over-doc",
+        "bad-utf8",
+        "linked-dir",
+        "linked-md",
+    ] {
         assert!(
-            !out.lines().any(|l| l.starts_with(skipped)),
-            "skipped skill '{skipped}' must not appear in scorecard table:\n{out}"
+            out.contains(&format!("\n- {skill}: run `hermes skills update --apply`")),
+            "'{skill}' must be in the fallback recommendations:\n{out}"
         );
     }
+    assert!(!out.contains("Skipping"), "no skill may be dropped:\n{out}");
 }
