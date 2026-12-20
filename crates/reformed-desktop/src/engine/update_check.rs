@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::process::Stdio;
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::launch::command;
 use super::{span, Config};
@@ -20,15 +20,40 @@ pub fn run_update_check(config: &Config, deadline: Duration) -> Result<String, S
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("the engine could not be started: {err}"))?;
+    let started = Instant::now();
     let out = child.stdout.take().expect("standard output was piped");
     let (tx, answer) = channel();
     std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = out.take(MAX_REPLY).read_to_end(&mut text);
-        let _ = tx.send(String::from_utf8_lossy(&text).into_owned());
+        let mut text = String::new();
+        let read = out.take(MAX_REPLY + 1).read_to_string(&mut text);
+        let _ = tx.send(read.map(|_| text));
     });
-    let answered = answer.recv_timeout(deadline);
+    let timeout = || format!("the engine did not answer within {}", span(deadline));
+    let result = (|| {
+        let text = answer
+            .recv_timeout(deadline)
+            .map_err(|_| timeout())?
+            .map_err(|err| format!("the engine reply could not be read: {err}"))?;
+        if text.len() as u64 > MAX_REPLY {
+            return Err("the engine reply was too long".into());
+        }
+        loop {
+            if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
+                if status.success() {
+                    return Ok(text);
+                }
+                return Err(match crate::updates::parse_reply(&text) {
+                    crate::updates::Outcome::Failed(reason) => reason,
+                    _ => format!("the engine exited with {status}"),
+                });
+            }
+            if started.elapsed() >= deadline {
+                return Err(timeout());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })();
     let _ = child.kill();
     let _ = child.wait();
-    answered.map_err(|_| format!("the engine did not answer within {}", span(deadline)))
+    result
 }

@@ -187,6 +187,19 @@ fn update(mode: &str) {
             println!(r#"{{"error":"GitHub answered 503 Service Unavailable"}}"#);
             std::process::exit(1);
         }
+        "success-then-fail" => {
+            println!(r#"{{"current":"1.0.0","latest":"1.0.0","newer":false}}"#);
+            std::process::exit(1);
+        }
+        "oversized-reply" => {
+            println!(
+                "{:4096}error",
+                r#"{"current":"1.0.0","latest":"1.0.0","newer":false}"#
+            );
+        }
+        "invalid-reply" => {
+            std::io::Write::write_all(&mut std::io::stdout(), &[0xff]).unwrap();
+        }
         "hang" => forever(),
         _ => println!(r#"{{"current":"{own}","latest":"{own}","url":null,"newer":false}}"#),
     }

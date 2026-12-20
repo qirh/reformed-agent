@@ -140,16 +140,19 @@ fn the_engines_answer_is_read_from_its_last_line_and_sanitised() {
         ),
         (
             "{\"current\":\"1.2.3\",\"latest\":\"2.0.0\u{202e}\",\"newer\":true}".to_owned(),
-            Outcome::Newer {
-                version: "2.0.0\\u{202e}".into(),
-                page: None,
-            },
+            failed(UNREADABLE),
+        ),
+        (
+            r#"{"current":"2.0.0","latest":"1.0.0","newer":true}"#.to_owned(),
+            failed(UNREADABLE),
         ),
         (
             "{\"current\":\"1.2.3\u{200b}\",\"latest\":null,\"newer\":false}".to_owned(),
-            Outcome::UpToDate {
-                current: "1.2.3\\u{200b}".into(),
-            },
+            failed(UNREADABLE),
+        ),
+        (
+            r#"{"current":"1.4.2-dev","latest":"1.5.0","newer":false}"#.to_owned(),
+            failed(UNREADABLE),
         ),
         (
             "{\"error\":\"bad \u{202e} news\",\"current\":\"1.2.3\",\"newer\":false}".to_owned(),
@@ -183,7 +186,7 @@ fn only_this_projects_release_pages_are_opened() {
         (PAGE, Some(PAGE)),
         (
             "https://github.com/yungSNAT/reformed-agent/releases/tag/v1 b",
-            Some("https://github.com/yungSNAT/reformed-agent/releases/tag/v1%20b"),
+            None,
         ),
         (
             "https://GITHUB.com/yungSNAT/reformed-agent/releases/tag/v1",
@@ -211,6 +214,26 @@ fn only_this_projects_release_pages_are_opened() {
             None,
         ),
         ("not a url", None),
+        (
+            "https://github.com/yungSNAT/reformed-agent/releases/download/v1/setup.exe",
+            None,
+        ),
+        (
+            "https://github.com/yungSNAT/reformed-agent/releases/tag/",
+            None,
+        ),
+        (
+            "https://github.com/yungSNAT/reformed-agent/releases/tag/v1?x=1",
+            None,
+        ),
+        (
+            "https://github.com/yungSNAT/reformed-agent/releases/tag/v1#notes",
+            None,
+        ),
+        (
+            "https://github.com/yungSNAT/reformed-agent/releases/tag/v1%2Ffile",
+            None,
+        ),
     ] {
         assert_eq!(release_page(url).as_deref(), expected, "{url}");
     }
@@ -276,6 +299,26 @@ fn automatic_checks_are_off_unless_the_home_says_yes() {
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     assert!(!automatic_checks(home.path()), "unreadable");
+    assert!(save_automatic_checks(home.path(), true).is_err());
+}
+
+#[test]
+fn preferences_reject_oversized_files_and_links() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(PREFERENCE_FILE);
+    std::fs::write(&file, format!("yes{}", " ".repeat(14))).unwrap();
+    assert!(!automatic_checks(home.path()));
+    assert!(save_automatic_checks(home.path(), true).is_err());
+    #[cfg(unix)]
+    {
+        let target = home.path().join("target");
+        std::fs::write(&target, "yes").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert!(!automatic_checks(home.path()));
+        assert!(save_automatic_checks(home.path(), false).is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "yes");
+    }
 }
 
 #[test]
@@ -350,6 +393,17 @@ fn an_engine_that_does_not_answer_is_killed_at_the_deadline() {
         run_update_check(&fixture("hang", home.path()), Duration::from_millis(300)).unwrap_err();
     assert_eq!(error, "the engine did not answer within 0.3 seconds");
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn an_engine_cannot_report_success_with_a_failed_exit_or_invalid_output() {
+    let home = tempfile::tempdir().unwrap();
+    for mode in ["success-then-fail", "oversized-reply", "invalid-reply"] {
+        assert!(
+            run_update_check(&fixture(mode, home.path()), DEADLINE).is_err(),
+            "{mode}"
+        );
+    }
 }
 
 #[test]

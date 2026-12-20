@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hermes_config::loader::{atomic_write_bytes_no_follow, read_regular_file_no_follow_bounded};
 use serde_json::Value;
 
 use crate::engine::{self, Config};
@@ -17,8 +18,6 @@ pub const PREFERENCE_FILE: &str = "desktop-update-check";
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long the engine has to answer before it is killed.
 pub const DEADLINE: Duration = Duration::from_secs(30);
-/// The only pages 'Open release page' opens.
-const RELEASE_PAGES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/");
 const UNREADABLE: &str = "the engine's answer could not be read";
 
 /// What one check found.
@@ -94,40 +93,54 @@ pub fn parse_reply(stdout: &str) -> Outcome {
     if let Some(error) = text("error") {
         return Outcome::Failed(sanitize_plain_text(error));
     }
-    match (
+
+    let (Some(current), Some(latest), Some(newer)) = (
         text("current"),
         text("latest"),
         reply.get("newer").and_then(Value::as_bool),
-    ) {
-        (Some(_), Some(version), Some(true)) => Outcome::Newer {
-            version: sanitize_plain_text(version),
+    ) else {
+        return Outcome::Failed(UNREADABLE.into());
+    };
+    let comparison = hermes_core::version::parse_version(current)
+        .zip(hermes_core::version::parse_version(latest))
+        .map(|(installed, available)| available > installed);
+    if comparison != Some(newer) {
+        return Outcome::Failed(UNREADABLE.into());
+    }
+    if newer {
+        Outcome::Newer {
+            version: latest.into(),
             page: text("url").and_then(release_page),
-        },
-        (Some(current), _, Some(false)) => Outcome::UpToDate {
-            current: sanitize_plain_text(current),
-        },
-        _ => Outcome::Failed(UNREADABLE.into()),
+        }
+    } else {
+        Outcome::UpToDate {
+            current: current.into(),
+        }
     }
 }
 
 /// `url` in its normal form, when it is one of this project's release pages.
 pub fn release_page(url: &str) -> Option<String> {
-    let url = url::Url::parse(url).ok()?;
-    url.as_str().starts_with(RELEASE_PAGES).then(|| url.into())
+    let repository = env!("CARGO_PKG_REPOSITORY").strip_prefix("https://github.com/")?;
+    hermes_core::version::github_release_page(url, repository)
 }
 
 /// Whether automatic checks are on in `home`.
 pub fn automatic_checks(home: &Path) -> bool {
-    std::fs::read_to_string(home.join(PREFERENCE_FILE)).is_ok_and(|text| text.trim() == "yes")
+    read_regular_file_no_follow_bounded(&home.join(PREFERENCE_FILE), 16)
+        .is_ok_and(|read| read.content.trim() == "yes")
 }
 
 /// Turns automatic checks on or off in `home`.
 pub fn save_automatic_checks(home: &Path, on: bool) -> Result<(), String> {
-    std::fs::write(
-        home.join(PREFERENCE_FILE),
-        if on { "yes\n" } else { "no\n" },
-    )
-    .map_err(|err| format!("The setting could not be saved: {err}"))
+    let path = home.join(PREFERENCE_FILE);
+    let failed = |err| format!("The setting could not be saved: {err}");
+    let existing = match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && home.is_dir() => None,
+        _ => Some(read_regular_file_no_follow_bounded(&path, 16).map_err(failed)?),
+    };
+    atomic_write_bytes_no_follow(&path, if on { b"yes\n" } else { b"no\n" }, existing)
+        .map_err(failed)
 }
 
 /// How long until the next automatic check: `None` while they are off, zero when one is due.

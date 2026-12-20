@@ -164,14 +164,12 @@ fn json_report_names_only_newer_plain_releases_and_github_pages() {
             json!({"current": "1.4.2", "latest": "1.4.1", "url": page, "newer": false}),
         ),
         (
-            found("v1.5.0-rc.1", page),
+            found(
+                "v1.5.0",
+                "https://github.com/o/r/releases/download/v1.5.0/app",
+            ),
             "1.4.2",
-            json!({"current": "1.4.2", "latest": null, "url": page, "newer": false}),
-        ),
-        (
-            found("v1.5.0", page),
-            "1.4.2-dev",
-            json!({"current": "1.4.2-dev", "latest": "1.5.0", "url": page, "newer": false}),
+            json!({"current":"1.4.2", "latest":"1.5.0", "url":null, "newer":true}),
         ),
         (
             found("v1.5.0", "https://example.invalid/release"),
@@ -184,10 +182,15 @@ fn json_report_names_only_newer_plain_releases_and_github_pages() {
             json!({"current": "1.4.2", "latest": "1.5.0", "url": null, "newer": true}),
         ),
     ] {
-        let line = release_json(latest, current).unwrap();
+        let line = release_json(latest, current, "o/r").unwrap();
         assert!(!line.contains('\n'), "{line}");
         let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply, expected);
+    }
+    for (tag, current) in [("v1.5.0-rc.1", "1.4.2"), ("v1.5.0", "1.4.2-dev")] {
+        assert!(release_json(found(tag, page), current, "o/r")
+            .unwrap_err()
+            .contains("could not be compared"));
     }
 }
 
@@ -207,7 +210,7 @@ fn json_report_of_a_failed_check_is_one_error_line() {
             "I/O error: Update check parse error: bad",
         ),
     ] {
-        let line = release_json(latest, "1.4.2").unwrap_err();
+        let line = release_json(latest, "1.4.2", "o/r").unwrap_err();
         assert_eq!(line, json!({ "error": reason }).to_string());
     }
 }

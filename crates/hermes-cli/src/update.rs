@@ -8,7 +8,7 @@ mod verify;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hermes_core::AgentError;
+use hermes_core::{version::parse_version, AgentError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -29,29 +29,23 @@ const MAX_BUNDLE_BYTES: usize = 1 << 20;
 const MAX_ARCHIVE_BYTES: usize = 256 << 20;
 const MAX_REDIRECTS: usize = 10;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-const ASSET: Option<&str> = Some("reformed-agent-linux-x86_64.tar.gz");
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
-const ASSET: Option<&str> = Some("reformed-agent-linux-x86_64-musl.tar.gz");
-#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
-const ASSET: Option<&str> = Some("reformed-agent-linux-aarch64.tar.gz");
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const ASSET: Option<&str> = Some("reformed-agent-macos-x86_64.tar.gz");
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const ASSET: Option<&str> = Some("reformed-agent-macos-aarch64.tar.gz");
-#[cfg(not(any(
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
-    all(target_os = "linux", target_arch = "x86_64", target_env = "musl"),
-    all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"),
-    all(
-        target_os = "macos",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-)))]
-const ASSET: Option<&str> = None;
-// Windows replaces a running binary differently; `apply` refuses there.
-#[cfg(windows)]
-const _: () = assert!(ASSET.is_none());
+/// The release archive `update --apply` installs on this platform, by
+/// `std::env::consts::OS`, `ARCH` and whether the build is static musl. Windows
+/// has none: it replaces a running binary differently, and `apply` refuses there.
+fn release_asset(os: &str, arch: &str, musl: bool) -> Option<&'static str> {
+    Some(match (os, arch, musl) {
+        ("linux", "x86_64", false) => "reformed-agent-linux-x86_64.tar.gz",
+        ("linux", "x86_64", true) => "reformed-agent-linux-x86_64-musl.tar.gz",
+        ("linux", "aarch64", false) => "reformed-agent-linux-aarch64.tar.gz",
+        ("linux", "aarch64", true) => "reformed-agent-linux-aarch64-musl.tar.gz",
+        ("linux", "arm", true) => "reformed-agent-linux-armv7-musl.tar.gz",
+        ("linux", "riscv64", true) => "reformed-agent-linux-riscv64-musl.tar.gz",
+        ("linux", "x86", true) => "reformed-agent-linux-i686-musl.tar.gz",
+        ("macos", "x86_64", _) => "reformed-agent-macos-x86_64.tar.gz",
+        ("macos", "aarch64", _) => "reformed-agent-macos-aarch64.tar.gz",
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
@@ -65,9 +59,6 @@ struct GitHubRelease {
 fn normalize_version(tag: &str) -> String {
     tag.trim().trim_start_matches('v').to_string()
 }
-
-/// The only release pages `update --json` names.
-const RELEASE_PAGES: &str = "https://github.com/";
 
 /// What GitHub said about the latest release; the prose and the JSON report both read it.
 enum Latest {
@@ -84,12 +75,10 @@ pub async fn check_for_updates() -> Result<String, AgentError> {
 
 /// `update --json`: one JSON line, `Err` when the check failed.
 pub async fn check_for_updates_json() -> Result<String, String> {
-    let latest: Result<Latest, AgentError> = async {
-        let (request, repo) = latest_request()?;
-        fetch_latest(request, &repo).await
-    }
-    .await;
-    release_json(latest, env!("CARGO_PKG_VERSION"))
+    let (request, repo) = latest_request()
+        .map_err(|error| serde_json::json!({"error": error.to_string()}).to_string())?;
+    let latest = fetch_latest(request, &repo).await;
+    release_json(latest, env!("CARGO_PKG_VERSION"), &repo)
 }
 
 fn latest_request() -> Result<(reqwest::RequestBuilder, String), AgentError> {
@@ -133,7 +122,11 @@ async fn fetch_latest(request: reqwest::RequestBuilder, repo: &str) -> Result<La
 }
 
 /// The JSON line `update --json` prints: `Ok` for a check that worked, `Err` for one that failed.
-fn release_json(latest: Result<Latest, AgentError>, current: &str) -> Result<String, String> {
+fn release_json(
+    latest: Result<Latest, AgentError>,
+    current: &str,
+    repo: &str,
+) -> Result<String, String> {
     let failed = |reason: String| serde_json::json!({ "error": reason }).to_string();
     let rel = match latest {
         Ok(Latest::Found(rel)) => rel,
@@ -143,14 +136,15 @@ fn release_json(latest: Result<Latest, AgentError>, current: &str) -> Result<Str
         }
         Err(error) => return Err(failed(error.to_string())),
     };
-    let latest = parse_version(rel.tag_name.trim());
-    let newer = latest
+    let (latest, installed) = parse_version(rel.tag_name.trim())
         .zip(parse_version(current))
-        .is_some_and(|(l, c)| l > c);
+        .ok_or_else(|| failed("the two versions could not be compared".into()))?;
+    let newer = latest > installed;
+    let [major, minor, patch] = latest;
     Ok(serde_json::json!({
         "current": current,
-        "latest": latest.map(|[major, minor, patch]| format!("{major}.{minor}.{patch}")),
-        "url": Some(rel.html_url).filter(|url| url.starts_with(RELEASE_PAGES)),
+        "latest": format!("{major}.{minor}.{patch}"),
+        "url": hermes_core::version::github_release_page(&rel.html_url, repo),
         "newer": newer,
     })
     .to_string())
@@ -257,7 +251,11 @@ impl Updater {
             .to_vec(),
             https_only: true,
             current: env!("CARGO_PKG_VERSION"),
-            asset: ASSET,
+            asset: release_asset(
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                cfg!(target_env = "musl"),
+            ),
             cosign: find_on_path("cosign", std::env::var_os("PATH")),
             run_limit: Duration::from_secs(300),
             rename: |from, to| std::fs::rename(from, to),
@@ -387,22 +385,6 @@ impl Updater {
         }
         Ok(Ok(tag))
     }
-}
-
-/// `v?MAJOR.MINOR.PATCH` with digits only and no leading zeros, so a tag is also a safe
-/// URL path segment.
-fn parse_version(text: &str) -> Option<[u64; 3]> {
-    let mut parts = text.strip_prefix('v').unwrap_or(text).split('.');
-    let mut next = || {
-        parts
-            .next()
-            .filter(|part| part.bytes().all(|b| b.is_ascii_digit()))
-            .filter(|part| *part == "0" || !part.starts_with('0'))?
-            .parse::<u64>()
-            .ok()
-    };
-    let version = [next()?, next()?, next()?];
-    parts.next().is_none().then_some(version)
 }
 
 #[cfg(test)]
