@@ -210,6 +210,16 @@ async fn autopilot_probe_keeps_operator_credentials_and_caps_streams() {
     .await;
     let tail = capped["stdout_tail"].as_str().expect("capped stdout");
     assert!(capped["ok"] == true && tail.ends_with("TAIL_OK") && tail.len() <= 16);
+
+    // 4 KiB is far under the default stream cap, so none of it is dropped.
+    let wide = run_autopilot_probe_command_with_timeout(
+        "s=$(printf '%4096s' ''); printf '%s' \"${s// /a}\"",
+        dir.path(),
+        8192,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(wide["stdout_tail"], "a".repeat(4096));
 }
 
 #[tokio::test]
