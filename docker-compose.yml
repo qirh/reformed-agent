@@ -9,9 +9,9 @@
 # so files created in the container stay writable from the host.
 #
 # Security notes:
+#   - The dashboard is a separate command (reformed dashboard) on 127.0.0.1 only.
 #   - The API server is off unless config.yaml or API_SERVER_ENABLED turns it on.
 #   - To expose API server beyond localhost, set API_SERVER_KEY and API_SERVER_HOST.
-#   - The dashboard is a separate command (reformed dashboard) on 127.0.0.1 only.
 #
 services:
   gateway:

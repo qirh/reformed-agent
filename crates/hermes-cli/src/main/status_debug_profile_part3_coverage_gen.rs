@@ -616,24 +616,22 @@ async fn run_cov_mode_child(mode: &str) {
         std::fs::create_dir_all(&log_dir).unwrap();
         std::fs::write(log_dir.join("hermes.log"), "hello\n").unwrap();
         let ready_file = tmp.path().join("tail.ready");
-        let ready_for_signal = ready_file.clone();
         std::env::set_var("HERMES_SDP_TAIL_READY", &ready_file);
         let pid = std::process::id() as libc::pid_t;
-        tokio::spawn(async move {
+        let interrupt = async {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
+            while !ready_file.exists() && std::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                if ready_for_signal.exists() || std::time::Instant::now() >= deadline {
-                    break;
-                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // SAFETY: send SIGINT only to this isolated test process.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe {
-                libc::kill(pid, libc::SIGINT);
-            }
-        });
-        run_logs(cli, 5, true).await.unwrap();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        };
+        // Start waiting before the mock tail can signal readiness.
+        let ((), result) = tokio::join!(biased; interrupt, run_logs(cli, 5, true));
+        result.unwrap();
+        assert!(ready_file.exists());
     }
     println!("{SDP_COV_PASS}");
 }
@@ -682,6 +680,8 @@ fn run_cov_mode_parent(mode: &str, bin_name: &str, script: &str) {
         assert!(!stdout.contains("#ticket="));
     } else if mode.starts_with("dashboard") {
         assert!(stdout.contains("/launch#ticket="));
+    } else {
+        assert!(stdout.contains("Stopped tailing logs."));
     }
 }
 
