@@ -436,11 +436,14 @@ fn output_with_stdin_child_dispatch() {
 
 #[tokio::test]
 async fn output_with_stdin_bounds_streams_and_avoids_pipe_deadlock() {
-    let echo = output_with_stdin(&mut child_command("echo"), b"hello-shell-stdin")
+    // About 68 KiB: kept whole under the 1 MiB stream cap.
+    let echo_input = "hello-shell-stdin".repeat(4096);
+    let echo = output_with_stdin(&mut child_command("echo"), echo_input.as_bytes())
         .await
         .expect("echo child");
     assert!(echo.status.success());
-    assert!(String::from_utf8_lossy(&echo.stdout).contains("ECHO:hello-shell-stdin:END"));
+    let expected_echo = format!("ECHO:{echo_input}:END");
+    assert!(String::from_utf8_lossy(&echo.stdout).contains(&expected_echo));
     assert!(String::from_utf8_lossy(&echo.stderr).contains("ERR:ok"));
 
     let large_stdin = vec![b'I'; 96 * 1024];

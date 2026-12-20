@@ -249,7 +249,7 @@ fn validates_bearer_headers_redaction_limits_and_client_builder_errors() {
     assert!(!redacted.contains("Basic xyz"));
     assert!(redacted.contains("Authorization: [REDACTED]"));
     assert!(redacted.contains("Proxy-Authorization: [REDACTED]"));
-    assert!(redacted.contains("Bearer [REDACTED]"));
+    assert!(redacted.ends_with("{\"err\":\"bad Bearer [REDACTED]\"}"));
 
     assert_eq!(execute_response_limit(64), (16 * 1024 + 64) * 1024);
     assert_eq!(execute_response_limit(4 << 20), (24 * 1024 + 64) * 1024);
@@ -383,6 +383,7 @@ async fn bodies_exactly_at_the_cap_are_read_whole() {
             fixed_reply("200 OK", body),
             chunked_reply("200 OK", &[first_half, second_half]),
             fixed_reply("500 Internal Server Error", body),
+            fixed_reply("500 Internal Server Error", body),
             fixed_reply("500 Internal Server Error", &full_error_body),
         ],
         false,
@@ -394,8 +395,11 @@ async fn bodies_exactly_at_the_cap_are_read_whole() {
         let read = read_bounded_bytes(response, body.len(), path, "").await;
         assert_eq!(read.expect("body at the cap"), body.as_bytes(), "{path}");
     }
-    let error = fetch_get(&client, format!("http://{addr}/error")).await;
-    assert_eq!(read_bounded_error_body(error, body.len()).await, body);
+    // A declared length at or under the error cap is read whole.
+    for cap in [body.len(), MAX_DAYTONA_ERROR_BYTES] {
+        let error = fetch_get(&client, format!("http://{addr}/error")).await;
+        assert_eq!(read_bounded_error_body(error, cap).await, body, "{cap}");
+    }
     let full_error = fetch_get(&client, format!("http://{addr}/full-error")).await;
     let snippet = read_bounded_error_body(full_error, MAX_DAYTONA_ERROR_BYTES).await;
     assert_eq!(

@@ -15,13 +15,16 @@ fn huge_max_output_sizes_get_the_execute_response_ceiling() {
 }
 
 #[test]
-fn empty_or_nested_bracketed_hosts_fail_the_raw_authority_check() {
+fn empty_bracketed_or_percent_encoded_hosts_fail_the_raw_authority_check() {
     for raw in [
         "https://[]/toolbox",
         "http://[]:8080/toolbox",
         "https://[[::1]/toolbox",
+        "https://?q",
+        "https://exa%6Dple.com/toolbox",
     ] {
-        // `Url::parse` also rejects these, but with "Invalid Daytona Toolbox URL".
+        // `Url::parse` rejects all but the percent-encoded host, with
+        // "Invalid Daytona Toolbox URL", and decodes that one to example.com.
         let err = validate_sandbox_toolbox(raw, Some("sb1")).err();
         let policy_prefix = "Daytona Toolbox URL must be HTTPS";
         let raw_check =

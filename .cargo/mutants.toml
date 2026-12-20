@@ -25,6 +25,8 @@ exclude_globs = [
 #   so the loop finds it again for ever. The `+` to `-` mutant stays in the gate.
 exclude_re = [
     "error_body_reset\\.rs:.*replace > with >= in positive_duration_until",
+    # Hangs: `+` to `-` in the token start can leave `cursor` unchanged, so the `while let` scan finds the same match for ever.
+    "http_guard\\.rs:\\d+:43: replace \\+ with - in redact_bearer_tokens$",
     "sse_buffer\\.rs:.*replace SseEvents::next -> .* with Some\\(Ok\\(",
     "sse_buffer\\.rs:.*replace \\+ with \\* in SseBuffer::push$",
 ]
