@@ -4,8 +4,8 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Duration;
 
 /// How often a waiting prompt checks whether its request has ended.
@@ -21,7 +21,7 @@ pub(crate) struct LineReader(Mutex<Reading>);
 
 type Line = io::Result<String>;
 
-struct Reading {
+pub(crate) struct Reading {
     want: Sender<()>,
     lines: Receiver<Line>,
     /// A line was asked for and has not been received. Between calls, it
@@ -99,14 +99,41 @@ impl LineReader {
         output: &mut dyn Write,
         prompt: &str,
     ) -> io::Result<String> {
-        let mut reading = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if reading.pending {
-            say(output, ended, STALE)?;
-            let _ = reading.wait(ended);
+        self.prompt(ended)?.next_line(ended, output, prompt)
+    }
+
+    pub(crate) fn prompt(
+        &self,
+        ended: &AtomicBool,
+    ) -> io::Result<std::sync::MutexGuard<'_, Reading>> {
+        loop {
+            check_open(ended)?;
+            match self.0.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(POLL),
+            }
+        }
+    }
+}
+
+impl Reading {
+    pub(crate) fn next_line(
+        &mut self,
+        ended: &AtomicBool,
+        output: &mut dyn Write,
+        prompt: &str,
+    ) -> io::Result<String> {
+        if self.pending {
+            self.pending = matches!(self.lines.try_recv(), Err(TryRecvError::Empty));
+            if self.pending {
+                say(output, ended, STALE)?;
+                let _ = self.wait(ended);
+            }
         }
         say(output, ended, prompt)?;
-        reading.pending = reading.want.send(()).is_ok();
-        reading.wait(ended)
+        self.pending = self.want.send(()).is_ok();
+        self.wait(ended)
     }
 }
 
@@ -202,6 +229,86 @@ pub(crate) mod tests {
             assert_eq!(reader.next_line(&open, &mut output, "> ").unwrap(), "");
             assert_eq!(output, b"> ", "no stale-line notice once input is gone");
         }
+    }
+
+    #[test]
+    fn stdin_reads_a_line_then_eof_in_an_isolated_profile() {
+        if !crate::isolated_test_profile::enter_with_input(
+            "terminal_input::tests::stdin_reads_a_line_then_eof_in_an_isolated_profile",
+            b"answer\n",
+        ) {
+            return;
+        }
+        let open = AtomicBool::new(false);
+        let next = || {
+            LineReader::stdin()
+                .next_line(&open, &mut io::sink(), "> ")
+                .unwrap()
+        };
+        assert_eq!(next(), "answer\n");
+        assert_eq!(next(), "");
+    }
+
+    #[test]
+    fn an_already_arrived_answer_is_discarded_without_an_extra_prompt() {
+        let (want, wanted) = channel();
+        let (send, lines) = channel();
+        send.send(Ok("late\n".into())).unwrap();
+        let reader = LineReader(Mutex::new(Reading {
+            want,
+            lines,
+            pending: true,
+        }));
+        let next = std::thread::spawn(move || {
+            wanted.recv_timeout(WAIT).unwrap();
+            send.send(Ok("new\n".into())).unwrap();
+        });
+        let mut output = Vec::new();
+        let line = reader
+            .next_line(&AtomicBool::new(false), &mut output, "> ")
+            .unwrap();
+        next.join().unwrap();
+        assert_eq!(line, "new\n");
+        assert_eq!(output, b"> ");
+    }
+
+    #[test]
+    fn waiting_for_another_prompt_stops_when_the_request_ends() {
+        let (reader, _typing, _asks) = typed();
+        let ended = AtomicBool::new(false);
+        let active = reader.0.lock().unwrap();
+        let (starting, started) = channel();
+        let (done, result) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                starting.send(()).unwrap();
+                let mut output = Vec::new();
+                let error = reader.next_line(&ended, &mut output, "> ").unwrap_err();
+                done.send((error.kind(), output)).unwrap();
+            });
+            started.recv_timeout(WAIT).unwrap();
+            let waiting = result.recv_timeout(POLL);
+            ended.store(true, Ordering::SeqCst);
+            let received = result.recv_timeout(WAIT);
+            drop(active);
+            assert_eq!(waiting, Err(RecvTimeoutError::Timeout));
+            assert_eq!(received.unwrap(), (io::ErrorKind::TimedOut, Vec::new()));
+        });
+    }
+    #[test]
+    fn the_next_prompt_can_read_after_a_panic_with_the_lock_held() {
+        let reader = LineReader::spawn(|| Ok("fresh\n".into()));
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = reader.0.lock().unwrap();
+            panic!("interrupted prompt");
+        });
+        assert!(panic.is_err());
+        assert_eq!(
+            reader
+                .next_line(&AtomicBool::new(false), &mut io::sink(), "> ")
+                .unwrap(),
+            "fresh\n"
+        );
     }
 
     #[test]

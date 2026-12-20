@@ -18,7 +18,7 @@ impl TextFormat {
     }
 
     pub(super) fn matches(self, text: &str) -> bool {
-        if text.is_empty() || text.chars().any(char::is_whitespace) {
+        if text.chars().any(char::is_whitespace) {
             return false;
         }
         match self {

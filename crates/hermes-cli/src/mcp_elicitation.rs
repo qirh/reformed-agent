@@ -12,7 +12,7 @@ use hermes_mcp::{
 };
 use serde_json::{Map, Value};
 
-use crate::terminal_input::{say, LineReader};
+use crate::terminal_input::{say, LineReader, Reading};
 
 /// The callback for a session where a person at this terminal can answer,
 /// else `None`, so that MCP clients do not declare elicitation.
@@ -70,13 +70,26 @@ fn shown(text: &str) -> String {
         .split('\n')
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
-        .join("\n    ")
+        .join("\n    | ")
+}
+
+// Keep JSON quotes, escaped backslashes and significant spaces.
+fn exact(value: &Value) -> String {
+    let mut text = String::new();
+    for c in value.to_string().chars() {
+        if is_invisible_or_control(c) {
+            text.extend(c.escape_unicode());
+        } else {
+            text.push(c);
+        }
+    }
+    text
 }
 
 /// A value as shown to the person: each choice's label with the value sent.
 fn described(field: &ElicitationField, value: &Value) -> String {
     let (FieldKind::Choice(options) | FieldKind::MultiChoice { options, .. }) = &field.kind else {
-        return shown(&value.to_string());
+        return exact(value);
     };
     let picked = match value {
         Value::Array(items) => items.as_slice(),
@@ -89,7 +102,7 @@ fn described(field: &ElicitationField, value: &Value) -> String {
                 .iter()
                 .find(|option| item.as_str() == Some(option.value.as_str()))
                 .map_or_else(String::new, |option| format!("{} ", shown(&option.label)));
-            format!("{label}({})", shown(&item.to_string()))
+            format!("{label}({})", exact(item))
         })
         .collect();
     if parts.is_empty() {
@@ -100,7 +113,7 @@ fn described(field: &ElicitationField, value: &Value) -> String {
 
 /// Show `prompt` and read the reply to it.
 fn read(
-    input: &LineReader,
+    input: &mut Reading,
     output: &mut dyn Write,
     ended: &AtomicBool,
     prompt: &str,
@@ -155,6 +168,7 @@ fn ask(
     output: &mut dyn Write,
     ended: &AtomicBool,
 ) -> std::io::Result<ElicitationResponse> {
+    let mut input = input.prompt(ended)?;
     say(
         output,
         ended,
@@ -165,11 +179,11 @@ fn ask(
         ),
     )?;
     loop {
-        let content = match answers(request, input, output, ended)? {
+        let content = match answers(request, &mut input, output, ended)? {
             Ok(content) => content,
             Err(stop) => return Ok(stop),
         };
-        if let Some(response) = review(request, content, input, output, ended)? {
+        if let Some(response) = review(request, content, &mut input, output, ended)? {
             return Ok(response);
         }
     }
@@ -178,7 +192,7 @@ fn ask(
 /// Read each field's answer, asking again until it fits.
 fn answers(
     request: &ElicitationRequest,
-    input: &LineReader,
+    input: &mut Reading,
     output: &mut dyn Write,
     ended: &AtomicBool,
 ) -> std::io::Result<Result<Map<String, Value>, ElicitationResponse>> {
@@ -206,7 +220,7 @@ fn answers(
 fn review(
     request: &ElicitationRequest,
     content: Map<String, Value>,
-    input: &LineReader,
+    input: &mut Reading,
     output: &mut dyn Write,
     ended: &AtomicBool,
 ) -> std::io::Result<Option<ElicitationResponse>> {
@@ -223,15 +237,19 @@ fn review(
         say(output, ended, &text)?;
         "[mcp] Send these answers? [y]es, [e]dit, [n]o or /cancel: "
     };
+    let question = format!(
+        "[mcp] Recipient: {}\n{question}",
+        exact(&Value::String(request.server_name.clone()))
+    );
     loop {
-        let line = match read(input, output, ended, question)? {
+        let line = match read(input, output, ended, &question)? {
             Reply::Line(line) => line,
             Reply::Stop(response) => return Ok(Some(response)),
         };
         match line.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => return Ok(Some(ElicitationResponse::Accept(content))),
             "n" | "no" => return Ok(Some(ElicitationResponse::Decline)),
-            "e" | "edit" => return Ok(None),
+            "e" | "edit" if !request.fields.is_empty() => return Ok(None),
             _ => {}
         }
     }

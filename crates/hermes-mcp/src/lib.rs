@@ -20,8 +20,11 @@ mod http_security_edge_tests;
 mod http_security_tests;
 #[cfg(test)]
 mod http_security_transport_tests;
+pub mod http_store;
 pub mod serve;
 pub mod server;
+#[cfg(test)]
+mod server_batch_tests;
 pub mod transport;
 
 use serde_json::{Number, Value};
@@ -256,7 +259,11 @@ pub use client::{
 };
 pub use elicitation::{
     ChoiceOption, ElicitationCallback, ElicitationField, ElicitationRequest, ElicitationResponse,
-    FieldKind, TextFormat,
+    FieldKind, TextFormat, TextPattern,
+};
+pub use http_store::{
+    validate_server_entry, validate_server_name, HttpMcpServerStore, NamedHttpMcpServer,
+    NamedHttpMcpServerSummary,
 };
 pub use serve::{
     ApprovalStore as McpApprovalStore, BridgeEvent, EventBridge, HermesMcpServe,

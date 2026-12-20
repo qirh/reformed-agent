@@ -6,15 +6,19 @@ type ToolStartCallback = Box<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
 type ToolCompleteCallback = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 fn resolve_cli_chat_provider_model(
-    config_model: Option<&str>,
+    config: &GatewayConfig,
     model_override: Option<&str>,
     provider_override: Option<&str>,
 ) -> Result<String, AgentError> {
-    resolve_cli_chat_provider_model_with(
-        config_model,
+    let configured_providers = provider_slugs_for_config(config);
+    resolve_cli_chat_provider_model_for_config_with(
+        config.model.as_deref(),
         model_override,
         provider_override,
-        normalize_provider_model,
+        &configured_providers,
+        |model| {
+            normalize_provider_model_for_providers(model, &configured_providers, provider_override)
+        },
     )
 }
 
@@ -142,6 +146,28 @@ pub async fn handle_cli_chat(
     provider_override: Option<String>,
     allow_tools_flag: bool,
 ) -> Result<Option<(i32, String)>, hermes_core::AgentError> {
+    handle_cli_chat_with_mcp_prompt(
+        query,
+        preload_skill,
+        yolo,
+        model_override,
+        provider_override,
+        allow_tools_flag,
+        false,
+    )
+    .await
+}
+
+/// Allow a terminal prompt only for an explicit chat query.
+pub async fn handle_cli_chat_with_mcp_prompt(
+    query: Option<String>,
+    preload_skill: Option<String>,
+    yolo: bool,
+    model_override: Option<String>,
+    provider_override: Option<String>,
+    allow_tools_flag: bool,
+    allow_mcp_prompt: bool,
+) -> Result<Option<(i32, String)>, hermes_core::AgentError> {
     use crate::runtime_tool_wiring::{
         connect_configured_mcp_servers, register_cronjob_tool, wire_stdio_clarify_backend,
     };
@@ -181,7 +207,7 @@ pub async fn handle_cli_chat(
     }
 
     let current_model = resolve_cli_chat_provider_model(
-        config.model.as_deref(),
+        &config,
         model_override.as_deref(),
         provider_override.as_deref(),
     )?;
@@ -199,7 +225,10 @@ pub async fn handle_cli_chat(
         wire_stdio_clarify_backend(&tool_registry);
         // A person at this terminal can answer an MCP server's questions.
         use std::io::IsTerminal;
-        let attended = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        let attended = allow_mcp_prompt
+            && query_mode
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal();
         let elicitation = crate::mcp_elicitation::terminal_elicitation_callback(attended);
         connect_configured_mcp_servers(
             &config,

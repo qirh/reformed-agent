@@ -19,6 +19,15 @@ mod schema;
 mod secret;
 
 pub use format::TextFormat;
+
+// Answers and schema bounds share the range in which each integer is distinct.
+fn supported_number(value: &Value) -> Result<f64, &'static str> {
+    let number = value.as_f64().ok_or("must be a number")?;
+    if number.abs() >= 9_007_199_254_740_992.0 {
+        return Err("is outside the supported numeric range");
+    }
+    Ok(number)
+}
 pub(crate) use schema::parse_request;
 
 /// How long a person has to answer before the request is cancelled. It is
@@ -78,13 +87,35 @@ pub struct ElicitationField {
     pub kind: FieldKind,
 }
 
+/// A form pattern compiled once when the schema is accepted.
+#[derive(Debug, Clone)]
+pub struct TextPattern(regex::Regex);
+
+impl std::str::FromStr for TextPattern {
+    type Err = regex::Error;
+
+    fn from_str(pattern: &str) -> Result<Self, Self::Err> {
+        regex::RegexBuilder::new(pattern)
+            .size_limit(256 * 1024)
+            .dfa_size_limit(256 * 1024)
+            .build()
+            .map(Self)
+    }
+}
+
+impl PartialEq for TextPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
     Text {
         min_length: Option<u64>,
         max_length: Option<u64>,
         format: Option<TextFormat>,
-        pattern: Option<String>,
+        pattern: Option<TextPattern>,
     },
     Number {
         integer: bool,

@@ -11,14 +11,19 @@ impl ElicitationRequest {
             .keys()
             .find(|name| !self.fields.iter().any(|field| &field.name == *name))
         {
-            return Err(format!("'{name}' was not requested"));
+            return Err(format!("'{}' was not requested", sanitize_model_text(name)));
         }
         for field in &self.fields {
             match content.get(&field.name) {
                 Some(value) => field
                     .check(value)
-                    .map_err(|err| format!("'{}' {err}", field.name))?,
-                None if field.required => return Err(format!("'{}' is required", field.name)),
+                    .map_err(|err| format!("'{}' {err}", sanitize_model_text(&field.name)))?,
+                None if field.required => {
+                    return Err(format!(
+                        "'{}' is required",
+                        sanitize_model_text(&field.name)
+                    ))
+                }
                 None => {}
             }
         }
@@ -48,11 +53,9 @@ impl ElicitationField {
                 if let Some(format) = format.filter(|format| !format.matches(text)) {
                     return Err(format!("is not a valid {}", format.name()));
                 }
-                match pattern.as_deref() {
-                    Some(pattern)
-                        if !regex::Regex::new(pattern).is_ok_and(|re| re.is_match(text)) =>
-                    {
-                        Err(format!("does not match the pattern {pattern}"))
+                match pattern {
+                    Some(pattern) if !pattern.0.is_match(text) => {
+                        Err(format!("does not match the pattern {}", pattern.0.as_str()))
                     }
                     _ => Ok(()),
                 }
@@ -144,7 +147,7 @@ fn check_number(
     minimum: Option<f64>,
     maximum: Option<f64>,
 ) -> Result<(), String> {
-    let number = value.as_f64().ok_or("must be a number")?;
+    let number = super::supported_number(value)?;
     if integer && number.fract() != 0.0 {
         return Err("must be a whole number".into());
     }

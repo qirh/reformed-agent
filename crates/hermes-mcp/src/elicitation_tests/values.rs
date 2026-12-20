@@ -14,6 +14,8 @@ fn text_formats_follow_the_specification() {
         (TextFormat::Email, "", false),
         (TextFormat::Uri, "https://example.com", true),
         (TextFormat::Uri, "mailto:a@b.co", true),
+        (TextFormat::Uri, "file+share.alt-v2:item", true),
+        (TextFormat::Uri, "+file:item", false),
         (TextFormat::Uri, "1http://x", false),
         (TextFormat::Uri, "ht_tp://x", false),
         (TextFormat::Uri, "https:", false),
@@ -107,6 +109,15 @@ fn values_are_checked_against_their_field() {
     );
     assert!(email.check(&json!("a@b.co")).is_ok());
 
+    let count = field(json!({"type": "integer"}));
+    for sign in [-1_i64, 1] {
+        assert!(count
+            .check(&json!(sign * 9_007_199_254_740_991_i64))
+            .is_ok());
+        assert!(count
+            .check(&json!(sign * 9_007_199_254_740_993_i64))
+            .is_err());
+    }
     let seats = field(json!({"type": "integer", "minimum": 1, "maximum": 8}));
     assert_eq!(seats.check(&json!("4")), Err("must be a number".into()));
     assert_eq!(

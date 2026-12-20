@@ -44,9 +44,21 @@ fn join_main(runtime_thread: std::thread::JoinHandle<ExitCode>) -> ExitCode {
     }
 }
 
+fn explicit_chat_query(command: &CliCommand) -> bool {
+    matches!(command, CliCommand::Chat(args)
+        if args.query_file.is_none()
+            && args.query.as_deref().is_some_and(|query| query != "-" && !query.trim().is_empty()))
+}
+
 async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
     let effective_command = cli.effective_command();
-    let runs_before_oneshot = runs_before_oneshot(&effective_command);
+    if matches!(&effective_command, CliCommand::Gateway(args) if args.multiplex && args.action.as_deref() != Some("migrate"))
+    {
+        eprintln!("Error: --multiplex is only valid with 'gateway migrate'.");
+        return ExitCode::FAILURE;
+    }
+    let runs_before_oneshot = runs_before_oneshot(&effective_command)
+        || matches!(effective_command, CliCommand::Storage(_));
     if (cli.oneshot.is_none() || runs_before_oneshot)
         && !matches!(
             &effective_command,
@@ -321,6 +333,8 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
         }
     }
 
+    // File and stdin queries lose their source when expanded below.
+    let allow_mcp_prompt = explicit_chat_query(&effective_command);
     let effective_command = match effective_command {
         CliCommand::Chat(mut args) => {
             let stdin = std::io::stdin().lock();
@@ -366,13 +380,14 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
             if let Some(prompt) = query.clone() {
                 match handle_local_slash_query(cli.clone(), &prompt).await {
                     Ok(true) => Ok(()),
-                    Ok(false) => hermes_cli::commands::handle_cli_chat(
+                    Ok(false) => hermes_cli::commands::handle_cli_chat_with_mcp_prompt(
                         query,
                         preload_skill,
                         yolo,
                         global_model_override.clone(),
                         global_provider_override.clone(),
                         global_allow_tools_override,
+                        allow_mcp_prompt,
                     )
                     .await
                     .map(exit_on_run_limit),
@@ -420,6 +435,9 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
         CliCommand::Gateway(GatewayArgs {
             action, timeout, ..
         }) if action.as_deref() == Some("ensure") => return run_gateway_ensure(&timeout),
+        CliCommand::Gateway(args) if args.action.as_deref() == Some("migrate") => {
+            return run_gateway_migrate_here(&args)
+        }
         CliCommand::Gateway(GatewayArgs {
             action,
             platform,
@@ -429,6 +447,7 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
             run_as_user,
             replace,
             dry_run,
+            multiplex: _,
             yes,
             deep,
             json: _,
@@ -755,6 +774,10 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
         }
         CliCommand::Backup(BackupArgs { output }) => {
             hermes_cli::commands::handle_cli_backup(output).await
+        }
+        CliCommand::Storage(hermes_cli::cli::StorageArgs { json }) => {
+            println!("{}", hermes_cli::commands::handle_cli_storage(json));
+            Ok(())
         }
         CliCommand::Import(ImportArgs { path }) => {
             hermes_cli::commands::handle_cli_import(path).await

@@ -180,7 +180,9 @@ Use `SamplingConfig { enabled: false, .. }` for untrusted servers.
 
 An MCP server can ask the person using Reformed Agent for a few values with `elicitation/create`. The client declares the `elicitation` capability (form mode only) in `initialize` only when an `ElicitationCallback` is installed before it connects, and a callback belongs only where a person can answer. Without one, the capability is not declared and any `elicitation/create` is refused with JSON-RPC error `-32602`.
 
-`reformed chat -q` installs a terminal prompt when standard input and standard error are both terminals. The prompt names the server as configured in `config.yaml` and shows its message, asks for each field in turn, shows the answers for review before anything is sent, and accepts `/decline` or `/cancel` at any prompt. The interactive TUI, gateways, the API server, cron jobs and ACP sessions install no callback, so their servers are told the session cannot ask.
+Only an explicit, nonblank `reformed chat -q "question"` can prompt you. Standard input and standard error must both be terminals. Queries from a file or standard input, including `-q -`, and one-shot runs with `-z` cannot prompt you. The prompt names the server as configured in `config.yaml` and shows its message, asks for each field in turn, shows the answers for review before anything is sent, and accepts `/decline` or `/cancel` at any prompt. The interactive TUI, gateways, the API server, cron jobs and ACP sessions install no callback, so their servers are told the session cannot ask.
+
+A form can contain up to 64 fields and each list can contain up to 256 entries. Each string or field name can use up to 4,096 UTF-8 bytes. The message and schema together can use up to 64 KiB of text, including keys. Reformed rejects contradictory limits and mixed choice formats before asking you.
 
 The client also:
 
@@ -190,6 +192,8 @@ The client also:
 - declines without asking when the request arrives during a sub-agent's tool call;
 - cancels the request if the person has not answered within 120 seconds, so the tool call that triggered it carries on;
 - checks an accepted answer against the request (types, required fields, choices, formats, lengths and ranges) and sends `cancel` instead of an answer that does not fit.
+
+The terminal handles one form at a time and names the recipient again before sending. The review escapes invisible characters in answers and preserves spaces. Numeric responses and bounds must have an absolute value below 2^53 so adjacent integers remain distinct.
 
 In Rust:
 

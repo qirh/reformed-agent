@@ -106,15 +106,15 @@ fn the_person_sees_the_server_and_answers_each_field_before_sending() {
         )
     );
     for expected in [
-        "[mcp] The MCP server 'bistro' asks: Book a table\n    [mcp] The MCP server 'bank' asks:",
+        "[mcp] The MCP server 'bistro' asks: Book a table\n    | [mcp] The MCP server 'bank' asks:",
         "Never enter passwords, API keys or other secrets here.",
         "[mcp] seats [whole number; required]\n  > ",
         "  'abc' is not a whole number; try again.",
         "  must be at most 8; try again.",
-        "[mcp] Table size (Pick one\n    or skip) [pick one by number or name; Enter to skip]\n    1. Small\n    2. Large",
+        "[mcp] Table size (Pick one\n    | or skip) [pick one by number or name; Enter to skip]\n    1. Small\n    2. Large",
         "[mcp] email [email; Enter for \"a@b.co\"]",
         "[mcp] Your answers:\n    seats: 4\n    Table size: Large (\"l\")\n    email: \"a@b.co\"",
-        "Send these answers? [y]es, [e]dit, [n]o or /cancel: ",
+        "[mcp] Recipient: \"bistro\"\n[mcp] Send these answers? [y]es, [e]dit, [n]o or /cancel: ",
     ] {
         assert!(output.contains(expected), "{expected:?} missing from {output}");
     }
@@ -249,7 +249,11 @@ fn the_review_names_each_choice_with_the_value_sent() {
         "Water (\"w\"), Bread (\"b\")"
     );
     assert_eq!(described(&extras, &json!([])), "(none)");
-    assert_eq!(described(&extras, &json!(["l\u{202E}g"])), "(\"lg\")");
+    assert_eq!(
+        described(&extras, &json!(["l\u{202E}g"])),
+        "(\"l\\u{202e}g\")"
+    );
+    assert_eq!(exact(&json!(" a  b\u{200b} ")), "\" a  b\\u{200b} \"");
     assert!(prompt(&extras).contains("[pick any, separated by commas; Enter for Water (\"w\")]"));
 }
 
@@ -260,7 +264,7 @@ fn server_text_is_shown_without_hidden_characters_or_padding() {
         ("a\u{2066}b\u{2067}c\u{2068}d\u{2069}e", "abcde"),
         ("bell\u{0085}\u{009B}31m", "bell31m"),
         ("wide\t\t   gap  ", "wide gap"),
-        ("line one\r\n   [mcp] fake", "line one\n    [mcp] fake"),
+        ("line one\r\n   [mcp] fake", "line one\n    | [mcp] fake"),
     ] {
         assert_eq!(shown(text), expected, "{text:?}");
     }
@@ -272,10 +276,31 @@ fn server_text_is_shown_without_hidden_characters_or_padding() {
     );
     menu.description = Some("Pick\t\t\t\t\t\t\t\tone".into());
     assert!(
-        prompt(&menu).contains("(Pick one) [pick one by number or name; Enter for Large (\"lg\")]"),
+        prompt(&menu)
+            .contains("(Pick one) [pick one by number or name; Enter for Large (\"l\\u{2067}g\")]"),
         "{}",
         prompt(&menu)
     );
+}
+
+#[test]
+fn continuation_lines_cannot_be_mistaken_for_menu_items() {
+    let field = field(
+        "time",
+        true,
+        None,
+        FieldKind::Choice(vec![option("early", "Morning\n2. Other")]),
+    );
+    assert!(prompt(&field).contains("1. Morning\n    | 2. Other"));
+    let request = ElicitationRequest {
+        fields: vec![],
+        ..booking()
+    };
+    assert_eq!(
+        run(&request, "E\nYes\n").0,
+        ElicitationResponse::Accept(Map::new())
+    );
+    assert_eq!(run(&request, "NO\n").0, ElicitationResponse::Decline);
 }
 
 #[test]
@@ -288,7 +313,7 @@ fn every_failed_answer_is_shown_sanitised() {
             min_length: None,
             max_length: None,
             format: None,
-            pattern: Some("^a\u{202E}  b$".into()),
+            pattern: Some("^a\u{202E}  b$".parse().unwrap()),
         },
     );
     let request = ElicitationRequest {
@@ -407,6 +432,36 @@ async fn a_request_dropped_mid_read_frees_the_terminal_and_shows_nothing_more() 
         .recv_timeout(Duration::from_secs(5))
         .expect("the prompt stops once its request has ended");
     assert_eq!(text(), before);
+}
+
+#[test]
+fn another_form_cannot_announce_itself_before_confirmation() {
+    use crate::terminal_input::tests::{typed, Shown, WAIT};
+    let (reader, typing, asks) = typed();
+    let (shows, shown) = channel();
+    let ended = AtomicBool::new(false);
+    let mut first = booking();
+    first.fields.truncate(1);
+    let mut second = booking();
+    second.server_name = "second".into();
+    second.fields.clear();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| ask(&first, &reader, &mut std::io::sink(), &ended));
+        asks.recv_timeout(WAIT).unwrap();
+        let b = scope.spawn(|| ask(&second, &reader, &mut Shown(shows), &ended));
+        typing.send("2\n").unwrap();
+        asks.recv_timeout(WAIT).unwrap();
+        let interleaved = shown.recv_timeout(Duration::from_millis(100)).is_ok();
+        typing.send("yes\n").unwrap();
+        asks.recv_timeout(WAIT).unwrap();
+        typing.send("no\n").unwrap();
+        assert!(matches!(
+            a.join().unwrap().unwrap(),
+            ElicitationResponse::Accept(_)
+        ));
+        assert_eq!(b.join().unwrap().unwrap(), ElicitationResponse::Decline);
+        assert!(!interleaved);
+    });
 }
 
 #[test]

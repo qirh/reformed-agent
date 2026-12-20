@@ -43,10 +43,10 @@ pub(super) fn looks_secret(text: &str) -> bool {
     }
     words.push(word);
     words.retain(|word| !word.is_empty());
-    let pairs = words.windows(2).map(|pair| pair.concat());
     words
         .iter()
-        .cloned()
-        .chain(pairs)
         .any(|word| SECRET_WORDS.contains(&word.as_str()))
+        || words
+            .windows(2)
+            .any(|pair| SECRET_WORDS.contains(&pair.concat().as_str()))
 }

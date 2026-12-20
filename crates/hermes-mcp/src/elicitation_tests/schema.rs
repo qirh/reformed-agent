@@ -54,7 +54,7 @@ fn a_restricted_schema_becomes_typed_fields() {
                 min_length: Some(2),
                 max_length: Some(20),
                 format: None,
-                pattern: Some("^[A-Za-z ]+$".into()),
+                pattern: Some("^[A-Za-z ]+$".parse().unwrap()),
             },
         }
     );
@@ -241,6 +241,10 @@ fn fields_outside_the_restricted_form_are_refused() {
 #[test]
 fn number_and_array_fields_outside_the_restricted_form_are_refused() {
     refused(
+        json!({"type": "integer", "maximum": 9_007_199_254_740_992_i64}),
+        "maximum is outside the supported numeric range",
+    );
+    refused(
         json!({"type": "integer", "minimum": "1"}),
         "minimum must be a number",
     );
@@ -327,6 +331,91 @@ fn choice_fields_outside_the_restricted_form_are_refused() {
         json!({"type": "string", "enum": ["a"], "default": "b"}),
         "default that is not one of",
     );
+}
+
+#[test]
+fn forms_obey_the_field_choice_and_text_limits() {
+    let fields = |n| {
+        (0..n)
+            .map(|i| (format!("field-{i}"), json!({"type":"string"})))
+            .collect::<Map<_, _>>()
+    };
+    let form = |n| request(json!({"type": "object", "properties": fields(n)}));
+    assert!(form(64).is_ok());
+    assert!(form(65).is_err());
+    let choices = |n| (0..n).map(|i| format!("item-{i}")).collect::<Vec<_>>();
+    let menu = |n| one_field(json!({"type":"string","enum":choices(n)}));
+    assert!(menu(256).is_ok());
+    assert!(menu(257).is_err());
+    let message = |n| {
+        parse_request(
+            "notes",
+            &json!({
+                "message":"a".repeat(n), "requestedSchema":{"type":"object","properties":{}}
+            }),
+        )
+    };
+    assert!(message(4096).is_ok());
+    assert!(message(4097).is_err());
+    let many = |n| {
+        one_field(json!({"type":"string","enum": (0..n)
+        .map(|i| format!("{i:04}{}", "b".repeat(4092))).collect::<Vec<_>>() }))
+    };
+    assert!(many(15).is_ok());
+    assert!(many(16).is_err());
+}
+
+#[test]
+fn text_limits_include_names_labels_and_titled_choices() {
+    let long = "x".repeat(4097);
+    assert!(
+        request(json!({"type":"object","properties":{(long.as_str()): {"type":"string"}}}))
+            .is_err()
+    );
+    assert!(one_field(json!({"type":"string","title":long})).is_err());
+    let choices = vec![json!({"const":"x"}); 257];
+    assert!(one_field(json!({"type":"string","oneOf": choices})).is_err());
+    assert!(one_field(json!({"type":"array","items":{"anyOf":choices}})).is_err());
+}
+
+#[test]
+fn contradictory_ranges_and_mixed_choice_shapes_are_refused() {
+    for spec in [
+        json!({"type":"number","minimum":5,"maximum":4}),
+        json!({"type":"string","minLength":5,"maxLength":4}),
+        json!({"type":"array","minItems":2,"maxItems":1,"items":{"enum":["a","b"]}}),
+        json!({"type":"string","enum":["a"],"oneOf":[{"const":"b"}]}),
+        json!({"type":"array","items":{"enum":["a"],"anyOf":[{"const":"b"}]}}),
+        json!({"type":"string","oneOf":[{"const":"a"}],"enumNames":["label"]}),
+        json!({"type":"string","enumNames":["label"]}),
+        json!({"type":"string","enum":["a"],"pattern":"b"}),
+    ] {
+        assert!(one_field(spec.clone()).is_err(), "{spec}");
+    }
+    for spec in [
+        json!({"type":"number","minimum":5,"maximum":5}),
+        json!({"type":"string","minLength":5,"maxLength":5}),
+        json!({"type":"array","minItems":1,"maxItems":1,"items":{"enum":["a"]}}),
+    ] {
+        assert!(one_field(spec.clone()).is_ok(), "{spec}");
+    }
+}
+
+#[test]
+fn field_name_checks_match_the_visible_question() {
+    let hidden = "\u{200b}";
+    let name = ["pass", "wo", "rd"].join(hidden);
+    let error =
+        request(json!({"type":"object","properties":{name: {"type":"string"}}})).unwrap_err();
+    assert!(error.contains("looks like a secret"));
+    assert!(!error.contains(hidden));
+    let question =
+        request(json!({"type":"object","properties":{"name":{"type":"string"}}})).unwrap();
+    let answer = json!({"sp\u{200b}are": 0});
+    let err = question
+        .check_answer(answer.as_object().unwrap())
+        .unwrap_err();
+    assert_eq!(err, "'spare' was not requested");
 }
 
 #[test]
