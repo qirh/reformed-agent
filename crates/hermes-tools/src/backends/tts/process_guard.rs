@@ -1,7 +1,6 @@
-//! Subprocess environment scrubbing, timeout, and bounded pipe guards for local TTS providers.
+//! Timeout and bounded-stderr guards for local TTS subprocesses.
 
-use std::ffi::OsString;
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -12,32 +11,14 @@ use hermes_core::{subprocess::CommandNoWindowExt, ToolError};
 
 pub(super) const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_SUBPROCESS_STDERR_BYTES: usize = 64 * 1024;
-pub(super) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 
 const KILL_REAP_GRACE: Duration = Duration::from_millis(500);
 const PIPE_READ_CHUNK_BYTES: usize = 4096;
-
-const ALLOWED_ENV_EXACT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "WINDIR",
-    "PATHEXT",
-    "TMP",
-    "TEMP",
-    "TMPDIR",
-    "LANG",
-    "XDG_RUNTIME_DIR",
-];
-
-const ALLOWED_ENV_PREFIXES: &[&str] = &["LC_", "PIPER_", "PULSE_", "ALSA_"];
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ProcessLimits {
     pub timeout: Duration,
     pub max_stderr_bytes: usize,
-    pub max_stdout_bytes: usize,
 }
 
 impl Default for ProcessLimits {
@@ -45,7 +26,6 @@ impl Default for ProcessLimits {
         Self {
             timeout: DEFAULT_SUBPROCESS_TIMEOUT,
             max_stderr_bytes: MAX_SUBPROCESS_STDERR_BYTES,
-            max_stdout_bytes: MAX_SUBPROCESS_STDOUT_BYTES,
         }
     }
 }
@@ -53,8 +33,6 @@ impl Default for ProcessLimits {
 #[derive(Debug)]
 pub(super) struct BoundedProcessOutput {
     pub status: ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stdout_truncated: bool,
     pub stderr: Vec<u8>,
     pub stderr_truncated: bool,
 }
@@ -65,34 +43,6 @@ pub(super) enum ProcessRunError {
     StdinWrite(std::io::Error),
     Wait(std::io::Error),
     TimedOut(Duration),
-}
-
-pub(super) fn is_allowed_tts_env_key(key: &str) -> bool {
-    ALLOWED_ENV_EXACT
-        .iter()
-        .any(|allowed| key.eq_ignore_ascii_case(allowed))
-        || ALLOWED_ENV_PREFIXES.iter().any(|prefix| {
-            key.len() > prefix.len()
-                && key
-                    .get(..prefix.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        })
-}
-
-pub(super) fn collect_scrubbed_env<I>(vars: I) -> Vec<(OsString, OsString)>
-where
-    I: IntoIterator<Item = (OsString, OsString)>,
-{
-    vars.into_iter()
-        .filter(|(key, _)| key.to_str().is_some_and(is_allowed_tts_env_key))
-        .collect()
-}
-
-pub(super) fn apply_scrubbed_env(cmd: &mut Command) {
-    cmd.env_clear();
-    for (key, value) in collect_scrubbed_env(std::env::vars_os()) {
-        cmd.env(key, value);
-    }
 }
 
 fn append_bounded_chunk(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize, truncated: &mut bool) {
@@ -142,7 +92,6 @@ pub(super) async fn write_optional_stdin(
 
 pub(super) fn finalize_process_wait(
     stdin_res: std::io::Result<()>,
-    stdout: (Vec<u8>, bool),
     stderr: (Vec<u8>, bool),
     wait_res: std::io::Result<ExitStatus>,
 ) -> Result<BoundedProcessOutput, ProcessRunError> {
@@ -150,30 +99,36 @@ pub(super) fn finalize_process_wait(
     let status = wait_res.map_err(ProcessRunError::Wait)?;
     Ok(BoundedProcessOutput {
         status,
-        stdout: stdout.0,
-        stdout_truncated: stdout.1,
         stderr: stderr.0,
         stderr_truncated: stderr.1,
     })
 }
 
+/// Runs `cmd` with its inherited environment. The child gets a stdin pipe only
+/// when there is a payload to write; otherwise it gets no stdin, so it never
+/// reads the agent's terminal or protocol stream.
 pub(super) async fn run_bounded_process(
     mut cmd: Command,
     stdin_payload: Option<&[u8]>,
     limits: ProcessLimits,
 ) -> Result<BoundedProcessOutput, ProcessRunError> {
-    apply_scrubbed_env(&mut cmd);
-    cmd.kill_on_drop(true);
+    let stdin_mode = if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    cmd.stdin(stdin_mode)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     cmd.suppress_windows_console();
     let mut child = cmd.spawn().map_err(ProcessRunError::Spawn)?;
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
     let wait_result = timeout(limits.timeout, async {
         tokio::join!(
             write_optional_stdin(stdin, stdin_payload),
-            read_bounded_stream(stdout, limits.max_stdout_bytes),
             read_bounded_stream(stderr, limits.max_stderr_bytes),
             child.wait(),
         )
@@ -181,13 +136,8 @@ pub(super) async fn run_bounded_process(
     .await;
 
     match wait_result {
-        Ok((stdin_res, stdout_res, stderr_res, wait_res)) => {
-            let output = finalize_process_wait(stdin_res, stdout_res, stderr_res, wait_res)?;
-            if output.stdout_truncated {
-                let (max, len) = (limits.max_stdout_bytes, output.stdout.len());
-                tracing::warn!(max, len, "TTS subprocess stdout truncated");
-            }
-            Ok(output)
+        Ok((stdin_res, stderr_res, wait_res)) => {
+            finalize_process_wait(stdin_res, stderr_res, wait_res)
         }
         Err(_) => {
             let _ = child.start_kill();

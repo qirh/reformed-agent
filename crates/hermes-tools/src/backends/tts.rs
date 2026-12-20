@@ -24,7 +24,7 @@ use hermes_config::managed_gateway::{
     resolve_managed_tool_gateway, resolve_openai_audio_api_key, ManagedToolGatewayConfig,
     ResolveOptions,
 };
-use hermes_core::{subprocess::CommandNoWindowExt, ToolError};
+use hermes_core::ToolError;
 
 mod http_guard;
 mod process_guard;
@@ -435,47 +435,38 @@ fn render_command_tts_template(template: &str, placeholders: &BTreeMap<&str, Str
     })
 }
 
-fn match_placeholder(
-    rest: &str,
-    idx: usize,
-    placeholders: &BTreeMap<&str, String>,
-    substitute: &impl Fn(usize, &str) -> String,
-) -> Option<(String, usize)> {
-    let close = rest.find('}')?;
-    let value = placeholders.get(&rest[1..close])?;
-    Some((substitute(idx, value), close + 1))
-}
-
 fn render_tts_template(
     template: &str,
     placeholders: &BTreeMap<&str, String>,
     substitute: impl Fn(usize, &str) -> String,
 ) -> String {
     let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(ch) = rest.chars().next() {
-        if let Some(after) = rest.strip_prefix("{{") {
+    let mut idx = 0;
+    while idx < template.len() {
+        let rest = &template[idx..];
+        if rest.starts_with("{{") {
             out.push('{');
-            rest = after;
+            idx += 2;
             continue;
         }
-        if let Some(after) = rest.strip_prefix("}}") {
+        if rest.starts_with("}}") {
             out.push('}');
-            rest = after;
+            idx += 2;
             continue;
         }
-        let idx = template.len() - rest.len();
-        if ch == '{' {
-            if let Some((rendered, consumed)) =
-                match_placeholder(rest, idx, placeholders, &substitute)
-            {
-                out.push_str(&rendered);
-                rest = &rest[consumed..];
-                continue;
+        if rest.starts_with('{') {
+            if let Some(close) = rest.find('}') {
+                let key = &rest[1..close];
+                if let Some(value) = placeholders.get(key) {
+                    out.push_str(&substitute(idx, value));
+                    idx += close + 1;
+                    continue;
+                }
             }
         }
+        let ch = rest.chars().next().expect("non-empty rest");
         out.push(ch);
-        rest = &rest[ch.len_utf8()..];
+        idx += ch.len_utf8();
     }
     out
 }
@@ -584,9 +575,8 @@ fn build_piper_command(binary: &str, model: &str, output_path: &Path) -> Command
         .arg(model)
         .arg("--output_file")
         .arg(output_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .env_clear()
+        .envs(hermes_core::subprocess_env::hermes_subprocess_env(false));
     for (env_key, flag) in [
         ("PIPER_CONFIG", "--config"),
         ("PIPER_SPEAKER", "--speaker"),
@@ -601,7 +591,6 @@ fn build_piper_command(binary: &str, model: &str, output_path: &Path) -> Command
             }
         }
     }
-    cmd.suppress_windows_console();
     cmd
 }
 
@@ -701,9 +690,6 @@ fn truncate_tts_text<'a>(text: &'a str, provider: &str, tts_config: &Value) -> C
 /// the `provider` argument. Defaults to `openai` when no API keys hint at a
 /// preferred provider.
 pub struct MultiTtsBackend {
-    #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
-    #[allow(dead_code)]
-    client: Client,
     remote_client: Result<Client, String>,
     loopback_client: Result<Client, String>,
     elevenlabs_key: Option<String>,
@@ -734,8 +720,6 @@ impl MultiTtsBackend {
             .filter(|v| !v.trim().is_empty())
             .is_some();
         Self {
-            #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
-            client: loopback_client.clone().unwrap_or_default(),
             remote_client,
             loopback_client,
             elevenlabs_key: std::env::var("ELEVENLABS_API_KEY").ok(),
@@ -931,10 +915,14 @@ impl MultiTtsBackend {
         });
         let cmd = build_piper_command(&binary, &model, &output_path);
         let payload = format!("{text}\n");
-        let output =
-            process_guard::run_bounded_process(cmd, Some(payload.as_bytes()), self.process_limits)
-                .await
-                .map_err(|e| process_guard::map_piper_error(e, &binary))?;
+        let limits = process_guard::ProcessLimits {
+            timeout: named_tts_provider_config(&self.tts_config, "piper")
+                .map_or(self.process_limits.timeout, command_tts_timeout),
+            ..self.process_limits
+        };
+        let output = process_guard::run_bounded_process(cmd, Some(payload.as_bytes()), limits)
+            .await
+            .map_err(|e| process_guard::map_piper_error(e, &binary))?;
         if !output.status.success() {
             let stderr =
                 process_guard::format_bounded_stderr(&output.stderr, output.stderr_truncated);
@@ -982,11 +970,7 @@ impl MultiTtsBackend {
             &self.tts_config,
             speed,
         );
-        let mut cmd = command_tts_process(&provider.command, &placeholders)?;
-        cmd.kill_on_drop(true)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        cmd.suppress_windows_console();
+        let cmd = command_tts_process(&provider.command, &placeholders)?;
         let limits = process_guard::ProcessLimits {
             timeout: command_tts_timeout(&provider.config),
             ..self.process_limits

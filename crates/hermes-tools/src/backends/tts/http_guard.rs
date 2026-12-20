@@ -1,24 +1,17 @@
 //! HTTP URL, voice-segment, client, redaction, and bounded-body guards for TTS backends.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use reqwest::redirect::Policy;
-use reqwest::{Client, ClientBuilder, Response, Url};
-use url::Host;
+use reqwest::{Client, Response, Url};
 
+use super::super::delegation::{build_backend_http_client, validate_backend_http_url};
 use hermes_core::ToolError;
 
 pub(super) const TTS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TTS_MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 pub(super) const TTS_MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
-
-const LOOPBACK_ADDRS: [SocketAddr; 2] = [
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
-];
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TtsHttpLimits {
@@ -39,100 +32,14 @@ impl Default for TtsHttpLimits {
     }
 }
 
-fn is_canonical_loopback_raw_host(raw_host: &str) -> bool {
-    raw_host == "127.0.0.1" || raw_host == "[::1]" || raw_host.eq_ignore_ascii_case("localhost")
-}
-
-fn is_any_loopback_host(host: Host<&str>) -> bool {
-    match host {
-        Host::Ipv4(v4) => v4.is_loopback(),
-        Host::Ipv6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Host::Domain(domain) => {
-            let bare = domain.trim_end_matches('.');
-            bare.eq_ignore_ascii_case("localhost")
-                || bare
-                    .rsplit_once('.')
-                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("localhost"))
-        }
-    }
-}
-
-fn extract_raw_host(authority: &str) -> Option<&str> {
-    if authority.starts_with('[') {
-        authority.find(']').map(|end| &authority[..=end])
-    } else {
-        let host = authority.split_once(':').map_or(authority, |(h, _)| h);
-        (!host.is_empty()).then_some(host)
-    }
-}
-
-fn validate_raw_url_chars(raw: &str, label: &str) -> Result<(), String> {
-    if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
-        return Err(format!(
-            "invalid {label} URL: disallowed empty, control, whitespace, or backslash character"
-        ));
-    }
-    if raw.contains('?') || raw.contains('#') {
-        return Err(format!(
-            "invalid {label} URL: query and fragment components are not allowed"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_raw_url_structure<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
-    validate_raw_url_chars(raw, label)?;
-    let Some((scheme, after_scheme)) = raw.split_once("://") else {
-        return Err(format!(
-            "invalid {label} URL: must use https:// or canonical loopback http://"
-        ));
-    };
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return Err(format!(
-            "invalid {label} URL scheme '{scheme}': only https:// and loopback http:// are allowed"
-        ));
-    }
-    let authority = after_scheme
-        .split_once('/')
-        .map_or(after_scheme, |(auth, _)| auth);
-    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
-        return Err(format!(
-            "invalid {label} URL: authority must not be empty or contain userinfo or percent-encoding"
-        ));
-    }
-    extract_raw_host(authority)
-        .ok_or_else(|| format!("invalid {label} URL: missing or malformed host"))
-}
-
-pub(super) fn validate_tts_base_url(raw: &str, label: &str) -> Result<(Url, bool), String> {
-    let raw_host = validate_raw_url_structure(raw, label)?;
-    let url = Url::parse(raw).map_err(|e| format!("invalid {label} URL: {e}"))?;
-    let canonical_loopback = is_canonical_loopback_raw_host(raw_host);
-    let parsed_loopback = url.host().is_some_and(is_any_loopback_host);
-    if parsed_loopback && !canonical_loopback {
-        return Err(format!(
-            "invalid {label} URL: non-canonical loopback host is not allowed"
-        ));
-    }
-    if url.scheme() == "http" && !canonical_loopback {
-        return Err(format!(
-            "invalid {label} URL: remote http:// is not allowed; use https:// or canonical loopback http://"
-        ));
-    }
-    Ok((url, canonical_loopback))
-}
-
+/// Accepts `https://` and plain `http://` for any host, the rule the Home
+/// Assistant backend uses, so LAN and self-hosted speech servers keep working.
+/// The flag says whether the host is loopback, which selects the proxy-free client.
 pub(super) fn validate_tts_endpoint_url(
     raw: &str,
     service: &str,
 ) -> Result<(Url, bool), ToolError> {
-    validate_tts_base_url(raw, service).map_err(|e| {
+    validate_backend_http_url(raw, service, false).map_err(|e| {
         ToolError::ExecutionFailed(format!("{service} API failed: builder error: {e}"))
     })
 }
@@ -159,28 +66,12 @@ pub(super) fn format_elevenlabs_endpoint(base_url: &Url, safe_voice: &str) -> St
     )
 }
 
-pub(super) fn build_tts_http_client_from_builder(builder: ClientBuilder) -> Result<Client, String> {
-    builder
-        .build()
-        .map_err(|e| format!("Failed to build TTS HTTP client: {e}"))
-}
-
 pub(super) fn build_tts_http_client(
     is_loopback: bool,
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Client, String> {
-    let mut builder = Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .redirect(Policy::none())
-        .referer(false);
-    if is_loopback {
-        builder = builder
-            .no_proxy()
-            .resolve_to_addrs("localhost", &LOOPBACK_ADDRS);
-    }
-    build_tts_http_client_from_builder(builder)
+    build_backend_http_client(is_loopback, connect_timeout, request_timeout, "TTS")
 }
 
 fn is_token_delimiter(byte: u8) -> bool {
@@ -193,18 +84,17 @@ fn starts_with_ci(haystack: &str, needle: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(needle))
 }
 
-fn skip_ascii_hspace(bytes: &[u8], mut idx: usize) -> usize {
-    while bytes.get(idx).is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        idx += 1;
-    }
-    idx
+fn skip_ascii_hspace(bytes: &[u8], idx: usize) -> usize {
+    let tail = bytes.get(idx..).unwrap_or_default();
+    idx + tail
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count()
 }
 
-fn scan_token_end(bytes: &[u8], mut idx: usize) -> usize {
-    while bytes.get(idx).is_some_and(|b| !is_token_delimiter(*b)) {
-        idx += 1;
-    }
-    idx
+fn scan_token_end(bytes: &[u8], idx: usize) -> usize {
+    let tail = bytes.get(idx..).unwrap_or_default();
+    idx + tail.iter().take_while(|b| !is_token_delimiter(**b)).count()
 }
 
 fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
@@ -255,8 +145,11 @@ fn is_word_boundary(input: &str, idx: usize) -> bool {
 
 fn scrub_sensitive_headers(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut idx = 0;
-    while let Some(ch) = input[idx..].chars().next() {
+    let mut skip_to = 0;
+    for (idx, ch) in input.char_indices() {
+        if idx < skip_to {
+            continue;
+        }
         let rest = &input[idx..];
         let matched = is_word_boundary(input, idx)
             .then(|| header_secret_span(rest).or_else(|| bearer_secret_span(rest)))
@@ -264,11 +157,10 @@ fn scrub_sensitive_headers(input: &str) -> String {
         if let Some((start, end)) = matched {
             out.push_str(&rest[..start]);
             out.push_str("[REDACTED]");
-            idx += end;
+            skip_to = idx + end;
             continue;
         }
         out.push(ch);
-        idx += ch.len_utf8();
     }
     out
 }

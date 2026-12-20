@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -6,8 +5,8 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::process_guard::{
-    collect_scrubbed_env, finalize_process_wait, format_bounded_stderr, is_allowed_tts_env_key,
-    map_command_error, map_piper_error, read_bounded_stream, write_optional_stdin, ProcessRunError,
+    finalize_process_wait, format_bounded_stderr, map_command_error, map_piper_error,
+    read_bounded_stream, write_optional_stdin, ProcessRunError,
 };
 use super::*;
 
@@ -414,19 +413,7 @@ impl AsyncRead for FailingReader {
 }
 
 #[tokio::test]
-async fn process_guard_allowlist_pipes_and_error_mapping() {
-    let ok = "PATH Path HOME USERPROFILE SystemRoot WINDIR PATHEXT TMP TEMP TMPDIR LANG \
-        XDG_RUNTIME_DIR LC_ALL PIPER_MODEL PULSE_SERVER ALSA_CARD";
-    assert!(ok.split(' ').all(is_allowed_tts_env_key));
-    let no = "OPENAI_API_KEY HERMES_OPENAI_API_KEY ELEVENLABS_API_KEY GH_TOKEN \
-        AWS_SECRET_ACCESS_KEY TOOL_GATEWAY_USER_TOKEN HTTP_PROXY LC_ PIPER_";
-    assert!(no.split(' ').all(|k| !is_allowed_tts_env_key(k)));
-    let kept = collect_scrubbed_env([
-        (OsString::from("PATH"), OsString::from("/bin")),
-        (OsString::from("OPENAI_API_KEY"), OsString::from("secret")),
-        (OsString::from("PIPER_SPEAKER"), OsString::from("2")),
-    ]);
-    assert_eq!(kept.len(), 2);
+async fn process_guard_pipes_and_error_mapping() {
     assert_eq!(
         read_bounded_stream::<Cursor<&[u8]>>(None, 8).await,
         (vec![], false)
@@ -440,6 +427,10 @@ async fn process_guard_allowlist_pipes_and_error_mapping() {
         (b"abcd".to_vec(), true)
     );
     assert_eq!(
+        read_bounded_stream(Some(Cursor::new(b"abcd".as_slice())), 4).await,
+        (b"abcd".to_vec(), false)
+    );
+    assert_eq!(
         read_bounded_stream(Some(FailingReader), 8).await,
         (vec![], false)
     );
@@ -447,8 +438,8 @@ async fn process_guard_allowlist_pipes_and_error_mapping() {
 
     let ioe = || std::io::Error::other("boom");
     let empty = || (vec![], false);
-    assert!(finalize_process_wait(Err(ioe()), empty(), empty(), Err(ioe())).is_err());
-    assert!(finalize_process_wait(Ok(()), empty(), empty(), Err(ioe())).is_err());
+    assert!(finalize_process_wait(Err(ioe()), empty(), Err(ioe())).is_err());
+    assert!(finalize_process_wait(Ok(()), empty(), Err(ioe())).is_err());
     assert_eq!(format_bounded_stderr(b"  msg  ", false), "msg");
     assert_eq!(format_bounded_stderr(b"msg", true), "msg...[truncated]");
     assert_eq!(format_bounded_stderr(b"   ", true), "[truncated]");
