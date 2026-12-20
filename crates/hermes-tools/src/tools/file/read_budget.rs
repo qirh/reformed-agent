@@ -220,7 +220,11 @@ fn build_budget_outcome(
     let (trimmed, lines_kept, truncated_lines) =
         trim_lines_to_budget(raw_lines, first_line, max_chars);
     let end_line = start_line.saturating_add((lines_kept as u64).saturating_sub(1));
-    let next_offset = validated_next_offset(start_line, lines_kept, total_lines);
+    let next_offset = if total_lines.is_none() && lines_kept == raw_lines.len() {
+        None
+    } else {
+        validated_next_offset(start_line, lines_kept, total_lines)
+    };
     let hint = format_budget_hint(&BudgetHintSpec {
         max_chars,
         lines_kept,

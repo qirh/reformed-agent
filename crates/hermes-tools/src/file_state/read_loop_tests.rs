@@ -220,6 +220,40 @@ fn read_session(
 }
 
 #[test]
+fn only_intact_deliveries_count_toward_the_read_loop_limit() {
+    let (tmp, file, backend) = fixture_file("delivery.txt", "whole");
+    let session = "loop-delivery";
+    let path = file.to_str().unwrap();
+    on_local(tmp.path(), || {
+        for attempt in 0..5 {
+            let mut params = json!({"path": path, "_hermes_session": session});
+            super::prepare_call("read_file", &mut params);
+            let result =
+                block_on(ReadFileHandler::new(backend.clone()).execute(params.clone())).unwrap();
+            assert_eq!(result, "whole");
+            let deferred = attempt % 2 == 0;
+            super::delivered("read_file", &params, deferred, &result, deferred);
+            if deferred {
+                super::settle_view(Some(session), super::call(&params).unwrap(), "masked");
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(read_session(&backend, path, session).unwrap(), "whole");
+        }
+        let mut params = json!({"path": path, "_hermes_session": session});
+        super::prepare_call("read_file", &mut params);
+        let result =
+            block_on(ReadFileHandler::new(backend.clone()).execute(params.clone())).unwrap();
+        assert!(result.contains("Warning:"));
+        super::delivered("read_file", &params, true, &result, true);
+        super::settle_view(Some(session), super::call(&params).unwrap(), &result);
+        assert!(read_session(&backend, path, session)
+            .unwrap()
+            .contains("BLOCKED"));
+    });
+}
+
+#[test]
 fn unchanged_reads_warn_then_block_and_isolate_sessions() {
     let (tmp, file, backend) = fixture_file("loop.txt", "alpha\nbeta\n");
     let path_str = file.to_str().expect("path");

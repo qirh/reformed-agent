@@ -151,6 +151,10 @@ fn multiline_budget_utf8_clamping_and_unknown_total_lines() {
 
     // Unknown total_lines with limit == returned lines still allows continuation.
     let remote = evaluate_read_window("abcdef\nghijkl", 1, Some(2), None, Some(6));
+    let last = evaluate_read_window("abcdef", 1, Some(1), None, Some(3));
+    assert!(last.truncated_lines);
+    assert_eq!(last.next_offset, None);
+    assert!(!last.hint.unwrap().contains("offset="));
     assert_eq!(remote.total_lines, None);
     assert_eq!(remote.next_offset, Some(2));
     assert!(!remote.truncated_lines);

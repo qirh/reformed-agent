@@ -91,7 +91,15 @@ struct ReadLoopEntry {
 /// Bounded per-session LRU tracker for version-aware duplicate-read detection.
 pub(crate) struct ReadLoopTracker {
     entries: HashMap<ReadLoopKey, ReadLoopEntry>,
+    pending: HashMap<String, PendingRead>,
     max_entries: usize,
+}
+
+struct PendingRead {
+    key: ReadLoopKey,
+    fingerprint: ReadContentFingerprint,
+    delivered: Option<super::Version>,
+    used: u64,
 }
 
 impl Default for ReadLoopTracker {
@@ -104,6 +112,7 @@ impl ReadLoopTracker {
     pub(crate) fn with_capacity_limit(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            pending: HashMap::new(),
             max_entries: max_entries.max(1),
         }
     }
@@ -134,8 +143,62 @@ impl ReadLoopTracker {
         verdict_for(entry.repeat_count, entry.version)
     }
 
+    fn preview(
+        &mut self,
+        call: &str,
+        key: ReadLoopKey,
+        fingerprint: ReadContentFingerprint,
+        now: u64,
+    ) -> ReadLoopVerdict {
+        let (count, version) = match self.entries.get(&key) {
+            Some(entry) if entry.fingerprint == Some(fingerprint) => {
+                (entry.repeat_count.saturating_add(1), entry.version)
+            }
+            Some(entry) => (1, entry.version.saturating_add(1)),
+            None => (1, 1),
+        };
+        self.pending.remove(call);
+        if self.pending.len() >= self.max_entries {
+            super::forget_least_used(&mut self.pending, |read| read.used);
+        }
+        self.pending.insert(
+            call.to_owned(),
+            PendingRead {
+                key,
+                fingerprint,
+                delivered: None,
+                used: now,
+            },
+        );
+        verdict_for(count, version)
+    }
+
+    pub(super) fn delivered(&mut self, call: &str, intact: bool, returned: &str, deferred: bool) {
+        let Some(mut read) = self.pending.remove(call) else {
+            return;
+        };
+        if intact {
+            if deferred {
+                read.delivered = Some(super::Version::of(returned.as_bytes()));
+                self.pending.insert(call.to_owned(), read);
+            } else {
+                self.record(read.key, read.fingerprint, read.used);
+            }
+        }
+    }
+
+    pub(super) fn settle(&mut self, call: &str, shown: &str) {
+        if let Some(read) = self.pending.remove(call) {
+            if read.delivered == Some(super::Version::of(shown.as_bytes())) {
+                self.record(read.key, read.fingerprint, read.used);
+            }
+        }
+    }
+
     /// Invalidate all tracked ranges for `canonical_path` after a write or patch.
     pub(crate) fn invalidate_path(&mut self, canonical_path: &Path, now: u64) {
+        self.pending
+            .retain(|_, read| read.key.path != canonical_path);
         for (key, entry) in &mut self.entries {
             if key.path == canonical_path {
                 entry.fingerprint = None;
@@ -179,7 +242,10 @@ pub(crate) async fn check_read_loop(
     };
     let mut state = super::state();
     let (entry, now) = state.session_mut(super::session(params));
-    entry.read_loop.record(key, fingerprint, now)
+    match super::call(params) {
+        Some(call) => entry.read_loop.preview(call, key, fingerprint, now),
+        None => entry.read_loop.record(key, fingerprint, now),
+    }
 }
 
 /// Reset tracked read-loop entries for `file` within `session` after a write or patch.

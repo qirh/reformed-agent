@@ -298,6 +298,11 @@ pub fn delivered(tool: &str, params: &Value, intact: bool, returned: &str, defer
     };
     let key = (session(params).to_string(), call.to_string());
     let mut state = state();
+    if let Some(session) = state.sessions.get_mut(&key.0) {
+        session
+            .read_loop
+            .delivered(call, intact, returned, deferred);
+    }
     let Some(mut read) = state.pending.remove(&key) else {
         return;
     };
@@ -320,6 +325,9 @@ pub fn delivered(tool: &str, params: &Value, intact: bool, returned: &str, defer
 pub fn settle_view(session_id: Option<&str>, call_id: &str, shown: &str) {
     let key = (session_key(session_id).to_string(), call_id.to_string());
     let mut state = state();
+    if let Some(session) = state.sessions.get_mut(&key.0) {
+        session.read_loop.settle(call_id, shown);
+    }
     let Some(read) = state.pending.remove(&key) else {
         return;
     };
