@@ -14,7 +14,7 @@ use super::http_guard::{
     validate_parsed_components, validate_sandbox_toolbox, DAYTONA_CONNECT_TIMEOUT,
     MAX_DAYTONA_DOWNLOAD_BYTES, MAX_DAYTONA_ERROR_BYTES,
 };
-use super::DaytonaBackend;
+use super::{DaytonaBackend, DOWNLOAD_LIMIT_HINT};
 use hermes_core::{AgentError, TerminalBackend};
 
 const PROXY_CHILD_ENV: &str = "HERMES_DAYTONA_PROXY_CHILD_ADDR";
@@ -33,7 +33,8 @@ const REJECTED_TOOLBOX_URLS: &str = concat!(
     "https://[::1]junk/toolbox|https://bad[host]/toolbox|https://proxy%20host/toolbox|",
     "https://proxy.app.daytona.io/toolbox//nested|https://proxy.app.daytona.io/toolbox/../admin|",
     "https://proxy.app.daytona.io/toolbox/%2e%2e/admin|https://proxy.app.daytona.io/toolbox?q=1|",
-    "https://proxy.app.daytona.io/toolbox#frag",
+    "https://proxy.app.daytona.io/toolbox#frag|https://sub.localhost/toolbox|",
+    "https://localhost./toolbox|https://[::ffff:127.0.0.1]/toolbox",
 );
 
 fn compose_userinfo_url(scheme: &str, creds: &str, authority_and_path: &str) -> String {
@@ -161,6 +162,7 @@ fn validates_https_and_canonical_loopback_toolbox_urls() {
         ("https://[2001:db8::1]/toolbox", false),
         ("https://localhost:8443/toolbox", true),
         ("https://127.0.0.1:8443/toolbox", true),
+        ("https://proxy.app.daytona.io/toolbox\r\n", false),
     ];
     for (raw, expected_loopback) in valid_cases {
         let validated = validate_sandbox_toolbox(raw, Some("sb-1_ok")).expect("valid toolbox URL");
@@ -176,7 +178,7 @@ fn assert_config_err<T>(res: Result<T, AgentError>, label: &str) {
 
 #[test]
 fn rejects_non_canonical_loopback_and_malformed_urls() {
-    let extra = ["", "   ", "https://proxy.app.daytona.io/toolbox\r\n"];
+    let extra = ["", "   ", "https://proxy.app.daytona.io/tool\u{7}box"];
     for candidate in extra.into_iter().chain(REJECTED_TOOLBOX_URLS.split('|')) {
         assert_config_err(validate_sandbox_toolbox(candidate, Some("sb1")), candidate);
     }
@@ -228,19 +230,20 @@ fn validates_bearer_headers_redaction_limits_and_client_builder_errors() {
         None,
         Some("   "),
         Some("tok\r\nX-Evil: 1"),
-        Some("tok\n"),
+        Some("tok\tx"),
         Some("tok-\u{00e9}"),
     ] {
         assert_config_err(build_bearer_header(bad_key), "bad api key");
     }
-    let header = build_bearer_header(Some(" daytona-fixture-token ")).expect("valid bearer header");
+    let header =
+        build_bearer_header(Some(" daytona-fixture-token\r\n")).expect("valid bearer header");
     assert!(header.is_sensitive());
     assert_eq!(
         header.to_str().expect("ascii"),
         "Bearer daytona-fixture-token"
     );
 
-    let sample = "Authorization: Bearer tok_alpha\nProxy-Authorization: Basic xyz\n{\"err\":\"bad Bearer tok_beta\"}";
+    let sample = "Authorization: Bearer tok_alpha\nProxy-Authorization: Basic xyz\n{\"err\":\"bad Bearer tok_beta_0123456789abcdef\"}";
     let redacted = redact_auth_material(sample);
     assert!(!redacted.contains("tok_alpha") && !redacted.contains("tok_beta"));
     assert!(!redacted.contains("Basic xyz"));
@@ -248,8 +251,8 @@ fn validates_bearer_headers_redaction_limits_and_client_builder_errors() {
     assert!(redacted.contains("Proxy-Authorization: [REDACTED]"));
     assert!(redacted.contains("Bearer [REDACTED]"));
 
-    assert_eq!(execute_response_limit(64), 128 * 1024);
-    assert_eq!(execute_response_limit(200 * 1024), 264 * 1024);
+    assert_eq!(execute_response_limit(64), (16 * 1024 + 64) * 1024);
+    assert_eq!(execute_response_limit(4 << 20), (24 * 1024 + 64) * 1024);
     assert_eq!(execute_response_limit(usize::MAX), usize::MAX);
 
     let err = build_client_from_builder(Client::builder().user_agent("bad\r\nagent"))
@@ -259,19 +262,25 @@ fn validates_bearer_headers_redaction_limits_and_client_builder_errors() {
 }
 
 #[tokio::test]
-async fn execute_enforces_size_caps_and_json_validation() {
-    let chunk_data = vec![b'a'; 70 * 1024];
+async fn execute_truncates_large_output_and_enforces_size_caps() {
+    let large = format!(r#"{{"exitCode":0,"result":"{}"}}"#, "a".repeat(140 * 1024));
+    let (first_half, second_half) = large.as_bytes().split_at(large.len() / 2);
     let (addr, server) = spawn_replies(
         vec![
+            chunked_reply("200 OK", &[first_half, second_half]),
             oversized_header_reply("200 OK", execute_response_limit(64) + 1),
-            chunked_reply("200 OK", &[&chunk_data, &chunk_data]),
             fixed_reply("200 OK", "{not-json"),
         ],
         false,
     )
     .await;
     let backend = loopback_backend(addr, 64);
-    for needle in ["exceeded", "exceeded", "invalid JSON"] {
+    let truncated = backend
+        .execute_command("echo hi", None, None, false, false)
+        .await
+        .expect("output above max_output_size is truncated, not refused");
+    assert_eq!(truncated.stdout, "a".repeat(64));
+    for needle in ["exceeded", "invalid JSON"] {
         let err = backend
             .execute_command("echo hi", None, None, false, false)
             .await
@@ -301,10 +310,11 @@ async fn file_operations_enforce_download_cap_and_handle_statuses() {
     .await;
     let backend = loopback_backend(addr, 64);
     let err_dl = backend
-        .read_file("/huge.bin", None, None)
+        .read_file("/huge.log", Some(0), Some(100))
         .await
         .expect_err("oversized download must fail");
     assert!(err_dl.to_string().contains("exceeded"));
+    assert!(err_dl.to_string().ends_with(DOWNLOAD_LIMIT_HINT));
     assert_eq!(
         backend
             .read_file("/ok.txt", None, None)
@@ -352,16 +362,40 @@ async fn error_bodies_and_timeouts_are_bounded_and_redacted() {
     assert!(!snippet.contains("tok_secret") && snippet.ends_with("...[truncated]"));
     let ok_resp = fetch_get(&client, format!("http://{addr}/ok")).await;
     let checked = checked_response(ok_resp, "ok").await.expect("200 is ok");
-    let body = read_bounded_bytes(checked, 16, "ok").await.expect("ok");
+    let body = read_bounded_bytes(checked, 16, "ok", "").await.expect("ok");
     assert_eq!(body, b"ok");
     let stalled_url = format!("http://{addr}/stalled?token=secret-query");
     let stalled = fetch_get(&client, stalled_url).await;
-    let timeout_err = read_bounded_bytes(stalled, 1024, "download")
+    let timeout_err = read_bounded_bytes(stalled, 1024, "download", "")
         .await
         .expect_err("stalled body must time out");
     assert!(matches!(timeout_err, AgentError::Timeout(_)));
     assert!(!timeout_err.to_string().contains("secret-query"));
     server.await.expect("error server join");
+}
+
+#[tokio::test]
+async fn bodies_exactly_at_the_cap_are_read_whole() {
+    let body = "0123456789abcdef";
+    let (first_half, second_half) = body.as_bytes().split_at(8);
+    let (addr, server) = spawn_replies(
+        vec![
+            fixed_reply("200 OK", body),
+            chunked_reply("200 OK", &[first_half, second_half]),
+            fixed_reply("500 Internal Server Error", body),
+        ],
+        false,
+    )
+    .await;
+    let client = test_client(2000);
+    for path in ["declared", "chunked"] {
+        let response = fetch_get(&client, format!("http://{addr}/{path}")).await;
+        let read = read_bounded_bytes(response, body.len(), path, "").await;
+        assert_eq!(read.expect("body at the cap"), body.as_bytes(), "{path}");
+    }
+    let error = fetch_get(&client, format!("http://{addr}/error")).await;
+    assert_eq!(read_bounded_error_body(error, body.len()).await, body);
+    server.await.expect("cap server join");
 }
 
 #[tokio::test]

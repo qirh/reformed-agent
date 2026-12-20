@@ -19,6 +19,9 @@ use self::http_guard::{
     ValidatedToolbox, MAX_DAYTONA_DOWNLOAD_BYTES,
 };
 
+/// `read_file` downloads the whole file, even for an `offset` and `limit`.
+const DOWNLOAD_LIMIT_HINT: &str = "; read a file this large in parts with a shell command";
+
 /// A terminal backend for an explicitly selected Daytona sandbox.
 pub struct DaytonaBackend {
     toolbox: Result<ValidatedToolbox, AgentError>,
@@ -131,6 +134,7 @@ impl TerminalBackend for DaytonaBackend {
             response,
             execute_response_limit(self.max_output_size),
             "execute response",
+            "",
         )
         .await?;
         let data: ExecuteResponse = serde_json::from_slice(&body)
@@ -157,8 +161,13 @@ impl TerminalBackend for DaytonaBackend {
             .await
             .map_err(|error| classify_request_error("download", error))?;
         let response = checked_response(response, "download").await?;
-        let body =
-            read_bounded_bytes(response, MAX_DAYTONA_DOWNLOAD_BYTES, "download response").await?;
+        let body = read_bounded_bytes(
+            response,
+            MAX_DAYTONA_DOWNLOAD_BYTES,
+            "download response",
+            DOWNLOAD_LIMIT_HINT,
+        )
+        .await?;
         let content = String::from_utf8_lossy(&body).into_owned();
         if offset.is_none() && limit.is_none() {
             return Ok(content);

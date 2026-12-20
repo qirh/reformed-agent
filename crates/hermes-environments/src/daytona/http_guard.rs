@@ -14,8 +14,9 @@ pub(super) const CLOUD_TOOLBOX_URL: &str = "https://proxy.app.daytona.io/toolbox
 pub(super) const CLOUD_API_URL: &str = "https://app.daytona.io/api";
 
 pub(super) const DAYTONA_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-pub(super) const EXECUTE_JSON_FLOOR_BYTES: usize = 64 * 1024;
 pub(super) const EXECUTE_JSON_OVERHEAD_BYTES: usize = 64 * 1024;
+/// A `\u00XX` JSON escape spends 6 bytes on one byte of output.
+const JSON_ESCAPE_FACTOR: usize = 6;
 pub(super) const MAX_DAYTONA_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_DAYTONA_ERROR_BYTES: usize = 64 * 1024;
 
@@ -31,9 +32,12 @@ pub(super) struct ValidatedToolbox {
     pub(super) is_loopback: bool,
 }
 
+/// Daytona returns the whole output, which `execute_command` then truncates to
+/// `max_output_size`, so this cap bounds memory only and stays far above it.
 pub(super) fn execute_response_limit(max_output_size: usize) -> usize {
     max_output_size
-        .max(EXECUTE_JSON_FLOOR_BYTES)
+        .saturating_mul(JSON_ESCAPE_FACTOR)
+        .max(MAX_DAYTONA_DOWNLOAD_BYTES)
         .saturating_add(EXECUTE_JSON_OVERHEAD_BYTES)
 }
 
@@ -48,10 +52,11 @@ fn validate_sandbox_id(id: Option<&str>) -> Result<&str, AgentError> {
         .ok_or_else(|| AgentError::Config("DAYTONA_SANDBOX_ID must be a sandbox ID".into()))
 }
 
-fn has_forbidden_raw_chars(raw: &str, trimmed: &str) -> bool {
+fn has_forbidden_chars(trimmed: &str) -> bool {
     trimmed.is_empty()
-        || raw.chars().any(char::is_control)
-        || trimmed.chars().any(|ch| ch.is_whitespace() || ch == '\\')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
 }
 
 fn parse_decimal_port(raw_port: &str) -> bool {
@@ -158,7 +163,7 @@ fn parse_raw_scheme(trimmed: &str) -> Result<(bool, &str), AgentError> {
 
 fn parse_raw_toolbox(raw: &str) -> Result<(bool, &str, bool), AgentError> {
     let trimmed = raw.trim();
-    if has_forbidden_raw_chars(raw, trimmed) {
+    if has_forbidden_chars(trimmed) {
         return Err(AgentError::Config("Invalid Daytona Toolbox URL".into()));
     }
     let (is_https, rest) = parse_raw_scheme(trimmed)?;
@@ -251,7 +256,7 @@ pub(super) fn build_bearer_header(api_key: Option<&str>) -> Result<HeaderValue, 
     let mut header = HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
         AgentError::Config("DAYTONA_API_KEY contains invalid header characters".into())
     })?;
-    if !raw.is_ascii() || raw.bytes().any(|byte| byte.is_ascii_control()) {
+    if !trimmed.is_ascii() || trimmed.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(AgentError::Config(
             "DAYTONA_API_KEY contains invalid header characters".into(),
         ));
@@ -328,9 +333,9 @@ pub(super) fn classify_request_error(operation: &str, error: reqwest::Error) -> 
     }
 }
 
-fn size_limit_error(operation: &str, max_bytes: usize) -> AgentError {
+fn size_limit_error(operation: &str, max_bytes: usize, limit_hint: &str) -> AgentError {
     AgentError::Io(format!(
-        "Daytona {operation} exceeded {max_bytes} byte limit"
+        "Daytona {operation} exceeded {max_bytes} byte limit{limit_hint}"
     ))
 }
 
@@ -348,12 +353,13 @@ pub(super) async fn read_bounded_bytes(
     mut response: Response,
     max_bytes: usize,
     operation: &str,
+    limit_hint: &str,
 ) -> Result<Vec<u8>, AgentError> {
     if response
         .content_length()
         .is_some_and(|declared| declared > max_bytes as u64)
     {
-        return Err(size_limit_error(operation, max_bytes));
+        return Err(size_limit_error(operation, max_bytes, limit_hint));
     }
     let mut payload = Vec::new();
     while let Some(chunk) = response
@@ -362,7 +368,7 @@ pub(super) async fn read_bounded_bytes(
         .map_err(|error| classify_request_error(operation, error))?
     {
         if !append_within_cap(&mut payload, &chunk, max_bytes) {
-            return Err(size_limit_error(operation, max_bytes));
+            return Err(size_limit_error(operation, max_bytes, limit_hint));
         }
     }
     Ok(payload)
