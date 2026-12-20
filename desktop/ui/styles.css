@@ -1,6 +1,5 @@
 /*
- * Palette tokens verbatim from crates/reformed-desktop/src/palette.rs.
- * Every colour used in this stylesheet comes strictly from this palette.
+ * Palette tokens. Every colour used in this stylesheet comes strictly from this palette.
  */
 :root {
   --color-black: #000000;
