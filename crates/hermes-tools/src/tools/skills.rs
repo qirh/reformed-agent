@@ -612,6 +612,11 @@ mod tests {
                 ("USERPROFILE", Some(&user)),
             ],
             || {
+                assert_eq!(
+                    default_skill_roots(),
+                    [active.join("skills"), user.join(".hermes/skills")]
+                );
+                fs::create_dir_all(attached.join("skills")).unwrap();
                 let view = SkillViewHandler::new(Arc::new(MockSkillProvider));
                 assert_eq!(
                     view.skill_roots,
