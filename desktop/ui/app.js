@@ -73,6 +73,7 @@ const SAMPLE_MARKDOWN = [
  *   gatewayConnected: boolean;
  *   gatewayEventEpoch: number;
  *   onboardingEpoch: number;
+ *   recoveryNoticeGen: number;
  *   onboarding: { visible: boolean; blocking: boolean; reason: string; dismissed?: boolean };
  *   sessions: SessionSummary[];
  *   sessionsNextOffset: number | null;
@@ -98,6 +99,7 @@ const appState = {
   gatewayEventEpoch: 0,
   gatewayResultGeneration: 0,
   onboardingEpoch: 0,
+  recoveryNoticeGen: 0,
   onboarding: { visible: false, blocking: false, reason: "ready" },
   sessions: [],
   sessionsNextOffset: null,
@@ -355,10 +357,11 @@ function renderOnboardingBanner(status) {
 
 // Rust builds the notice's lines and says whether Dismiss can clear it; both commands return it.
 async function refreshRecoveryNotice(command = "recovery_notice") {
+  const generation = ++appState.recoveryNoticeGen;
   const view = await invokeCommand(command, {}).catch(() => null);
   const section = document.getElementById("recovery-notice");
   const dismissBtn = document.getElementById("recovery-dismiss-btn");
-  if (!view || !section || !dismissBtn) return;
+  if (!view || generation !== appState.recoveryNoticeGen || !section || !dismissBtn) return;
   section.querySelectorAll("p").forEach((line, index) => {
     const text = view.lines[index] || "";
     if (line.textContent !== text) line.textContent = text;
@@ -659,7 +662,6 @@ function applyMessageStreamEvent(event, options = {}) {
       break;
     }
     case "message_complete": {
-      void refreshRecoveryNotice();
       const target = getOrCreateAssistantMessage(
         event.message_id,
         event.status || "complete"
@@ -716,6 +718,10 @@ function handleStreamEvent(event) {
     case "message_start":
     case "message_delta":
     case "message_complete": {
+      // A recovered turn may finish in a session this window is not showing.
+      if (event.kind === "message_complete") {
+        void refreshRecoveryNotice();
+      }
       if (!canApplyStreamEvent(event)) {
         return;
       }

@@ -1,17 +1,17 @@
 //! The profile's `gateway.sock`, with the legacy desktop's owner and mode checks.
 
-use std::io::BufRead;
-use std::io::BufReader;
-use std::io::Read;
-use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 
 use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::net::UnixStream;
 
 use crate::attach::CONTROL_TIMEOUT;
 use crate::attach::PERMANENT;
@@ -23,11 +23,24 @@ const MAX_LINE: u64 = 64 << 10;
 
 /// Finds the gateway serving `home` over its control socket and mints a fresh one-use ticket.
 pub fn resolve(home: &Path) -> Result<(SocketAddr, GatewayToken), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .ok()
+        .ok_or("cannot start gateway discovery")?;
+    let _entered = runtime.enter();
     let uid = current_uid()
         .ok()
         .ok_or("cannot read the current user ID")?;
     let (home, socket) = checked_socket(home, uid)?;
-    resolve_local(&home, |payload| query(&socket, uid, payload))
+    resolve_local(&home, |payload| {
+        runtime
+            .block_on(async {
+                tokio::time::timeout(CONTROL_TIMEOUT, query(&socket, uid, payload)).await
+            })
+            .map_err(|_| "the local gateway did not answer: timed out")?
+    })
 }
 
 /// Returns the canonical home and its socket once both belong to `uid` alone.
@@ -77,38 +90,32 @@ fn owned_by(meta: &std::fs::Metadata, uid: u32, forbidden: u32) -> bool {
 /// socket pair.
 fn current_uid() -> std::io::Result<u32> {
     let (ours, _theirs) = UnixStream::pair()?;
-    peer_uid(&ours)
-}
-
-/// The effective user ID of the process at the other end of `stream`, which stays blocking.
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()?;
-    let _entered = runtime.enter();
-    let peer = stream.try_clone()?;
-    peer.set_nonblocking(true)?;
-    let uid = tokio::net::UnixStream::from_std(peer)?.peer_cred()?.uid();
-    stream.set_nonblocking(false)?;
-    Ok(uid)
+    Ok(ours.peer_cred()?.uid())
 }
 
 /// One newline-framed request to a socket served by `uid`, and its reply, read up to
 /// `MAX_LINE` bytes. The path is checked before connecting, so the peer is checked after.
-fn query(socket: &Path, uid: u32, payload: &Value) -> Result<Value, String> {
-    let stream = UnixStream::connect(socket)
+async fn query(socket: &Path, uid: u32, payload: &Value) -> Result<Value, String> {
+    let mut stream = UnixStream::connect(socket)
+        .await
         .map_err(|err| format!("cannot connect to gateway.sock: {err}"))?;
-    let peer = peer_uid(&stream).ok().ok_or("cannot verify gateway.sock")?;
-    if peer != uid {
+    let peer = stream
+        .peer_cred()
+        .ok()
+        .ok_or("cannot verify gateway.sock")?;
+    if peer.uid() != uid {
         return Err(format!("{PERMANENT}gateway.sock is served by another user"));
     }
-    let _ = stream.set_read_timeout(Some(CONTROL_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONTROL_TIMEOUT));
-    let mut raw = Vec::new();
-    (&stream)
+    let no_reply = |err| format!("the local gateway did not answer: {err}");
+    stream
         .write_all(format!("{payload}\n").as_bytes())
-        .and_then(|()| BufReader::new((&stream).take(MAX_LINE)).read_until(b'\n', &mut raw))
-        .map_err(|err| format!("the local gateway did not answer: {err}"))?;
+        .await
+        .map_err(no_reply)?;
+    let mut raw = Vec::new();
+    BufReader::new(stream.take(MAX_LINE))
+        .read_until(b'\n', &mut raw)
+        .await
+        .map_err(no_reply)?;
     serde_json::from_slice(&raw).map_err(|_| "malformed control socket reply".to_owned())
 }
 

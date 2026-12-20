@@ -53,6 +53,37 @@ fn gateway(
 }
 
 #[test]
+fn an_explicit_default_port_is_kept_and_a_missing_port_is_refused() {
+    let v4: SocketAddr = "127.0.0.1:80".parse().expect("addr");
+    let v6: SocketAddr = "[::1]:80".parse().expect("addr");
+    assert_eq!(parse_loopback_origin("http://127.0.0.1:80"), Ok(v4));
+    assert_eq!(parse_loopback_origin("ws://127.0.0.1:080/api?a#b"), Ok(v4));
+    assert_eq!(parse_loopback_origin("http://[::1]:80"), Ok(v6));
+    assert_eq!(parse_loopback_origin("ws://[::1]:80/api"), Ok(v6));
+    assert_eq!(parse_loopback_origin("http://localhost:080?q=1"), Ok(v4));
+    for origin in [
+        "http://127.0.0.1:",
+        "http://[::1]",
+        "http://[::1]/:80",
+        "http://127.0.0.1/path:80",
+        "http://[::1]?port=:80",
+        "ws://localhost#host:80",
+        "http:localhost/path://example:80",
+        "ws:localhost?next=ws://example:80",
+        "ws://localhost\\path:80",
+        "http://[::80]",
+        "http://user@localhost",
+        "http://localhost:",
+    ] {
+        assert_eq!(
+            parse_loopback_origin(origin),
+            Err("gateway api_origin is missing a port".to_owned()),
+            "{origin}"
+        );
+    }
+}
+
+#[test]
 fn loopback_origins_parse_and_every_other_host_is_refused() {
     let v4: SocketAddr = "127.0.0.1:9191".parse().expect("addr");
     let v6: SocketAddr = "[::1]:9191".parse().expect("addr");
