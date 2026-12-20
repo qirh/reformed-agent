@@ -62,9 +62,21 @@ pub fn is_granted(grants: &[Grant], plugin: &str, server: &str, commit: Option<&
     })
 }
 
+/// Exclusive access to plugin state for the duration of one edit.
+#[derive(Debug)]
+pub struct StateLock(std::fs::File);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Closing ours
+        // alone would leave the next edit blocked in that interval.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Serialise state edits without waiting across a prompt. Check the open
 /// lock still names the same plain file before reading state.
-pub fn lock_state(home: &Path) -> Result<std::fs::File, String> {
+pub fn lock_state(home: &Path) -> Result<StateLock, String> {
     let path = home.join("plugin-state.lock");
     let fail = |e: std::io::Error| {
         format!(
@@ -86,13 +98,14 @@ pub fn lock_state(home: &Path) -> Result<std::fs::File, String> {
         Err(e) => return Err(fail(e)),
     };
     file.try_lock().map_err(|e| fail(e.into()))?;
-    let id = hermes_config::file_identity_from_file(&file);
+    let guard = StateLock(file);
+    let id = hermes_config::file_identity_from_file(&guard.0);
     if !crate::plugin_provenance::plain_file(&path)
         || !id.is_some_and(|id| id.links == 1 && Some(id) == hermes_config::file_identity(&path))
     {
         return Err("plugin state lock changed or is linked".into());
     }
-    Ok(file)
+    Ok(guard)
 }
 
 /// Trust `server` of `plugin` at `commit`, in place of any earlier grant for it.

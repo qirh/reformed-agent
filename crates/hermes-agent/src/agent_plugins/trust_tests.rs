@@ -52,6 +52,18 @@ fn a_grant_holds_only_at_its_commit() {
     assert!(!revoke(home.path(), "demo", "srv").unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_inherited_descriptor_cannot_keep_the_lock_after_an_edit() {
+    let home = TempDir::new().unwrap();
+    let guard = lock_state(home.path()).unwrap();
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(lock_state(home.path()).is_err());
+    drop(guard);
+    grant(home.path(), "demo", "srv", COMMIT_A).unwrap();
+    drop(inherited);
+}
+
 #[test]
 fn an_edit_cannot_overwrite_a_concurrent_revocation() {
     let home = TempDir::new().unwrap();

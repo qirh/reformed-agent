@@ -97,6 +97,22 @@ fn manifest_amounts_must_survive_conversion_without_rounding() {
 }
 
 #[test]
+fn package_json_overflow_never_reaches_the_fingerprint_observer() {
+    for name in ["plugin.json", "mcp.json"] {
+        let f = fixture(manifest(json!({})), None);
+        fs::write(f.root.join(name), vec![b' '; MAX_JSON_BYTES + 2]).unwrap();
+        let mut inspected = false;
+        let result = fingerprint_with(&f.root, |entry, _| inspected |= entry == name);
+        assert!(!inspected, "{name} reached the observer");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+        assert_eq!(
+            load(&f.root, &f.data).unwrap_err(),
+            format!("{name} is larger than {MAX_JSON_BYTES} bytes")
+        );
+    }
+}
+
+#[test]
 fn parsed_commands_use_the_fingerprinted_buffer_even_if_the_file_is_replaced() {
     let f = fixture(
         manifest(json!({})),

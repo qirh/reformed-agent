@@ -179,7 +179,10 @@ pub fn load(root: &Path, data_root: &Path) -> Result<Package, String> {
         "mcp.json" => mcp = Some(read_json(bytes, name)),
         _ => {}
     })
-    .map_err(|e| format!("the plugin folder cannot be read safely: {e}"))?;
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::FileTooLarge => e.to_string(),
+        _ => format!("the plugin folder cannot be read safely: {e}"),
+    })?;
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let mut diagnostics = Vec::new();
     let manifest = manifest.unwrap_or_else(|| read_json(None, "plugin.json"))?;
@@ -234,9 +237,6 @@ fn read_json(bytes: Option<&[u8]>, label: &str) -> Result<Map<String, Value>, St
             "{label} must be a regular file in the plugin folder"
         ));
     };
-    if bytes.len() > MAX_JSON_BYTES {
-        return Err(format!("{label} is larger than {MAX_JSON_BYTES} bytes"));
-    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| format!("{label} is not valid readable JSON: {e}"))?;
     let text = text.trim_start_matches('\u{feff}');
