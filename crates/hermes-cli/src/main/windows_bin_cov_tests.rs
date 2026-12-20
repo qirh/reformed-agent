@@ -211,6 +211,7 @@ fn computer_use_hint_names_the_powershell_installer() {
 
 /// Shared tests that take a Windows-only branch; the Windows coverage run selects tests by
 /// name, so this module runs them.
+#[cfg(any(coverage, feature = "coverage-gen"))]
 #[test]
 fn shared_tests_with_windows_branches_pass_here() {
     for path in [
@@ -247,8 +248,15 @@ fn gateway_shutdown_signal_resolves_on_ctrl_c() {
     extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
         fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
+        fn GetConsoleProcessList(processes: *mut u32, capacity: u32) -> u32;
     }
     const CTRL_C_EVENT: u32 = 0;
+
+    // The child marker can be inherited. Never signal a shared console.
+    let mut pid = 0;
+    // SAFETY: the buffer holds exactly one writable process ID.
+    assert_eq!(unsafe { GetConsoleProcessList(&mut pid, 1) }, 1);
+    assert_eq!(pid, std::process::id());
 
     // A parent that ignores Ctrl+C passes that on; restore normal handling first.
     // SAFETY: a null handler with FALSE only clears this process's ignore flag.
