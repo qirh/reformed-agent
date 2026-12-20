@@ -491,7 +491,7 @@ fn plugin_update_fetches_the_recorded_source_afresh_and_swaps_it_in() {
         &stdout,
         &[
             "Update failed: git clone failed: simulated clone rejection; the plugin and its record are unchanged.",
-            "Update failed: the fetched tree has no plugin.yaml; the plugin and its record are unchanged.",
+            "Update failed: the fetched tree has no plugin.yaml or plugin.json; the plugin and its record are unchanged.",
             "Update failed: cannot read the fetched revision (no final revision); the plugin and its record are unchanged.",
             "Up to date (aaaaaaaa)",
             "Updated: aaaaaaaa -> bbbbbbbb",
