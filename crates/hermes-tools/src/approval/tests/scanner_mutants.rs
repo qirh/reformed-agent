@@ -161,3 +161,35 @@ fn fork_bomb_tokeniser_handles_escapes_nesting_process_sub_and_boundaries() {
     assert!(is_fork_bomb(":()\n{ :|:& };:"));
     assert!(!is_fork_bomb(":()\n"));
 }
+
+#[test]
+fn compound_bodies_patterns_and_launchers_reach_the_final_decision() {
+    // Definitions only. Never run these strings in a shell.
+    for text in [
+        ":() if true; then :|:; fi; :",
+        "function : { :|:& };:",
+        ":(){ : >/dev/null | : & };:",
+        ":(){ : | >/dev/null : & };:",
+        ":(){ (:|:) };:",
+        ":(){ case a in (a) :|:;; esac; };:",
+        "cat <<E\nx\nE\n:(){ :|:& };:",
+        "echo ''# ; :(){ :|:& };:",
+    ] {
+        assert!(is_fork_bomb(text), "{text:?}");
+        assert_eq!(check_approval(text), ApprovalDecision::Denied, "{text:?}");
+    }
+    assert!(!is_fork_bomb(
+        ":(){ case x in a) echo ok;; :|:) echo ok;; esac; }; :"
+    ));
+    for text in [
+        "nice nvme format /dev/nvme0n1",
+        "timeout 30 nvme format /dev/nvme0n1",
+        "echo ignored\\\r\nnvme format /dev/nvme0n1",
+    ] {
+        assert_eq!(
+            check_approval(text),
+            ApprovalDecision::RequiresConfirmation,
+            "{text:?}"
+        );
+    }
+}
