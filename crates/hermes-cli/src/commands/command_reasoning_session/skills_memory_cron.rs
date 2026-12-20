@@ -537,7 +537,7 @@ fn handle_reload_command(app: &mut App, args: &[&str]) -> Result<CommandResult, 
         app.queue_next_turn_system_note(build_skill_reload_system_note(&snapshot));
         emit_command_output(app, render_skill_slash_command_snapshot(&snapshot));
     } else if sub.is_some() {
-        emit_command_output(app, hermes_gateway::commands::RELOAD_USAGE);
+        emit_command_output(app, format!("Usage: /reload [mcp|skills]\n{RELOAD_HELP}"));
     } else {
         hermes_config::loader::load_dotenv();
         match hermes_config::load_config(app.state_root.to_str()) {

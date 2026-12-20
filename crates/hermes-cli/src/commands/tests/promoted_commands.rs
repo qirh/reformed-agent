@@ -45,10 +45,10 @@
         handle_slash_command(&mut app, "/reload", &["env"])
             .await
             .expect("unknown reload subcommand");
-        assert_eq!(
-            latest_ui_assistant_text(&app),
-            hermes_gateway::commands::RELOAD_USAGE
-        );
+        let usage = latest_ui_assistant_text(&app);
+        assert_eq!(usage.lines().next(), Some("Usage: /reload [mcp|skills]"));
+        assert!(usage.contains(".env and config"));
+        assert_eq!(app.pending_system_note_count(), 0);
     }
 
     #[tokio::test]

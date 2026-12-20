@@ -124,6 +124,8 @@ hermes gateway status       # Check default service status
 hermes gateway status --system         # Linux only: inspect the system service explicitly
 ```
 
+Each profile runs its own gateway. `reformed gateway migrate --multiplex --dry-run` checks, without changing anything, whether your profiles could share the default profile's gateway, for example whether two of them hold the same bot token; see [Profiles](/user-guide/profiles#one-gateway-for-several-profiles).
+
 ## Chat Commands (Inside Messaging)
 
 | Command | Description |
@@ -147,7 +149,7 @@ hermes gateway status --system         # Linux only: inspect the system service 
 | `/voice [on\|off\|tts\|join\|leave\|status]` | Control messaging voice replies and Discord voice-channel behavior |
 | `/rollback [steps]` | Remove the last `steps` messages from session history (default 2) |
 | `/background <prompt>` | Run a prompt in a separate background session |
-| `/reload mcp` | Reload MCP servers from config |
+| `/reload mcp`, `/reload skills` | Reload MCP servers from config or rescan installed skills. Use `/reload` to list both commands. |
 | `/update` | Update Hermes Agent to the latest version |
 | `/help` | Show available commands |
 | `/<skill-name>` | Invoke any installed skill |
