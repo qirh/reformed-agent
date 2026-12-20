@@ -22,6 +22,7 @@ use std::process::Output;
 use tokio::fs;
 
 const SHELL_CHILD_MODE_ENV: &str = "HERMES_SHELL_OUTPUT_CHILD_MODE";
+const SHELL_KILL_PROBE_ENV: &str = "HERMES_SHELL_OUTPUT_KILL_PROBE";
 
 struct FailingReader(&'static [u8], usize);
 
@@ -424,7 +425,11 @@ fn output_with_stdin_child_dispatch() {
             std::process::exit(7);
         }
         "ok-early" => std::process::exit(0),
-        "sleep" => std::thread::sleep(Duration::from_secs(30)),
+        "sleep" => {
+            let probe = std::env::var(SHELL_KILL_PROBE_ENV).expect("probe address");
+            let _held = std::net::TcpStream::connect(probe).expect("connect probe");
+            std::thread::sleep(Duration::from_secs(30));
+        }
         _ => {}
     }
 }
@@ -454,7 +459,7 @@ async fn output_with_stdin_bounds_streams_and_avoids_pipe_deadlock() {
 }
 
 #[tokio::test]
-async fn output_with_stdin_handles_early_exit_missing_pipes_and_drop() {
+async fn output_with_stdin_handles_early_exit_and_missing_pipes() {
     let big_stdin = vec![b'X'; 2 * 1024 * 1024];
     let failed = output_with_stdin(&mut child_command("fail-early"), &big_stdin)
         .await
@@ -479,14 +484,28 @@ async fn output_with_stdin_handles_early_exit_missing_pipes_and_drop() {
         .expect_err("missing pipe");
     assert_eq!(pipe_err.kind(), io::ErrorKind::Other);
     let _ = child.wait().await;
+}
 
-    let timed_out = tokio::time::timeout(
-        Duration::from_millis(200),
-        output_with_stdin(&mut child_command("sleep"), b""),
-    )
-    .await;
-    assert!(
-        timed_out.is_err(),
-        "sleeping child should be killed on drop"
+#[tokio::test]
+async fn dropping_output_with_stdin_kills_the_child() {
+    use tokio::io::AsyncReadExt;
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe");
+    let mut sleeper = child_command("sleep");
+    sleeper.env(
+        SHELL_KILL_PROBE_ENV,
+        probe.local_addr().expect("probe addr").to_string(),
     );
+    let mut running = Box::pin(output_with_stdin(&mut sleeper, b""));
+    let (mut held, _) = tokio::select! {
+        accepted = probe.accept() => accepted.expect("child connects to the probe"),
+        finished = &mut running => panic!("sleeping child exited early: {finished:?}"),
+    };
+    drop(running);
+    // The child never writes, so the read ends only when the killed child's
+    // socket closes; a surviving child keeps it open for 30 seconds.
+    let closed = tokio::time::timeout(Duration::from_secs(10), held.read(&mut [0u8; 1])).await;
+    assert!(closed.is_ok(), "dropping the future must kill the child");
 }
