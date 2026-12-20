@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 use super::{Chat, Handler, RpcError};
+use crate::bounded_read::read_bounded_string;
 
 /// Files whose presence makes a folder under `profiles/` a profile (upstream
 /// hermes_constants.py `_PROFILE_IDENTITY_MARKERS`).
@@ -43,68 +44,6 @@ const MAX_META_BYTES: u64 = 1 << 20;
 
 /// Largest `install_id` file read; valid ids are at most 128 ASCII graphic characters.
 const MAX_INSTALL_ID_BYTES: usize = 4 * 1024;
-
-#[cfg(unix)]
-fn open_no_follow_regular(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn ensure_regular_non_reparse(meta: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn open_no_follow_regular(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-    ensure_regular_non_reparse(&std::fs::symlink_metadata(path)?)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    ensure_regular_non_reparse(&file.metadata()?)?;
-    Ok(file)
-}
-
-/// Reads a regular UTF-8 file up to `max_bytes` without following symlinks or blocking on FIFOs.
-pub(crate) fn read_bounded_string_no_follow(
-    path: &Path,
-    max_bytes: usize,
-) -> std::io::Result<String> {
-    use std::io::Read;
-
-    let file = open_no_follow_regular(path)?;
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut raw = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut raw)?;
-    if raw.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
-    }
-    String::from_utf8(raw).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
-}
 
 const AVATAR_EXTENSIONS: [&str; 3] = ["png", "jpg", "webp"];
 
@@ -227,7 +166,7 @@ struct Meta {
 fn profile_meta(home: &Path) -> Meta {
     let path = home.join("profile.yaml");
     let max_meta = usize::try_from(MAX_META_BYTES).unwrap_or(usize::MAX);
-    let data: Map<String, Value> = read_bounded_string_no_follow(&path, max_meta)
+    let data: Map<String, Value> = read_bounded_string(&path, max_meta)
         .ok()
         .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
         .and_then(|value| match value {
@@ -320,7 +259,7 @@ fn has_avatar(home: &Path) -> bool {
 /// The install's id when one has been recorded (`<root>/install_id`, upstream
 /// hermes_cli/install_identity.py); empty otherwise. Never written here.
 fn install_id(root: &Path) -> String {
-    read_bounded_string_no_follow(&root.join("install_id"), MAX_INSTALL_ID_BYTES)
+    read_bounded_string(&root.join("install_id"), MAX_INSTALL_ID_BYTES)
         .ok()
         .map(|id| id.trim().to_string())
         .filter(|id| id.len() <= 128 && id.chars().all(|c| c.is_ascii_graphic()))
@@ -493,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_no_follow_read_and_install_id_reject_oversized_non_utf8_and_links() {
+    fn install_id_and_profile_meta_are_bounded_and_follow_links() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(install_id(dir.path()), "");
 
@@ -503,16 +442,6 @@ mod tests {
 
         std::fs::write(&id_path, "x".repeat(MAX_INSTALL_ID_BYTES + 1)).expect("write huge");
         assert_eq!(install_id(dir.path()), "");
-
-        let bad_utf8 = dir.path().join("bad-utf8");
-        std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write invalid utf8");
-        let err =
-            read_bounded_string_no_follow(&bad_utf8, 64).expect_err("invalid utf8 should fail");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-
-        let subdir = dir.path().join("subdir");
-        std::fs::create_dir(&subdir).expect("create subdir");
-        assert!(read_bounded_string_no_follow(&subdir, 64).is_err());
 
         std::fs::write(
             dir.path().join("profile.yaml"),
@@ -526,10 +455,18 @@ mod tests {
         #[cfg(unix)]
         {
             let target = dir.path().join("target_id");
-            std::fs::write(&target, "secret-id\n").expect("write target");
+            std::fs::write(&target, "linked-id\n").expect("write target");
             std::fs::remove_file(&id_path).expect("remove old install_id");
             std::os::unix::fs::symlink(&target, &id_path).expect("symlink install_id");
-            assert_eq!(install_id(dir.path()), "");
+            assert_eq!(install_id(dir.path()), "linked-id");
+
+            let linked = tempfile::tempdir().expect("tempdir");
+            std::os::unix::fs::symlink(
+                dir.path().join("profile.yaml"),
+                linked.path().join("profile.yaml"),
+            )
+            .expect("symlink profile.yaml");
+            assert_eq!(profile_meta(linked.path()).display_name, "Research");
         }
     }
 }

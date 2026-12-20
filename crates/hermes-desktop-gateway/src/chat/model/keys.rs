@@ -41,10 +41,7 @@ pub(in crate::chat) struct Keys {
 /// first of 2 lines), names as [`env_name_key`] gives them: none for a missing file, `None`
 /// for one that cannot be read.
 pub(super) fn env_file_values(dir: &Path) -> Option<HashMap<String, String>> {
-    match crate::chat::profiles::read_bounded_string_no_follow(
-        &dir.join(".env"),
-        MAX_ENV_FILE_BYTES,
-    ) {
+    match crate::bounded_read::read_bounded_string(&dir.join(".env"), MAX_ENV_FILE_BYTES) {
         Ok(contents) => {
             let mut values = HashMap::new();
             for (name, value) in contents.lines().filter_map(dotenv_assignment) {
@@ -237,7 +234,7 @@ mod sec_tests {
     use super::*;
 
     #[test]
-    fn env_file_values_rejects_oversized_and_symlinked_env_files() {
+    fn env_file_values_rejects_oversized_and_follows_symlinked_env_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join(".env"),
@@ -253,7 +250,13 @@ mod sec_tests {
             std::fs::write(&target, "SECRET_KEY=value\n").expect("write target");
             std::os::unix::fs::symlink(&target, link_dir.path().join(".env"))
                 .expect("symlink .env");
-            assert_eq!(env_file_values(link_dir.path()), None);
+            assert_eq!(
+                env_file_values(link_dir.path()),
+                Some(HashMap::from([(
+                    env_name_key("SECRET_KEY"),
+                    "value".to_string()
+                )]))
+            );
         }
     }
 }

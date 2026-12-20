@@ -1,7 +1,7 @@
 //! FD-pinned, bounded, owner-checked I/O for `gateway-connections.json`.
 
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,18 +88,10 @@ pub(super) fn open_guarded_store(path: &Path) -> Result<Option<File>, StoreError
     Ok(Some(file))
 }
 
-fn read_bounded_bytes(file: File, max_bytes: usize) -> Result<Vec<u8>, StoreError> {
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut raw = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(unreadable)?;
-    if raw.len() > max_bytes {
-        return Err(StoreError::Busy(
-            "gateway connections store is too large".into(),
-        ));
-    }
-    Ok(raw)
+fn read_store_bytes(file: File) -> Result<Vec<u8>, StoreError> {
+    crate::bounded_read::read_bounded(file, MAX_STORE_BYTES).map_err(|_| {
+        StoreError::Busy("gateway connections store is too large or unreadable".into())
+    })
 }
 
 /// The document as stored (`None` for no file) and whether an existing file failed to parse.
@@ -110,7 +102,7 @@ pub(crate) fn read_doc(path: &Path) -> Result<(Option<Map<String, Value>>, bool)
     let Some(file) = open_guarded_store(path)? else {
         return Ok((None, false));
     };
-    let raw = read_bounded_bytes(file, MAX_STORE_BYTES)?;
+    let raw = read_store_bytes(file)?;
     let text = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
     match serde_json::from_slice::<Value>(text) {
         Ok(Value::Object(doc)) => Ok((Some(doc), false)),
@@ -133,7 +125,7 @@ fn backup_corrupt_store(path: &Path) -> Result<(), StoreError> {
     let Some(file) = open_guarded_store(path).map_err(|_| write_busy())? else {
         return Err(write_busy());
     };
-    let raw = read_bounded_bytes(file, MAX_STORE_BYTES).map_err(|_| write_busy())?;
+    let raw = read_store_bytes(file).map_err(|_| write_busy())?;
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());

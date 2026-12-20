@@ -51,7 +51,7 @@ impl Settings {
 /// The `webapp:` block of `<home>/config.yaml`.
 pub fn read(home: &Path) -> Settings {
     let path = home.join("config.yaml");
-    let text = match crate::chat::profiles::read_bounded_string_no_follow(&path, MAX_CONFIG_BYTES) {
+    let text = match crate::bounded_read::read_bounded_string(&path, MAX_CONFIG_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
         Err(e) => {
@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn read_rejects_oversized_and_symlinked_config() {
+    fn read_rejects_oversized_and_follows_symlinked_config() {
         let oversized = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             oversized.path().join("config.yaml"),
@@ -400,13 +400,7 @@ mod tests {
         let target = linked.path().join("real.yaml");
         std::fs::write(&target, "webapp:\n  enabled: true\n").expect("write target");
         std::os::unix::fs::symlink(&target, linked.path().join("config.yaml")).expect("symlink");
-        let off = read(linked.path());
-        assert!(!off.enabled);
-        assert!(
-            off.reason
-                .as_deref()
-                .is_some_and(|r| r.contains("could not be read")),
-            "{off:?}"
-        );
+        let on = read(linked.path());
+        assert!(on.enabled && on.reason.is_none(), "{on:?}");
     }
 }
