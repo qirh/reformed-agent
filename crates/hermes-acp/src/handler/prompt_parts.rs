@@ -81,18 +81,6 @@ fn format_resource_text(
     }
 }
 
-fn drive_path_from_uri_path(path_text: &str) -> Option<PathBuf> {
-    let bytes = path_text.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
-        let drive = (bytes[1] as char).to_ascii_lowercase();
-        let rest = path_text[3..]
-            .trim_start_matches(['/', '\\'])
-            .replace('\\', "/");
-        return Some(PathBuf::from(format!("/mnt/{drive}/{rest}")));
-    }
-    None
-}
-
 fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     let raw = uri.trim();
     if raw.is_empty() {
@@ -102,17 +90,30 @@ fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(raw));
     }
     let parsed = Url::parse(raw).ok()?;
-    let remote_host = parsed
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    if parsed
         .host_str()
-        .is_some_and(|host| host != "localhost" && !host.is_empty());
-    if parsed.scheme() != "file" || remote_host {
+        .is_some_and(|host| host != "localhost" && !host.is_empty())
+    {
         return None;
     }
     let mut path_text = parsed.path().to_string();
     if path_text.starts_with("/%3A") {
         path_text = path_text.replacen("/%3A", ":", 1);
     }
-    drive_path_from_uri_path(&path_text).or_else(|| Some(PathBuf::from(path_text)))
+    if path_text.len() >= 3 {
+        let bytes = path_text.as_bytes();
+        if bytes[0] == b'/' && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
+            let drive = (bytes[1] as char).to_ascii_lowercase();
+            let rest = path_text[3..]
+                .trim_start_matches(['/', '\\'])
+                .replace('\\', "/");
+            return Some(PathBuf::from(format!("/mnt/{drive}/{rest}")));
+        }
+    }
+    Some(PathBuf::from(path_text))
 }
 
 fn build_image_data_url(mime: &str, bytes: &[u8]) -> String {
@@ -193,12 +194,13 @@ fn resource_link_to_parts(block: &serde_json::Map<String, Value>) -> Vec<Value> 
         .and_then(|v| v.as_str());
 
     let Some(path) = path_from_file_uri(&uri) else {
-        return resource_io::resource_note_parts(
+        return vec![json_text_part(format_resource_text(
             &uri,
             "[Resource link only; Hermes cannot read non-file ACP resource URIs directly.]",
             name,
             title,
-        );
+            None,
+        ))];
     };
 
     let guessed_image_mime = if is_image_resource_mime(mime) {
@@ -206,7 +208,6 @@ fn resource_link_to_parts(block: &serde_json::Map<String, Value>) -> Vec<Value> 
     } else {
         guess_image_mime_from_path(&path).map(ToString::to_string)
     };
-    if let Some(image_mime) = guessed_image_mime {
         return resource_io::resource_link_image_parts(&path, &uri, name, title, &image_mime);
     }
     resource_io::resource_link_file_parts(&path, &uri, name, title, mime)
@@ -234,99 +235,15 @@ fn embedded_resource_to_parts(block: &serde_json::Map<String, Value>) -> Vec<Val
         .and_then(|v| v.as_str());
 
     if let Some(text) = resource.get("text").and_then(|v| v.as_str()) {
-        return resource_io::resource_note_parts(&uri, text, None, None);
+        return vec![json_text_part(format_resource_text(
+            &uri, text, None, None, None,
+        ))];
     }
-    if let Some(blob) = resource.get("blob").and_then(|v| v.as_str()) {
+
         return resource_io::embedded_blob_to_parts(&uri, mime, blob);
     }
+
     Vec::new()
-}
-
-fn append_text_part(text: &str, parts: &mut Vec<Value>, text_parts: &mut Vec<String>) {
-    let owned = text.to_string();
-    parts.push(json_text_part(owned.clone()));
-    text_parts.push(owned);
-}
-
-fn append_optional_text(
-    obj: &serde_json::Map<String, Value>,
-    parts: &mut Vec<Value>,
-    text_parts: &mut Vec<String>,
-) {
-    if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
-        append_text_part(text, parts, text_parts);
-    }
-}
-
-fn append_resource_parts(
-    resource_parts: Vec<Value>,
-    parts: &mut Vec<Value>,
-    text_parts: &mut Vec<String>,
-) {
-    for part in resource_parts {
-        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-            text_parts.push(text.to_string());
-        }
-        parts.push(part);
-    }
-}
-
-fn append_prompt_block(
-    block: &Value,
-    parts: &mut Vec<Value>,
-    text_parts: &mut Vec<String>,
-    text_only_prompt: &mut bool,
-) {
-    let Some(obj) = block.as_object() else {
-        if let Some(text) = block.as_str() {
-            append_text_part(text, parts, text_parts);
-        }
-        return;
-    };
-    let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("text");
-    match kind {
-        "text" => append_optional_text(obj, parts, text_parts),
-        "image" => {
-            *text_only_prompt = false;
-            parts.extend(image_block_to_parts(obj));
-        }
-        "resource_link" => {
-            *text_only_prompt = false;
-            append_resource_parts(resource_link_to_parts(obj), parts, text_parts);
-        }
-        "resource" => {
-            *text_only_prompt = false;
-            append_resource_parts(embedded_resource_to_parts(obj), parts, text_parts);
-        }
-        _ => {
-            append_optional_text(obj, parts, text_parts);
-            *text_only_prompt = false;
-        }
-    }
-}
-
-fn extract_prompt_array(arr: &[Value]) -> PromptExtraction {
-    let mut parts: Vec<Value> = Vec::new();
-    let mut text_parts: Vec<String> = Vec::new();
-    let mut text_only_prompt = true;
-
-    for block in arr {
-        append_prompt_block(block, &mut parts, &mut text_parts, &mut text_only_prompt);
-    }
-
-    let user_text = text_parts.join("\n");
-    let has_content = !parts.is_empty() || !user_text.trim().is_empty();
-    let user_content = if parts.is_empty() {
-        Value::String(String::new())
-    } else {
-        Value::Array(parts)
-    };
-    PromptExtraction {
-        user_text,
-        user_content,
-        text_only_prompt,
-        has_content,
-    }
 }
 
 fn extract_prompt_payload(p: &serde_json::Map<String, Value>) -> PromptExtraction {
@@ -341,7 +258,77 @@ fn extract_prompt_payload(p: &serde_json::Map<String, Value>) -> PromptExtractio
             };
         }
         if let Some(arr) = prompt_val.as_array() {
-            return extract_prompt_array(arr);
+            let mut parts: Vec<Value> = Vec::new();
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut text_only_prompt = true;
+
+            for block in arr {
+                let Some(obj) = block.as_object() else {
+                    if let Some(text) = block.as_str() {
+                        let text = text.to_string();
+                        parts.push(json_text_part(text.clone()));
+                        text_parts.push(text);
+                    }
+                    continue;
+                };
+                let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+                match kind {
+                    "text" => {
+                        if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+                            let text = text.to_string();
+                            parts.push(json_text_part(text.clone()));
+                            text_parts.push(text);
+                        }
+                    }
+                    "image" => {
+                        text_only_prompt = false;
+                        parts.extend(image_block_to_parts(obj));
+                    }
+                    "resource_link" => {
+                        text_only_prompt = false;
+                        let resource_parts = resource_link_to_parts(obj);
+                        for part in resource_parts {
+                            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                text_parts.push(text.to_string());
+                            }
+                            parts.push(part);
+                        }
+                    }
+                    "resource" => {
+                        text_only_prompt = false;
+                        let resource_parts = embedded_resource_to_parts(obj);
+                        for part in resource_parts {
+                            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                text_parts.push(text.to_string());
+                            }
+                            parts.push(part);
+                        }
+                    }
+                    _ => {
+                        if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+                            let text = text.to_string();
+                            parts.push(json_text_part(text.clone()));
+                            text_parts.push(text);
+                        }
+                        if kind != "text" {
+                            text_only_prompt = false;
+                        }
+                    }
+                }
+            }
+
+            let user_text = text_parts.join("\n");
+            let has_content = !parts.is_empty() || !user_text.trim().is_empty();
+            return PromptExtraction {
+                user_text,
+                user_content: if parts.is_empty() {
+                    Value::String(String::new())
+                } else {
+                    Value::Array(parts)
+                },
+                text_only_prompt,
+                has_content,
+            };
         }
     }
 
