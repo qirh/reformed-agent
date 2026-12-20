@@ -38,6 +38,7 @@ use crate::tool_call_args::arguments_value_to_string;
 
 mod reasoning_scope;
 mod redirect_guard;
+mod strict_tool_call;
 pub(crate) use redirect_guard::{format_reqwest_error, CROSS_ORIGIN_REDIRECT_ERR_LOWER};
 
 struct ChatRequestParams<'a> {
