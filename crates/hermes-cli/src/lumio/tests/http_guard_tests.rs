@@ -33,6 +33,7 @@ const REJECTED_BASE_URLS: &[&str] = &[
     "http://127.0.0.2:8080",
     "http://127.1:8080",
     "http://[0:0:0:0:0:0:0:1]:8080",
+    "https://[0:0:0:0:0:0:0:1]:8443",
     "http://[::ffff:127.0.0.1]:8080",
     "http://localhost.:8080",
     "http://sub.localhost:8080",
@@ -319,6 +320,21 @@ fn oversized_token_and_userinfo_responses_fail_closed() {
         fetch_userinfo_blocking(&chunk_base, "tok").expect_err("oversized chunked body must fail");
     assert!(chunk_err.contains("exceeded size limit"));
     let _ = chunk_handle.join();
+}
+
+#[test]
+fn a_userinfo_reply_well_under_the_size_limit_is_read() {
+    let name = "a".repeat(2048);
+    let body = format!("{{\"username\":\"{name}\"}}");
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes();
+    let (base, handle) = spawn_raw_http_server(reply);
+    let user = fetch_userinfo_blocking(&base, "tok").expect("2 KiB is under the size limit");
+    assert_eq!(user, name);
+    let _ = handle.join();
 }
 
 fn run_loopback_proxy_child() {
