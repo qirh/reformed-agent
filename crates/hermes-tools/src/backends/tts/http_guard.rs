@@ -260,3 +260,35 @@ pub(super) async fn save_tts_audio_response_bounded(
         .map_err(|e| ToolError::ExecutionFailed(format!("Failed to write audio: {e}")))?;
     Ok((path, bytes.len()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_redaction_covers_the_scheme_and_needs_a_value_and_a_word_start() {
+        let cases = [
+            ("Authorization: Bearer abc", "Authorization: [REDACTED]"),
+            ("authorization: , ok", "authorization: , ok"),
+            ("my_authorization: abc", "my_authorization: abc"),
+            ("xauthorization: abc", "xauthorization: abc"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(redact_tts_error_text(raw, None), expected, "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_eight_kibibyte_error_body_fits_under_the_error_cap() {
+        let server = wiremock::MockServer::start().await;
+        let body = "e".repeat(8 * 1024);
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string(body.clone()))
+            .mount(&server)
+            .await;
+        let client = Client::builder().no_proxy().build().expect("client");
+        let resp = client.get(server.uri()).send().await.expect("get");
+        let cap = TtsHttpLimits::default().max_error_bytes;
+        assert_eq!(read_bounded_error_body(resp, cap, None).await, body);
+    }
+}

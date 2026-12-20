@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use super::process_guard::{
     finalize_process_wait, format_bounded_stderr, map_command_error, map_piper_error,
-    read_bounded_stream, write_optional_stdin, ProcessRunError,
+    read_bounded_stream, write_optional_stdin, ProcessLimits, ProcessRunError,
 };
 use super::*;
 
@@ -208,16 +208,23 @@ fn tts_speed_prefers_provider_then_global_and_clamps() {
         tts_speed_for_provider("openai", &cfg, Some(0.1)),
         Some(0.25)
     );
-    assert_eq!(
-        command_tts_timeout(&json!({"timeout_seconds": f64::INFINITY})),
-        Duration::from_secs(DEFAULT_COMMAND_TTS_TIMEOUT_SECONDS)
-    );
+    for bad in ["inf", "0", "-5"] {
+        assert_eq!(
+            command_tts_timeout(&json!({"timeout_seconds": bad})),
+            Duration::from_secs(DEFAULT_COMMAND_TTS_TIMEOUT_SECONDS),
+            "{bad}"
+        );
+    }
     assert_eq!(
         command_tts_timeout(&json!({"timeout_seconds": 99_999})),
         Duration::from_secs(3_600)
     );
     let cap_cfg = json!({"openai": {"max_text_length": 3}});
     assert_eq!(truncate_tts_text("abcdef", "openai", &cap_cfg), "abc");
+    assert!(matches!(
+        truncate_tts_text("abc", "openai", &cap_cfg),
+        Cow::Borrowed("abc")
+    ));
 }
 
 async fn synth_err(provider: &str) -> String {
@@ -430,6 +437,12 @@ async fn process_guard_pipes_and_error_mapping() {
         read_bounded_stream(Some(Cursor::new(b"abcd".as_slice())), 4).await,
         (b"abcd".to_vec(), false)
     );
+    let stderr = vec![b'e'; 8 * 1024];
+    let cap = ProcessLimits::default().max_stderr_bytes;
+    assert_eq!(
+        read_bounded_stream(Some(Cursor::new(stderr.as_slice())), cap).await,
+        (stderr.clone(), false)
+    );
     assert_eq!(
         read_bounded_stream(Some(FailingReader), 8).await,
         (vec![], false)
@@ -486,4 +499,24 @@ async fn a_two_mebibyte_reply_fits_under_the_audio_cap() {
         .expect("2 MiB is under the audio cap");
     assert_eq!(len, audio.len());
     let _ = tokio::fs::remove_file(saved).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_killed_by_a_signal_reports_exit_code_minus_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = tmp.path().join("clip.ogg");
+    let backend = MultiTtsBackend::with_tts_config(json!({
+        "provider": "killed-tts",
+        "providers": {"killed-tts": {
+            "type": "command",
+            "command": "kill -9 $$",
+            "output_format": "ogg"
+        }}
+    }));
+    let error = backend
+        .synthesize("synthetic speech", None, None, output.to_str(), None)
+        .await
+        .expect_err("a killed command must error");
+    assert!(error.to_string().contains("exited with code -1"), "{error}");
 }
