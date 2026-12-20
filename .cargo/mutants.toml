@@ -25,6 +25,14 @@ exclude_globs = [
 #   so the loop finds it again for ever. The `+` to `-` mutant stays in the gate.
 exclude_re = [
     "error_body_reset\\.rs:.*replace > with >= in positive_duration_until",
+    # Hangs: consuming nothing makes the LineAccumulator::read_from loop refill the same buffered bytes for ever without yielding.
+    "hermes-acp/src/server/frame_reader\\.rs:.*replace LineAccumulator::ingest_chunk -> .* with \\(0, Ok\\(None\\)\\)$",
+    # Hangs: leaving the newline (for `-`, also the last byte) unread makes read_from return the same frame for ever, so the run_on_with_max_line_bytes loop spins without yielding.
+    "hermes-acp/src/server/frame_reader\\.rs:.*replace \\+ with [*-] in LineAccumulator::ingest_chunk$",
+    # Hangs: reading is never cleared at EOF, so the run_on_with_max_line_bytes loop polls an immediately ready Eof for ever without yielding.
+    "hermes-acp/src/server\\.rs:.*replace AcpServer::handle_frame -> bool with true$",
+    # Hangs: a step that awaits nothing makes the run_on_with_max_line_bytes loop spin without yielding.
+    "hermes-acp/src/server\\.rs:.*replace AcpServer::run_select_step -> .* with Ok\\(\\(\\)\\)$",
     "sse_buffer\\.rs:.*replace SseEvents::next -> .* with Some\\(Ok\\(",
     "sse_buffer\\.rs:.*replace \\+ with \\* in SseBuffer::push$",
 ]

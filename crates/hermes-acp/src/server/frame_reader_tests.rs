@@ -136,7 +136,7 @@ async fn bounded_frame_reader_preserves_state_across_select_cancellation() {
 
     writer.write_all(b"world\n").await.expect("write part 2");
     assert_eq!(
-        frames.next_frame().await.expect("complete line"),
+        next_frame_within(&mut frames).await,
         FrameReadOutcome::Line("hello world".to_string())
     );
 
@@ -156,13 +156,23 @@ async fn bounded_frame_reader_preserves_state_across_select_cancellation() {
         .await
         .expect("write oversized part 2");
     assert_eq!(
-        frames.next_frame().await.expect("oversized after cancel"),
+        next_frame_within(&mut frames).await,
         FrameReadOutcome::Oversized { dropped_bytes: 20 }
     );
     assert_eq!(
-        frames.next_frame().await.expect("recovery after cancel"),
+        next_frame_within(&mut frames).await,
         FrameReadOutcome::Line("after".to_string())
     );
+}
+
+/// Reads the next frame, failing instead of hanging when none completes.
+async fn next_frame_within(
+    frames: &mut BoundedFrameReader<tokio::io::DuplexStream>,
+) -> FrameReadOutcome {
+    tokio::time::timeout(std::time::Duration::from_secs(5), frames.next_frame())
+        .await
+        .expect("frame completes within 5 s")
+        .expect("read frame")
 }
 
 #[tokio::test]
@@ -219,21 +229,23 @@ async fn server_run_on_propagates_invalid_utf8_stream_error() {
     );
 }
 
-/// The line buffer grows by doubling as small chunks arrive, but never
-/// reserves past the cap.
+/// The line buffer grows by doubling only when a chunk does not fit, and
+/// never reserves past the cap.
 #[tokio::test]
-async fn read_bounded_line_never_reserves_past_the_cap() {
+async fn read_bounded_line_grows_only_when_needed_and_never_past_the_cap() {
     let max_bytes = 100;
-    let mut data = vec![b'a'; max_bytes - 1];
-    data.push(b'\n');
-    let mut reader = BufReader::with_capacity(1, &data[..]);
-    let outcome = read_bounded_line(&mut reader, max_bytes)
-        .await
-        .expect("read line");
-    let line = match outcome {
-        FrameReadOutcome::Line(line) => line,
-        other => panic!("expected a line, got {other:?}"),
-    };
-    assert_eq!(line.len(), max_bytes - 1);
-    assert!(line.capacity() <= max_bytes, "capacity {}", line.capacity());
+    // (line length, expected buffer capacity)
+    for (len, want_capacity) in [(4, 4), (max_bytes - 1, max_bytes)] {
+        let mut data = vec![b'a'; len];
+        data.push(b'\n');
+        let mut reader = BufReader::with_capacity(1, &data[..]);
+        let outcome = read_bounded_line(&mut reader, max_bytes)
+            .await
+            .expect("read line");
+        let line = match outcome {
+            FrameReadOutcome::Line(line) => line,
+            other => panic!("expected a line, got {other:?}"),
+        };
+        assert_eq!((line.len(), line.capacity()), (len, want_capacity));
+    }
 }

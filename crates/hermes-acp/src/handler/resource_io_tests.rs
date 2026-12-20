@@ -209,6 +209,21 @@ fn read_resource_prefix_bounds_prefix_and_reports_understated_lengths() {
     assert!(read_resource_prefix(&dir.0, 16).is_err());
 }
 
+/// Both readers size their buffer from the declared length, so a stream of
+/// exactly that length is read without reallocating.
+#[test]
+fn bounded_readers_presize_the_buffer_to_the_declared_length() {
+    let data = vec![b'a'; 1000];
+    let bounded =
+        read_bounded_reader(io::Cursor::new(data.clone()), 1000, 4096).expect("bounded read");
+    let (prefix, size) =
+        read_prefix_from_reader(io::Cursor::new(data), 1000, 4096).expect("prefix read");
+    assert_eq!(size, 1000);
+    for buf in [bounded, prefix] {
+        assert_eq!((buf.len(), buf.capacity()), (1000, 1000));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_fifo_is_rejected_without_blocking() {
