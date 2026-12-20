@@ -43,6 +43,8 @@ pub struct AgentLoop {
     skill_index_cache: Arc<Mutex<hermes_skills::SkillIndexCache>>,
     /// Tracks subfolder `AGENTS.md` instructions loaded on first file reach.
     subfolder_instructions: Arc<Mutex<crate::subfolder_context::SubfolderInstructionTracker>>,
+    /// Rapid-refill guard over automatic compaction (per agent, so a rebuilt agent starts unarmed).
+    compaction_refill_watch: Mutex<RefillWatch>,
 }
 
 #[derive(Debug, Clone)]

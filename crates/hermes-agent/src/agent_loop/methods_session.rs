@@ -74,6 +74,22 @@ impl AgentLoop {
             .iter()
             .find(|tc| tc.id == result.tool_call_id)
             .map(|tc| {
+                // History stores the text and tool name, but no is_error bit.
+                // Keep an unlabelled failure distinguishable from a skill body.
+                if result.is_error
+                    && is_complete_skill_view(
+                        &tc.id,
+                        &tc.function.name,
+                        &tc.function.arguments,
+                        &result.content,
+                    )
+                {
+                    return Self::named_tool_result_message(
+                        &result.tool_call_id,
+                        &tc.function.name,
+                        format!("Error: {}", result.content),
+                    );
+                }
                 Self::named_tool_result_message(
                     &result.tool_call_id,
                     &tc.function.name,
@@ -276,6 +292,7 @@ impl AgentLoop {
             subfolder_instructions: Arc::new(Mutex::new(
                 crate::subfolder_context::SubfolderInstructionTracker::new(),
             )),
+            compaction_refill_watch: Mutex::default(),
         }
     }
 
@@ -333,6 +350,7 @@ impl AgentLoop {
             subfolder_instructions: Arc::new(Mutex::new(
                 crate::subfolder_context::SubfolderInstructionTracker::new(),
             )),
+            compaction_refill_watch: Mutex::default(),
         }
     }
 
@@ -625,6 +643,8 @@ impl AgentLoop {
             subfolder_instructions: Arc::new(Mutex::new(
                 crate::subfolder_context::SubfolderInstructionTracker::new(),
             )),
+            // The CLI narrows tools mid-conversation: keep any pause.
+            compaction_refill_watch: Mutex::new(self.refill_watch().clone()),
         }
     }
 }
