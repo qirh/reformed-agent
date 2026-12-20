@@ -140,31 +140,17 @@ fn decode_inline_source(
     let jwk: Jwk = serde_json::from_value(value).map_err(|_| {
         CronError::Scheduler("Chronos inline JWK parse failed: invalid JWK".to_string())
     })?;
-    check_inline_kid(&jwk, kid.as_deref())?;
-    validate_jwk(&jwk, alg)?;
-    jwk_to_decoding_key(&jwk, "Chronos JWK key invalid")
+    // A JWK with a `kid` follows the JWKS rules as a one-key set. One without a
+    // `kid` is a pinned key, used for any token as a PEM key is.
+    let kid = jwk.common.key_id.as_ref().and(kid.clone());
+    let set = JwkSet { keys: vec![jwk] };
+    let jwk = select_jwk(&set, &kid, alg)?;
+    jwk_to_decoding_key(jwk, "Chronos JWK key invalid")
 }
 
 fn jwk_to_decoding_key(jwk: &Jwk, prefix: &str) -> Result<DecodingKey, CronError> {
     DecodingKey::from_jwk(jwk)
         .map_err(|_| CronError::Scheduler(format!("{prefix}: unsupported or malformed key")))
-}
-
-fn check_inline_kid(jwk: &Jwk, kid: Option<&str>) -> Result<(), CronError> {
-    let Some(expected_kid) = kid else {
-        return Ok(());
-    };
-    if expected_kid.trim().is_empty() {
-        return Err(CronError::Scheduler(
-            "Chronos token signing key identifier is invalid".to_string(),
-        ));
-    }
-    if jwk.common.key_id.as_deref() != Some(expected_kid) {
-        return Err(CronError::Scheduler(
-            "Chronos inline JWK did not contain matching kid".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn select_jwk<'a>(

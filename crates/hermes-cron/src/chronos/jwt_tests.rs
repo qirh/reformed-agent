@@ -1,4 +1,4 @@
-//! Focused security verification tests for Chronos JWK/JWT parity.
+//! Focused security verification tests for Chronos JWK/JWT key selection.
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
@@ -217,19 +217,73 @@ async fn accepts_es384_and_rsa_alg_checks_and_rejects_unsupported_or_mismatched_
         "got: {err}"
     );
 
-    let rsa_jwk = json!({
-        "kty": "RSA",
-        "n": "AQAB",
-        "e": "AQAB",
-    })
-    .to_string();
-    for alg in [Algorithm::RS256, Algorithm::RS384, Algorithm::RS512] {
-        let res = decoding_key_for_token_with_alg(&None, &rsa_jwk, Some(alg)).await;
-        if let Err(err) = res {
-            assert!(
-                err.to_string().contains("Chronos JWK key invalid"),
-                "alg {alg:?} got: {err}"
-            );
-        }
+    let mut p384_with_alg = p384;
+    p384_with_alg["alg"] = json!("ES384");
+    decoding_key_for_token_with_alg(&None, &p384_with_alg.to_string(), Some(Algorithm::ES384))
+        .await
+        .expect("P-384 JWK with alg ES384 matches ES384");
+
+    for (alg, name) in [
+        (Algorithm::RS256, "RS256"),
+        (Algorithm::RS384, "RS384"),
+        (Algorithm::RS512, "RS512"),
+    ] {
+        let rsa_jwk = json!({ "kty": "RSA", "n": "AQAB", "e": "AQAB", "alg": name }).to_string();
+        decoding_key_for_token_with_alg(&None, &rsa_jwk, Some(alg))
+            .await
+            .unwrap_or_else(|err| panic!("RSA JWK with alg {name} must match {alg:?}: {err}"));
     }
+
+    let rs256_jwk = json!({ "kty": "RSA", "n": "AQAB", "e": "AQAB", "alg": "RS256" }).to_string();
+    let err = decoding_key_for_token_with_alg(&None, &rs256_jwk, Some(Algorithm::RS384))
+        .await
+        .expect_err("RS256 JWK must not verify RS384");
+    assert!(err.to_string().contains("algorithm mismatch"), "got: {err}");
+}
+
+#[tokio::test]
+async fn inline_jwk_and_one_key_jwks_apply_the_same_kid_rules() {
+    let (mut keyed, sign_without_kid) = p256_jwk_and_signer(None);
+    keyed["kid"] = json!("k1");
+    let token = sign_without_kid(valid_claims());
+    for source in [keyed.to_string(), json!({ "keys": [keyed] }).to_string()] {
+        let err = verify_nas_fire_token(&token, &config_with_jwks(source))
+            .await
+            .expect_err("a keyed JWK must not verify a token without kid");
+        assert!(
+            err.to_string().contains("missing required key identifier"),
+            "got: {err}"
+        );
+    }
+
+    let (mut bare, sign_with_kid) = p256_jwk_and_signer(Some("k1"));
+    bare.as_object_mut().expect("JWK object").remove("kid");
+    let token = sign_with_kid(valid_claims());
+    verify_nas_fire_token(&token, &config_with_jwks(bare.to_string()))
+        .await
+        .expect("a pinned JWK without kid verifies a token with kid");
+    let err = verify_nas_fire_token(
+        &token,
+        &config_with_jwks(json!({ "keys": [bare] }).to_string()),
+    )
+    .await
+    .expect_err("a JWKS without the token's kid must not verify it");
+    assert!(
+        err.to_string().contains("did not contain matching kid"),
+        "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn jwks_accepts_a_strict_signature_key_by_kid() {
+    let (mut sig, sign) = p256_jwk_and_signer(Some("k1"));
+    sig["use"] = json!("sig");
+    sig["key_ops"] = json!(["verify"]);
+    sig["alg"] = json!("ES256");
+    let mut other = p384_jwk();
+    other["kid"] = json!("k2");
+    let jwks = json!({ "keys": [other, sig] }).to_string();
+    verify_nas_fire_token(&sign(valid_claims()), &config_with_jwks(jwks))
+        .await
+        .expect("the signature key named k1 verifies the token");
 }
