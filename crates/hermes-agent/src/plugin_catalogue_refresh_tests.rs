@@ -326,15 +326,20 @@ async fn refresh_reports_a_bad_start_url_and_an_unreachable_host() {
         matches!(&error, AgentError::Config(m) if m.starts_with("bad catalogue URL not a url: ")),
         "{error:?}"
     );
-    // Nothing listens on port 9 of the loopback address.
+    // Reserve a port without listening so this test cannot reach a service.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    let url = format!("http://{}/catalog.json", socket.local_addr().unwrap());
     let origin = Origin {
-        url: "http://127.0.0.1:9/catalog.json",
+        url: &url,
         hosts: &["127.0.0.1"],
         loopback_http: true,
     };
     let error = refresh_from(&cache, &origin).await.unwrap_err();
     assert!(
-        matches!(&error, AgentError::Io(m) if m.starts_with("cannot fetch http://127.0.0.1:9/catalog.json: ")),
+        matches!(&error, AgentError::Io(m) if m.starts_with(&format!("cannot fetch {url}: "))),
         "{error:?}"
     );
     assert!(!cache.exists());
@@ -449,3 +454,6 @@ fn loopback_http_covers_ipv6_and_ipv4_addresses_only() {
         "example.com"
     );
 }
+
+#[path = "plugin_catalogue_profile_tests.rs"]
+mod profiles;

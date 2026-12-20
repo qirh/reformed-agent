@@ -337,8 +337,7 @@ async fn install_from_plugin_catalogue(
         Err(error) => println!("  \u{26a0} Provenance not recorded: {}", error),
     }
     println!(
-        "    Review it, then run `hermes plugins enable {}`.",
-        entry.name
+        "    Portable packages need a loader. Review the files with `reformed plugins verify`."
     );
     Ok(())
 }
@@ -433,12 +432,26 @@ async fn stage_plugin_catalogue_entry(
     })
 }
 
-/// `update` for the plugin in `path` when it is a portable package, which
-/// only the catalogue installs: `None` for any other plugin, which the
-/// generic update handles; else whether it was updated. A portable package
-/// never falls through to the generic update. It is updated only when its
-/// recorded name, source and folder still match a cached entry, and then to
-/// the commit that entry pins, never to the default branch.
+/// A cached pin applies only to the same repository, name and subfolder.
+fn catalogue_update_entry<'a>(
+    catalogue: &'a plugin_catalogue::Catalogue,
+    recorded: &hermes_agent::plugin_provenance::ProvenanceEntry,
+) -> Result<&'a plugin_catalogue::Entry, String> {
+    if recorded.git_ref.is_some() {
+        return Err("installed with an explicit Git ref".into());
+    }
+    if let Some(removed) = catalogue.removed_match(&recorded.name, Some(&recorded.source)) {
+        return Err(plugin_catalogue_removal(removed));
+    }
+    catalogue.find(&recorded.name).filter(|entry| {
+        entry.subdir == recorded.subfolder
+            && hermes_agent::plugin_provenance::canonical_source(&entry.repo)
+                .is_ok_and(|source| source == recorded.source)
+    }).ok_or_else(|| "no longer in the plugin catalogue with the name, repository and folder it was installed from; it is left as it is".into())
+}
+
+/// Return `None` for direct Git installs and non-packages. A package with
+/// unknown origin keeps the same pin restrictions as a catalogue install.
 async fn update_from_plugin_catalogue(
     catalogue: Option<&plugin_catalogue::Catalogue>,
     record: &hermes_agent::plugin_provenance::LoadedRecord,
@@ -448,7 +461,9 @@ async fn update_from_plugin_catalogue(
     hermes_home: &Path,
     allow_untrusted_git_host: bool,
 ) -> Result<Option<bool>, AgentError> {
-    if !hermes_agent::plugin_provenance::plain_file(&path.join("plugin.json")) {
+    if !hermes_agent::plugin_provenance::plain_file(&path.join("plugin.json"))
+        || hermes_agent::plugin_provenance::is_direct_git_install(record, path)
+    {
         return Ok(None);
     }
     println!("  Checking updates for '{}'...", shown(dir_name));
@@ -460,21 +475,12 @@ async fn update_from_plugin_catalogue(
         return skip("a portable package, whose pinned commit is in the plugin catalogue; run `hermes plugins refresh` first".into());
     };
     let prior = hermes_agent::plugin_provenance::check(record, path, dir_name);
-    let Some(recorded) = prior.entry.clone() else {
+    let Some(recorded) = prior.entry.as_ref() else {
         return skip(prior.describe(dir_name, path));
     };
-    if recorded.git_ref.is_some() {
-        return skip("installed with an explicit Git ref".into());
-    }
-    if let Some(removed) = catalogue.removed_match(&recorded.name, Some(&recorded.source)) {
-        return skip(plugin_catalogue_removal(removed));
-    }
-    let Some(entry) = catalogue.find(&recorded.name).filter(|entry| {
-        entry.subdir == recorded.subfolder
-            && hermes_agent::plugin_provenance::canonical_source(&entry.repo)
-                .is_ok_and(|source| source == recorded.source)
-    }) else {
-        return skip("no longer in the plugin catalogue with the name, repository and folder it was installed from; it is left as it is".into());
+    let entry = match catalogue_update_entry(catalogue, recorded) {
+        Ok(entry) => entry,
+        Err(why) => return skip(why),
     };
     if prior.state != hermes_agent::plugin_provenance::PluginState::Verified {
         return skip(prior.describe(&recorded.name, path));
@@ -509,7 +515,7 @@ async fn update_from_plugin_catalogue(
         hermes_home,
         &staged.dir,
         path,
-        &recorded,
+        recorded,
         Some(&entry.sha),
     ) {
         Ok(updated) => {

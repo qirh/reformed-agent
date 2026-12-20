@@ -151,6 +151,48 @@ fn discover_plugin_surface(_include_entrypoints: bool) -> Vec<PluginSurfaceEntry
     surface_rows(&record, &listings())
 }
 
+fn has_portable_manifest(dir: &Path) -> bool {
+    hermes_agent::plugin_provenance::plain_file(&dir.join("plugin.json"))
+}
+
+/// Include recorded downloads in list and verify without treating them as
+/// runnable plugins. A runtime loader's row always takes precedence.
+fn include_staged_packages(
+    rows: &mut Vec<PluginSurfaceEntry>,
+    record: &hermes_agent::plugin_provenance::LoadedRecord,
+    listings: &[Listing],
+) {
+    use hermes_agent::plugin_provenance::{check, plain_dir};
+    for (_, source, (paths, _)) in listings {
+        if *source != PluginSurfaceSource::User {
+            continue;
+        }
+        for path in paths {
+            if !plain_dir(path)
+                || !has_portable_manifest(path)
+                || rows.iter().any(|row| row.path.as_ref() == Some(path))
+            {
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let provenance = check(record, path, &name);
+            if provenance.entry.is_some() {
+                rows.push(PluginSurfaceEntry {
+                    name: name.into_owned(),
+                    version: String::new(),
+                    description: "Downloaded for review. This build cannot load this package."
+                        .into(),
+                    kind: Some("portable package".into()),
+                    source: *source,
+                    path: Some(path.clone()),
+                    enabled: false,
+                    provenance,
+                });
+            }
+        }
+    }
+}
+
 /// The plugins listed in `listings`, each checked against `record`.
 fn surface_rows(
     record: &hermes_agent::plugin_provenance::LoadedRecord,

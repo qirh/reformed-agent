@@ -50,7 +50,8 @@ async fn handle_cli_plugins_from(
         Some("list") | Some("verify") => {
             let record = hermes_agent::plugin_provenance::load(&hermes_config::hermes_home());
             let listings = listings();
-            let rows = surface_rows(&record, &listings);
+            let mut rows = surface_rows(&record, &listings);
+            include_staged_packages(&mut rows, &record, &listings);
             let (missing, others) = record_lines(&record, &listings, &rows);
             println!("Plugin surface ({} entries):", rows.len());
             println!("{}", render_plugin_surface_table(&rows));
@@ -94,6 +95,17 @@ async fn handle_cli_plugins_from(
                 .map(|folder| folder.join(".disabled"))
                 .filter(|marker| hermes_agent::plugin_provenance::present(marker));
             if let Some(marker) = marker {
+                if let Some(dir) = marker.parent().filter(|dir| has_portable_manifest(dir)) {
+                    if !discover_plugin_surface(false)
+                        .iter()
+                        .any(|row| row.path.as_deref() == Some(dir))
+                    {
+                        return Err(AgentError::Config(
+                            "This build cannot load this portable package. It remains disabled."
+                                .into(),
+                        ));
+                    }
+                }
                 tokio::fs::remove_file(&marker).await.map_err(|e| {
                     hermes_core::AgentError::Io(format!("Failed to enable plugin: {}", e))
                 })?;

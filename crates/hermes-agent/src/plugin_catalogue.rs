@@ -49,7 +49,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a native Python plugin is refused.
 pub const NO_PYTHON: &str = "native Python plugin; Reformed Agent runs no Python (decision 0002)";
-const PORTABLE_REASON: &str = "portable package; checked at install";
+const PORTABLE_REASON: &str = "requires a portable package loader";
 const UNKNOWN_REASON: &str = "format checked at install";
 const NO_LICENCE: &str = "not stated in the catalogue";
 /// Categories whose plugins upstream ships as Python providers.
@@ -77,8 +77,18 @@ static PORTABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)agent plugins v1|portable|mcp\.json").expect("valid portable pattern")
 });
 /// `[user@]host:path`, git's short form for an SSH repository.
-static SCP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$").expect("valid scp pattern"));
+static SCP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[^@:/\s]+@)?([A-Za-z0-9._-]+):(.+)$").expect("valid scp pattern")
+});
+
+// A later "://" can belong to the path of an SCP-style remote.
+fn repo_url(text: &str) -> Option<url::Url> {
+    let (_, rest) = text.split_once(':')?;
+    if !rest.starts_with("//") {
+        return None;
+    }
+    url::Url::parse(text).ok()
+}
 
 /// Whether `url` is on a git host plugins may come from: one of
 /// [`DEFAULT_GIT_HOSTS`], one listed in `HERMES_PLUGIN_GIT_EXTRA_HOSTS`, or a
@@ -96,29 +106,21 @@ fn git_host_allowed_with(url: &str, extra: &str) -> bool {
             hosts.push(p.to_lowercase());
         }
     }
-    let lower = url.to_lowercase();
-    let host_part = if lower.contains("://") {
-        lower.split("://").nth(1).unwrap_or("")
-    } else if lower.starts_with("git@") {
-        lower
-            .trim_start_matches("git@")
-            .split(':')
-            .next()
-            .unwrap_or("")
+    let lower = url.to_ascii_lowercase();
+    let parsed = repo_url(&lower);
+    let host = if lower.starts_with("git@") {
+        SCP.captures(&lower)
+            .and_then(|parts| parts.get(1))
+            .map(|part| part.as_str())
     } else {
+        parsed.as_ref().and_then(url::Url::host_str)
+    };
+    let Some(host) = host else {
         return false;
     };
-    let host = host_part
-        .split('/')
-        .next()
-        .unwrap_or(host_part)
-        .split('@')
-        .next_back()
-        .unwrap_or(host_part);
-    let host = host.split(':').next().unwrap_or(host).to_lowercase();
     hosts
         .iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{}", h)))
+        .any(|h| host == h || host.ends_with(&format!(".{}", h)))
 }
 
 /// What an entry says it provides and needs.
@@ -288,12 +290,9 @@ impl Catalogue {
 /// `www.`, port, `.git` or trailing `/`; the path alone when it names no host.
 pub fn normalise_repo(url: &str) -> String {
     let text = url.trim();
-    let (host, path) = match text.split_once("://") {
-        Some((_, rest)) => {
-            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let host = authority.rsplit('@').next().unwrap_or(authority);
-            (host.split(':').next().unwrap_or(host), path)
-        }
+    let parsed = repo_url(text);
+    let (host, path) = match parsed.as_ref() {
+        Some(repo) => (repo.host_str().unwrap_or_default(), repo.path()),
         None => SCP.captures(text).map_or(("", text), |parts| {
             (
                 parts.get(1).map_or("", |part| part.as_str()),
@@ -303,14 +302,13 @@ pub fn normalise_repo(url: &str) -> String {
     };
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
-    let path = path.trim_matches('/');
+    let path = path.trim_matches('/').to_lowercase();
     let path = path
         .strip_suffix(".git")
-        .unwrap_or(path)
-        .trim_end_matches('/')
-        .to_lowercase();
+        .unwrap_or(&path)
+        .trim_end_matches('/');
     if host.is_empty() {
-        path
+        path.to_owned()
     } else {
         format!("{host}/{path}")
     }
@@ -338,7 +336,8 @@ impl Runnable {
         match self {
             Runnable::BuiltIn(_) => "built in",
             Runnable::DeclaresCode | Runnable::PythonCategory(_) => "unlikely",
-            Runnable::Portable | Runnable::Unknown => "at install",
+            Runnable::Portable => "download only",
+            Runnable::Unknown => "at install",
         }
     }
 

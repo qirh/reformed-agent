@@ -49,9 +49,55 @@ pub async fn refresh(cache_path: &Path) -> Result<Refreshed, AgentError> {
     refresh_from(cache_path, &OFFICIAL).await
 }
 
+// Keep existing directories open across the request so their file numbers
+// cannot be recycled. Missing directories are valid on first use only if
+// they are still absent when we are ready to create them.
+fn guard_cache_dirs(cache: &Path) -> std::io::Result<impl FnOnce() -> bool + '_> {
+    use hermes_config::{file_identity, pinned_dir::PinnedDir};
+
+    let mut dirs = Vec::new();
+    for path in cache
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let pin = PinnedDir::open_existing(path)?;
+        let identity = if pin.is_some() {
+            Some(
+                file_identity(path)
+                    .ok_or_else(|| std::io::Error::other("unknown directory identity"))?,
+            )
+        } else {
+            None
+        };
+        dirs.push((path, pin, identity));
+        // For the standard layout check the home even if cache/ exists.
+        if identity.is_some() && (dirs.len() > 1 || !path.ends_with("cache")) {
+            break;
+        }
+    }
+    Ok(move || {
+        dirs.into_iter()
+            .all(|(path, _pin, original)| cache_dir_unchanged(path, original))
+    })
+}
+
+fn cache_dir_unchanged(path: &Path, original: Option<hermes_config::FileIdentity>) -> bool {
+    match original {
+        Some(id) => {
+            plain_dir(path)
+                && hermes_config::file_identity(path).is_some_and(|now| id.same_file(&now))
+        }
+        None => {
+            std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        }
+    }
+}
+
 /// Fetch the catalogue from `origin` and, once it parses, replace the cache
 /// at `cache_path` with it atomically. On any failure the cache is unchanged.
 pub async fn refresh_from(cache_path: &Path, origin: &Origin<'_>) -> Result<Refreshed, AgentError> {
+    let guard = guard_cache_dirs(cache_path);
     let (body, host) = fetch(origin).await?;
     let text = String::from_utf8(body)
         .map_err(|_| AgentError::Config("the plugin catalogue is not UTF-8 text".into()))?;
@@ -62,9 +108,15 @@ pub async fn refresh_from(cache_path: &Path, origin: &Origin<'_>) -> Result<Refr
             catalogue.skipped
         )));
     }
-    hermes_config::atomic_write_owner_only(cache_path, text.as_bytes()).map_err(|error| {
+    let cannot_write = |error: &dyn std::fmt::Display| {
         AgentError::Io(format!("cannot write {}: {error}", cache_path.display()))
-    })?;
+    };
+    let unchanged = guard.map_err(|error| cannot_write(&error))?;
+    if !unchanged() {
+        return Err(cannot_write(&"catalogue directory changed during refresh"));
+    }
+    hermes_config::atomic_write_owner_only(cache_path, text.as_bytes())
+        .map_err(|error| cannot_write(&error))?;
     tracing::info!(host = %host, entries = catalogue.entries.len(), "plugin catalogue refreshed");
     Ok(Refreshed { catalogue, host })
 }

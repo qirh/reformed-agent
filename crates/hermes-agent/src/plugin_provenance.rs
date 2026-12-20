@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 mod account;
 mod advice;
 mod files;
+mod install;
 mod source;
 pub use account::{account, Accounted};
 pub use advice::{advice, shown};
@@ -32,6 +33,8 @@ use files::head_commit;
 pub use files::{disable, fingerprint, plain_dir, plain_file, present, read_text};
 pub use source::canonical_source;
 use source::plain_absolute;
+
+pub use install::{record, record_subfolder};
 
 /// Record file name inside the Hermes home.
 pub const RECORD_FILE: &str = "plugin-provenance.json";
@@ -54,6 +57,10 @@ pub struct ProvenanceEntry {
     /// field existed read as none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
+    /// Only direct Git installs may update a portable package without a
+    /// catalogue pin. Older records cannot prove that origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_git: bool,
     /// Folder inside the source that holds the plugin; none for the root.
     #[serde(default)]
     pub subfolder: Option<String>,
@@ -63,6 +70,15 @@ pub struct ProvenanceEntry {
     /// setting is on.
     #[serde(default)]
     pub local: bool,
+}
+
+impl ProvenanceEntry {
+    fn has_remote_root_commit(&self) -> bool {
+        !self.local
+            && self.subfolder.is_none()
+            && self.commit.is_some()
+            && !plain_absolute(&self.source)
+    }
 }
 
 /// The whole record file.
@@ -204,6 +220,14 @@ pub fn load(hermes_dir: &Path) -> LoadedRecord {
     Ok(record)
 }
 
+/// Select the updater before hashing the folder. The Git updater still checks
+/// the fingerprint, source, commit and explicit ref before fetching.
+pub fn is_direct_git_install(record: &LoadedRecord, plugin_dir: &Path) -> bool {
+    record.as_ref().is_ok_and(|record| {
+        entry_at(record, &key(plugin_dir)).is_some_and(|entry| entry.direct_git)
+    })
+}
+
 /// Check one plugin folder, whose manifest calls it `name`, against the record.
 pub fn check(record: &LoadedRecord, plugin_dir: &Path, name: &str) -> Provenance {
     let record = match record {
@@ -273,87 +297,6 @@ fn gone<'a>(
             })
         }) && !files::present(folder)
     })
-}
-
-/// Record a plugin folder's current files. `source` defaults to the folder's
-/// absolute path and is stored in its [`canonical_source`] spelling. The record of a
-/// plugin of the same name whose folder beside this one is gone is dropped:
-/// this one replaces it.
-pub fn record(
-    hermes_dir: &Path,
-    plugin_dir: &Path,
-    name: &str,
-    source: Option<&str>,
-    commit: Option<&str>,
-    git_ref: Option<&str>,
-    local: bool,
-) -> Result<ProvenanceEntry, String> {
-    let entry = entry_for(plugin_dir, name, source, commit, git_ref, None, local)?;
-    store(hermes_dir, plugin_dir, entry)
-}
-
-/// [`record`] a plugin installed at `commit`, with no ref, from the folder
-/// `subfolder` of `source`, or from its root when that is none.
-pub fn record_subfolder(
-    hermes_dir: &Path,
-    plugin_dir: &Path,
-    name: &str,
-    source: &str,
-    commit: &str,
-    subfolder: Option<&str>,
-) -> Result<ProvenanceEntry, String> {
-    let entry = entry_for(
-        plugin_dir,
-        name,
-        Some(source),
-        Some(commit),
-        None,
-        subfolder,
-        false,
-    )?;
-    store(hermes_dir, plugin_dir, entry)
-}
-
-/// What [`record`] records for the files in `plugin_dir` now.
-fn entry_for(
-    plugin_dir: &Path,
-    name: &str,
-    source: Option<&str>,
-    commit: Option<&str>,
-    git_ref: Option<&str>,
-    subfolder: Option<&str>,
-    local: bool,
-) -> Result<ProvenanceEntry, String> {
-    let source = source.map(canonical_source).transpose()?;
-    Ok(ProvenanceEntry {
-        name: name.to_string(),
-        source: source.unwrap_or_else(|| lexical(plugin_dir).to_string_lossy().into_owned()),
-        commit: commit.map(str::to_string),
-        git_ref: git_ref.map(str::to_string),
-        subfolder: subfolder.map(str::to_string),
-        recorded_at: jiff::Timestamp::now().to_string(),
-        fingerprint: fingerprint(plugin_dir)
-            .map_err(|error| format!("cannot fingerprint {}: {error}", plugin_dir.display()))?,
-        local,
-    })
-}
-
-/// Put `entry` in the record for `plugin_dir`, dropping the record of a
-/// plugin of the same name whose folder beside it is gone.
-fn store(
-    hermes_dir: &Path,
-    plugin_dir: &Path,
-    entry: ProvenanceEntry,
-) -> Result<ProvenanceEntry, String> {
-    let root = plugin_dir.parent().unwrap_or(plugin_dir);
-    change_record(hermes_dir, |record| {
-        drop_gone(record, root, |_, gone| {
-            gone.name.eq_ignore_ascii_case(&entry.name)
-        });
-        put(record, key(plugin_dir), entry.clone());
-        true
-    })?;
-    Ok(entry)
 }
 
 /// Put the freshly cloned plugin `fresh` in place of the recorded plugin
@@ -643,6 +586,7 @@ fn validate(record: &ProvenanceRecord) -> Result<(), String> {
         let valid = plain_absolute(folder)
             && canonical_source(&entry.source).is_ok_and(|source| source == entry.source)
             && subfolder
+            && (!entry.direct_git || entry.has_remote_root_commit())
             && entry
                 .commit
                 .as_deref()

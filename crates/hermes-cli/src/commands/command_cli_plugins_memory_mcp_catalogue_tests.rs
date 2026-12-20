@@ -5,6 +5,54 @@
 
 const CATALOGUE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+#[test]
+fn staged_packages_are_checked_once_without_becoming_runnable() {
+    use super::{include_staged_packages, PluginSurfaceSource};
+    use hermes_agent::plugin_provenance::{load, record_subfolder, PluginState};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("plugins");
+    let dir = root.join("demo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("plugin.json"), r#"{"name":"demo"}"#).unwrap();
+    let user = (
+        root.clone(),
+        PluginSurfaceSource::User,
+        (vec![dir.clone()], None),
+    );
+    let project = (
+        root,
+        PluginSurfaceSource::Project,
+        (vec![dir.clone()], None),
+    );
+    let mut rows = Vec::new();
+    include_staged_packages(&mut rows, &load(home.path()), std::slice::from_ref(&user));
+    assert!(rows.is_empty());
+    record_subfolder(
+        home.path(),
+        &dir,
+        "demo",
+        "https://example.invalid/demo",
+        &"a".repeat(40),
+        None,
+    )
+    .unwrap();
+    let record = load(home.path());
+    include_staged_packages(&mut rows, &record, &[project]);
+    assert!(rows.is_empty());
+    let listings = [user];
+    include_staged_packages(&mut rows, &record, &listings);
+    include_staged_packages(&mut rows, &record, &listings);
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].enabled);
+    assert_eq!(rows[0].provenance.state, PluginState::Verified);
+    assert!(super::record_lines(&record, &listings, &rows).0.is_empty());
+    fs::write(dir.join("plugin.json"), "{}").unwrap();
+    rows.clear();
+    include_staged_packages(&mut rows, &record, &listings);
+    assert_eq!(rows[0].provenance.state, PluginState::Changed);
+}
+
 fn catalogue_entry(name: &str) -> hermes_agent::plugin_catalogue::Entry {
     hermes_agent::plugin_catalogue::Entry {
         name: name.into(),
@@ -104,7 +152,7 @@ fn catalogue_table_lines_up_columns_and_explains_each_verdict() {
             "notes",
             "community",
             "tools",
-            "at install (portable package; checked at install)",
+            "download only (requires a portable package loader)",
             "MIT",
         ]),
         line([
@@ -199,7 +247,7 @@ fn plugin_catalogue_is_fetched_on_request_and_read_from_the_cache() {
             "notes",
             "community",
             "tools",
-            "at install (portable package; checked at install)",
+            "download only (requires a portable package loader)",
             "MIT",
         ]),
         row(["plain", "community", "desktop", unknown, "unstated"]),
@@ -231,7 +279,8 @@ fn plugin_catalogue_is_fetched_on_request_and_read_from_the_cache() {
             "No catalogue entry matches 'nothing-matches'.",
             "    \"tier\": \"community\"",
             "    \"category\": \"tools\"",
-            "    \"ra_can_run\": \"at install\"",
+            "    \"ra_can_run\": \"download only\"",
+            "    \"reason\": \"requires a portable package loader\"",
             "    \"licence\": \"MIT\"",
             "    \"subdir\": \"pkg/notes\"",
             "    \"repo\": \"https://github.com/example/notes\"",
@@ -250,7 +299,7 @@ fn plugin_catalogue_is_fetched_on_request_and_read_from_the_cache() {
             "Platforms:          none",
             "Requires env:       NOTES_TOKEN",
             "Licence:            MIT",
-            "RA can run:         at install (portable package; checked at install)",
+            "RA can run:         download only (requires a portable package loader)",
             "Docs:               https://example.com/notes",
             "Platforms:          linux, macos",
             "Provides tools:     py_tool",

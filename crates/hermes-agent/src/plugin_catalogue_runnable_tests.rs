@@ -83,10 +83,10 @@ fn runnable_trusts_a_portable_claim_and_otherwise_waits_for_install() {
     plain.category = "tools".into();
     plain.capabilities.requires_env = vec!["KEY".into()];
     assert_eq!(runnable(&plain), Runnable::Unknown);
-    assert_eq!(Runnable::Portable.label(), "at install");
+    assert_eq!(Runnable::Portable.label(), "download only");
     assert_eq!(
         Runnable::Portable.reason(),
-        "portable package; checked at install"
+        "requires a portable package loader"
     );
     assert_eq!(Runnable::Unknown.label(), "at install");
     assert_eq!(Runnable::Unknown.reason(), "format checked at install");
@@ -141,6 +141,37 @@ fn git_hosts_are_the_default_list_and_its_subdomains() {
     ));
     assert!(!git_host_allowed("https://notgithub.com/x"));
     assert!(!git_host_allowed("o/r"));
+}
+
+#[test]
+fn git_host_ignores_host_like_text_outside_the_authority() {
+    let allowed = |repo| git_host_allowed_with(repo, "trusted.invalid");
+    for repo in [
+        "https://outside.invalid?@trusted.invalid/o/r",
+        "https://outside.invalid#@trusted.invalid/o/r",
+        "git@outside.invalid:folder://trusted.invalid/o/r",
+        "git@git@trusted.invalid:o/r",
+        "git@trusted.invalid/o/r",
+        "https://trusted.invalid:bad/o/r",
+    ] {
+        assert!(!allowed(repo), "{repo}");
+    }
+    assert!(allowed("ssh://git@SUB.TRUSTED.INVALID:2222/o/r"));
+    assert!(allowed("git@trusted.invalid:folder://outside.invalid/o/r"));
+}
+
+#[test]
+fn repository_identity_uses_the_same_host_as_the_allowlist() {
+    for repo in [
+        "https://outside.invalid?@trusted.invalid/o/r",
+        "https://outside.invalid#@trusted.invalid/o/r",
+    ] {
+        assert_eq!(normalise_repo(repo), "outside.invalid/", "{repo}");
+    }
+    assert_eq!(
+        normalise_repo("git@outside.invalid:folder://trusted.invalid/o/r"),
+        "outside.invalid/folder://trusted.invalid/o/r"
+    );
 }
 
 #[test]

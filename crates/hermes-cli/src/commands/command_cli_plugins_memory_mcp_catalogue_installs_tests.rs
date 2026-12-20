@@ -1,6 +1,45 @@
 // Install and update of catalogue plugins by name through `hermes plugins`,
 // split from `command_cli_plugins_memory_mcp_catalogue_tests.rs`; included into the same worker module.
 
+#[tokio::test]
+async fn identical_dual_manifests_follow_their_recorded_update_source() {
+    use hermes_agent::plugin_catalogue::{Catalogue, Entry};
+    use hermes_agent::plugin_provenance::{load, record, record_subfolder};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let plugins = home.join("plugins");
+    let dir = plugins.join("demo");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join("plugin.json"), "{}").unwrap();
+    fs::write(dir.join("plugin.yaml"), "name: demo\n").unwrap();
+    let repo = "https://example.invalid/test/demo";
+    let pin = "a".repeat(40);
+    let catalogue = Catalogue {
+        entries: vec![Entry {
+            name: "demo".into(),
+            repo: repo.into(),
+            sha: pin.clone(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    record(home, &dir, "demo", Some(repo), Some(&pin), None, false).unwrap();
+    let direct = load(home);
+    record_subfolder(home, &dir, "demo", repo, &pin, None).unwrap();
+    let pinned = load(home);
+    for (record, expected) in [(&direct, None), (&pinned, Some(false))] {
+        for cache in [None, Some(&catalogue)] {
+            let result = super::update_from_plugin_catalogue(
+                cache, record, &dir, "demo", &plugins, home, false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, expected);
+        }
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn catalogue_installs_and_updates_report_each_outcome() {
@@ -137,7 +176,7 @@ async fn exercise_catalogue_mock_git(root: &Path, home: &Path) {
     // Removed by its repository under another name.
     catalogue.borrow_mut().removed.push(Removed {
         name: "renamed".into(),
-        repo: Some("git@github.com:example/notes-portable.git".into()),
+        repo: Some("git@github.com:example/notes-portable.GIT".into()),
         ..Default::default()
     });
     run("update", None).await.unwrap();
@@ -167,7 +206,7 @@ fn catalogue_installs_and_updates_follow_the_pinned_commit() {
             "    Licence:      not stated in the catalogue",
             "    Requires env: NOTES_TOKEN",
             "Provenance recorded for 'notes': verified",
-            "    Review it, then run `hermes plugins enable notes`.",
+            "    Portable packages need a loader. Review the files with `reformed plugins verify`.",
             "    Requires env: none declared",
             "the fetched clone was removed.",
             "  \u{2717} Not installed: native Python plugin; Reformed Agent runs no Python (decision 0002); the fetched clone was removed.",
@@ -323,16 +362,26 @@ async fn exercise_catalogue_installs(root: &Path, home: &Path) {
     assert_eq!(notes.commit.as_deref(), Some(first.as_str()));
     assert_eq!(notes.subfolder.as_deref(), Some("pkg/notes"));
     assert_eq!(notes.git_ref, None);
+    assert!(!notes.direct_git);
     assert!(!notes.local);
+    run("verify", None).await.unwrap();
+    let invalid = installed.join("plugin.yaml");
+    fs::write(&invalid, "name: [unclosed").unwrap();
+    assert!(run("verify", None).await.is_err());
+    let refused = run("enable", Some("notes")).await.unwrap_err();
+    assert!(refused.to_string().contains("remains disabled"));
+    assert!(installed.join(".disabled").is_file());
+    fs::remove_file(invalid).unwrap();
 
     // A package at the root keeps the clone's `.git`, as other installs do.
     run("install", Some("rootpkg")).await.unwrap();
     assert!(plugin_root.join("rootpkg/.git").is_dir());
     assert_eq!(recorded("rootpkg").subfolder, None);
+    assert!(!recorded("rootpkg").direct_git);
     let rootpkg = plugin_root.join("rootpkg");
     fs::write(
         rootpkg.join("plugin.yaml"),
-        "name: rootpkg\nversion: '1'\ndescription: dual\n",
+        "name: dual-facade\nversion: '1'\ndescription: dual\n",
     )
     .unwrap();
     hermes_agent::plugin_provenance::record(
@@ -355,6 +404,8 @@ async fn exercise_catalogue_installs(root: &Path, home: &Path) {
     run("update", Some("rootpkg")).await.unwrap();
     assert_eq!(recorded("rootpkg").commit.as_deref(), Some(first.as_str()));
     assert!(rootpkg.join("plugin.yaml").is_file());
+    run("enable", Some("rootpkg")).await.unwrap();
+    assert!(!rootpkg.join(".disabled").exists());
 
     // Refused: another commit, native Python, no package, no such folder,
     // high-risk patterns, invalid/empty manifests, and symlink/path escapes.

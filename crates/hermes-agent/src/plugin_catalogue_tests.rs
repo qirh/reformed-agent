@@ -368,6 +368,10 @@ fn find_and_removed_match_ignore_case_and_repository_spelling() {
         Some("bad")
     );
     assert_eq!(
+        removed("renamed", Some("git@github.com:Evil/Bad.GIT/")),
+        Some("bad")
+    );
+    assert_eq!(
         removed("renamed", Some("https://github.com/evil/other")),
         None
     );
@@ -380,6 +384,7 @@ fn repositories_normalise_to_host_and_path() {
         "https://www.github.com/evil/bad.git",
         "ssh://git@github.com:22/evil/bad/",
         "git@github.com:Evil/Bad.git",
+        "https://github.com/Evil/Bad.GiT/",
         "  https://user@GITHUB.com/evil/bad//  ",
     ] {
         assert_eq!(
