@@ -80,12 +80,7 @@ fn require_private_consent(allow_private: bool) -> Result<(), &'static str> {
 fn is_non_gateway_ipv4(v4: Ipv4Addr) -> bool {
     matches!(
         v4.octets(),
-        [0, ..]
-            | [192, 0, 0 | 2, _]
-            | [198, 18 | 19, _, _]
-            | [198, 51, 100, _]
-            | [203, 0, 113, _]
-            | [224..=255, ..]
+        [0, ..] | [192, 0, 0 | 2, _] | [198, 51, 100, _] | [203, 0, 113, _] | [224..=255, ..]
     )
 }
 
@@ -104,7 +99,8 @@ fn judge_ipv4(v4: Ipv4Addr, allow_private: bool) -> Result<(), &'static str> {
     if v4 == Ipv4Addr::new(168, 63, 129, 16) {
         return Err("a cloud platform address");
     }
-    if v4.is_private() || is_cgnat_ipv4(v4) {
+    // 198.18.0.0/15 is where proxy tools in fake-IP DNS mode answer every name from.
+    if v4.is_private() || is_cgnat_ipv4(v4) || matches!(v4.octets(), [198, 18 | 19, ..]) {
         return require_private_consent(allow_private);
     }
     Ok(())
@@ -120,7 +116,6 @@ fn is_non_gateway_ipv6(v6: Ipv6Addr, s: [u16; 8]) -> bool {
         || matches!(
             s,
             [0, 0, 0, 0, 0xffff, 0, _, _]
-                | [0x0064, 0xff9b, 0x0001, ..]
                 | [0x2002, ..]
                 | [0x2001, 0x0000 | 0x0db8, ..]
                 | [0x2001, 0x0002, 0x0000, ..]
@@ -152,7 +147,9 @@ fn judge_ipv6(v6: Ipv6Addr, allow_private: bool) -> Result<(), &'static str> {
     if s[0] & 0xffc0 == 0xfe80 {
         return Err("a link-local address");
     }
-    if s[0] & 0xfe00 == 0xfc00 {
+    // Unique-local, and local-use NAT64 (64:ff9b:1::/48), whose IPv4 position depends on the
+    // network's prefix length: both private.
+    if s[0] & 0xfe00 == 0xfc00 || s[..3] == [0x0064, 0xff9b, 0x0001] {
         return require_private_consent(allow_private);
     }
     Ok(())

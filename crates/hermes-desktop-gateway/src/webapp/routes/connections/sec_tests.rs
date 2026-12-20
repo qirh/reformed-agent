@@ -153,8 +153,6 @@ fn judge_address_blocks_ssrf_reserved_ipv4_and_ipv6_ranges() {
         "0.1.2.3",
         "192.0.0.1",
         "192.0.2.1",
-        "198.18.0.1",
-        "198.19.255.254",
         "198.51.100.1",
         "203.0.113.1",
         "240.0.0.1",
@@ -162,7 +160,6 @@ fn judge_address_blocks_ssrf_reserved_ipv4_and_ipv6_ranges() {
         "2002:a9fe:a9fe::1",
         "2001::1",
         "2001:0:4136:e378::1",
-        "64:ff9b:1::1",
         "::ffff:0:127.0.0.1",
         "::ffff:0:169.254.169.254",
         "2001:db8::1",
@@ -191,6 +188,26 @@ fn judge_address_blocks_ssrf_reserved_ipv4_and_ipv6_ranges() {
     for raw in allowed {
         let ip: IpAddr = raw.parse().expect("parse allowed ip");
         assert!(judge_address(ip, false).is_ok(), "{raw} refused");
+    }
+
+    // Fake-IP DNS answers (198.18.0.0/15) and local-use NAT64 are private: allowed with the
+    // entry's consent only.
+    let private = [
+        "198.18.0.1",
+        "198.19.255.254",
+        "64:ff9b:1::1",
+        "64:ff9b::198.18.0.1",
+    ];
+    for raw in private {
+        let ip: IpAddr = raw.parse().expect("parse private ip");
+        assert!(
+            judge_address(ip, false).is_err(),
+            "{raw} allowed without consent"
+        );
+        assert!(
+            judge_address(ip, true).is_ok(),
+            "{raw} refused with consent"
+        );
     }
 }
 
