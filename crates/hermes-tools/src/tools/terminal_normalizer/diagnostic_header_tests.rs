@@ -57,18 +57,43 @@ fn summarizes_plain_unified_diffs_without_git_headers() {
         "--- a.txt",
         "+++ b.txt",
         "@@ -1,2 +1,3 @@",
+        " context",
         "-old",
         "+new 1",
         "+new 2",
         "--- c.txt",
         "+++ d.txt",
-        "@@ -5 +5 @@",
+        "@@ -5 +5,0 @@",
         "-x",
     ]
     .join("\n");
     assert_eq!(
         summarize_diagnostic_header(&plain_diff),
         Some("[diff: 2F +2/-2]".to_string())
+    );
+}
+
+#[test]
+fn keeps_file_markers_inside_plain_hunks() {
+    let diff = "--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n--- old\n+++ new\n";
+    assert_eq!(
+        summarize_diagnostic_header(diff).as_deref(),
+        Some("[diff: 1F +1/-1]")
+    );
+    let more =
+        "--- c\n+++ d\n@@ -0,0 +1,2 @@ label\n+++ first\n\\ No newline at end of file\n+second";
+    assert_eq!(
+        summarize_diagnostic_header(&format!("{diff}{more}")).as_deref(),
+        Some("[diff: 2F +3/-1]")
+    );
+}
+
+#[test]
+fn suppressed_blank_context_still_consumes_both_hunk_ranges() {
+    let diff = "--- a\n+++ b\n@@ -1,2 +1,2 @@\n\n-old\n+new\n--- c\n+++ d\n@@ -1 +1 @@\n-x\n+y";
+    assert_eq!(
+        summarize_diagnostic_header(diff).as_deref(),
+        Some("[diff: 2F +2/-2]")
     );
 }
 
@@ -132,12 +157,26 @@ fn summarizes_js_go_and_unittest_outputs() {
         "--- PASS: TestA\n--- PASS: TestB\n--- FAIL: TestC\n--- SKIP: TestD\nFAIL\tpkg\t0.02s\n";
     assert_eq!(
         summarize_diagnostic_header(go_verbose),
-        Some("[tests: 2 passed, 1 failed, 1 skipped]".to_string())
+        Some("[tests: 2 passed, 1 failed, 1 skipped, packages failed: 1]".to_string())
     );
     let go_pkgs = "ok  \tpkg/a\t0.01s\nok\tpkg/b\t0.02s\nFAIL\tpkg/c\t0.03s\n";
     assert_eq!(
         summarize_diagnostic_header(go_pkgs),
-        Some("[tests: 2 passed, 1 failed]".to_string())
+        Some("[packages: 2 passed, 1 failed]".to_string())
+    );
+}
+
+#[test]
+fn keeps_package_failures_separate_from_mixed_test_counts() {
+    let go = "--- PASS: TestA\nok  \tpkg/a\t0.01s\nFAIL\tpkg/b [build failed]\n";
+    assert_eq!(
+        summarize_diagnostic_header(go).as_deref(),
+        Some("[tests: 1 passed, 0 failed, packages failed: 1]")
+    );
+    let mixed = format!("{go}2 passed, 1 failed in 0.02s");
+    assert_eq!(
+        summarize_diagnostic_header(&mixed).as_deref(),
+        Some("[tests: 3 passed, 1 failed, packages failed: 1]")
     );
 }
 

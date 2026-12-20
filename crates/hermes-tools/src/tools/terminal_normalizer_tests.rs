@@ -346,6 +346,18 @@ fn normalize_with_command_prepends_banner_on_exit0_hidden_test_failures() {
 }
 
 #[test]
+fn repeated_compaction_keeps_one_warning_above_the_badge() {
+    let mut stream = (0..100).map(|i| format!("{i:0100}\n")).collect::<String>();
+    stream.push_str("test result: FAILED. 0 passed; 1 failed\n");
+    for _ in 0..2 {
+        stream = normalize_terminal_stream_with_command("cargo test", 0, &stream, false);
+        assert!(stream.starts_with(&format!("{HIDDEN_TEST_FAILURE_BANNER}\n[tests:")));
+        assert_eq!(stream.matches(HIDDEN_TEST_FAILURE_BANNER).count(), 1);
+        assert_eq!(stream.matches("[tests:").count(), 1);
+    }
+}
+
+#[test]
 fn normalize_with_command_omits_banner_on_nonzero_passing_or_non_test_commands() {
     let short_fail =
         "running 1 test\ntest foo ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";

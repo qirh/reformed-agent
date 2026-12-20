@@ -38,7 +38,13 @@ const WRAPPER_VALUE_OPTS: &[(&str, &[&str])] = &[
     ("npx", &["-p", "--package"]),
     ("pnpx", &["-p", "--package"]),
     ("bunx", &["-p", "--package"]),
-    ("run", &["--with", "-p", "--python", "--directory", "-C"]),
+    (
+        "run",
+        &["--with", "-p", "--python", "--directory", "-C", "--project"],
+    ),
+    ("npm", &["--prefix", "-w", "--workspace", "--userconfig"]),
+    ("pnpm", &["-C", "--dir", "-F", "--filter"]),
+    ("yarn", &["--cwd"]),
 ];
 const CARGO_VALUE_OPTS: &[&str] = &["--manifest-path", "-C", "--config", "--color", "-Z"];
 const PYTHON_VALUE_OPTS: &[&str] = &["-W", "-X", "--check-hash-based-pycs"];
@@ -216,6 +222,13 @@ fn wrapper_flag_step(exe: &str, tok: &str) -> usize {
 
 fn advance_wrapper_flags(exe: &str, words: &[String], idx: &mut usize) {
     *idx += 1;
+    skip_flags(exe, words, idx);
+    if exe == "timeout" && *idx < words.len() {
+        *idx += 1;
+    }
+}
+
+fn skip_flags(exe: &str, words: &[String], idx: &mut usize) {
     while *idx < words.len() {
         let tok = words[*idx].as_str();
         if tok == "--" {
@@ -227,9 +240,6 @@ fn advance_wrapper_flags(exe: &str, words: &[String], idx: &mut usize) {
             break;
         }
         *idx += step;
-    }
-    if exe == "timeout" && *idx < words.len() {
-        *idx += 1;
     }
 }
 
@@ -247,9 +257,7 @@ fn try_advance_command_builtin(words: &[String], idx: &mut usize) -> Option<bool
 
 fn try_advance_run_wrapper(words: &[String], idx: &mut usize) -> bool {
     let mut scan = *idx + 1;
-    while scan < words.len() && words[scan].starts_with('-') {
-        scan += 1;
-    }
+    skip_flags("run", words, &mut scan);
     if words.get(scan).map(String::as_str) != Some("run") {
         return false;
     }
@@ -360,10 +368,12 @@ fn classify_python(args: &[String]) -> u8 {
 }
 
 fn classify_js_pkg_runner(exe: &str, args: &[String]) -> u8 {
-    let Some(i) = args.iter().position(|a| !a.starts_with('-')) else {
+    let mut i = 0;
+    skip_flags(exe, args, &mut i);
+    let Some(command) = args.get(i) else {
         return 0;
     };
-    let is_js = match args[i].as_str() {
+    let is_js = match command.as_str() {
         "test" | "jest" | "vitest" => true,
         "t" => exe == "npm",
         "run" => args
@@ -412,7 +422,18 @@ fn segment_reports_failure(seg: &str, runners: u8) -> bool {
 
 fn cargo_line_failed(trimmed: &str) -> bool {
     trimmed.starts_with("test result: FAILED.")
-        || (trimmed.starts_with("Summary [") && count_before_keyword(trimmed, "failed") > 0)
+        || (trimmed.starts_with("Summary [") && nextest_failures(trimmed) > 0)
+}
+
+fn nextest_failures(line: &str) -> u64 {
+    let counts = line.split_once(" run: ").map_or(line, |(_, counts)| counts);
+    let extra = counts.split(',').filter_map(|item| {
+        let (count, status) = item.trim().split_once(' ')?;
+        matches!(status, "timed out" | "exec failed")
+            .then(|| parse_ascii_u64(count))
+            .flatten()
+    });
+    extra.fold(count_before_keyword(line, "failed"), u64::saturating_add)
 }
 
 fn pytest_line_failed(trimmed: &str) -> bool {

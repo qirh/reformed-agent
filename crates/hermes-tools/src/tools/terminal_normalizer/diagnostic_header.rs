@@ -43,57 +43,47 @@ struct DiffTracker {
     added: usize,
     removed: usize,
     saw_minus_header: bool,
-    in_hunk: bool,
+    remaining: (usize, usize),
 }
 
 impl DiffTracker {
     fn feed(&mut self, line: &str) {
-        if self.feed_header(line) || !self.in_hunk {
+        if self.remaining != (0, 0) && self.feed_hunk(line) {
             return;
         }
-        match line.as_bytes().first().copied() {
-            Some(b'+') => self.added += 1,
-            Some(b'-') => self.removed += 1,
-            Some(b' ' | b'\\') | None => {}
-            Some(_) => self.in_hunk = false,
-        }
-    }
-
-    fn feed_header(&mut self, line: &str) -> bool {
+        self.remaining = (0, 0);
         if line.starts_with("diff --git ") {
             self.git_headers += 1;
-            self.saw_minus_header = false;
-            self.in_hunk = false;
-            return true;
+        } else if let Some(ranges) = line.strip_prefix("@@ -").and_then(|s| s.split_once(" @@")) {
+            if let Some((old, new)) = ranges.0.split_once(" +") {
+                self.remaining = (range_length(old), range_length(new));
+                self.hunks += 1;
+            }
+        } else if self.saw_minus_header && line.starts_with("+++ ") {
+            self.unified_files += 1;
         }
-        if line.strip_prefix("@@ -").is_some_and(|r| r.contains(" @@")) {
-            self.saw_minus_header = false;
-            self.hunks += 1;
-            self.in_hunk = true;
-            return true;
-        }
-        if !(self.in_hunk && self.git_headers > 0) && self.feed_file_markers(line) {
-            return true;
-        }
-        self.saw_minus_header = false;
-        false
+        self.saw_minus_header = line.starts_with("--- ");
     }
 
-    fn feed_file_markers(&mut self, line: &str) -> bool {
-        if line.starts_with("--- ") {
-            self.saw_minus_header = true;
-            self.in_hunk = false;
-            return true;
-        }
-        if line.starts_with("+++ ") {
-            if self.saw_minus_header && self.git_headers == 0 {
-                self.unified_files += 1;
+    fn feed_hunk(&mut self, line: &str) -> bool {
+        let (old, new) = &mut self.remaining;
+        match line.as_bytes().first() {
+            Some(b'+') if *new > 0 => {
+                *new -= 1;
+                self.added += 1;
             }
-            self.saw_minus_header = false;
-            self.in_hunk = false;
-            return true;
+            Some(b'-') if *old > 0 => {
+                *old -= 1;
+                self.removed += 1;
+            }
+            Some(b' ') | None if *old > 0 && *new > 0 => {
+                *old -= 1;
+                *new -= 1;
+            }
+            Some(b'\\') => {}
+            _ => return false,
         }
-        false
+        true
     }
 
     fn format_badge(&self) -> Option<String> {
@@ -109,6 +99,12 @@ impl DiffTracker {
             self.added, self.removed
         ))
     }
+}
+
+fn range_length(range: &str) -> usize {
+    range
+        .split_once(',')
+        .map_or(1, |(_, n)| n.parse().unwrap_or(0))
 }
 
 /// Quiet pytest omits the surrounding equals signs but retains the elapsed time.
@@ -189,7 +185,6 @@ pub(super) fn js_counts(line: &str, labels: &[&str]) -> Option<(u64, u64, u64)> 
 struct TestTracker {
     saw_summary: bool,
     counts: (u64, u64, u64),
-    go_tests: (u64, u64, u64),
     go_pkgs: (u64, u64),
     js_suites: (bool, u64, u64),
     unittest_ran: Option<u64>,
@@ -224,7 +219,7 @@ impl TestTracker {
         {
             self.record(
                 count_before_keyword(trimmed, "passed"),
-                count_before_keyword(trimmed, "failed"),
+                super::nextest_failures(trimmed),
                 count_before_keyword(trimmed, "skipped"),
             );
             return true;
@@ -259,11 +254,11 @@ impl TestTracker {
 
     fn feed_go(&mut self, trimmed: &str) -> bool {
         if trimmed.starts_with("--- PASS:") {
-            self.go_tests.0 += 1;
+            self.record(1, 0, 0);
         } else if trimmed.starts_with("--- FAIL:") {
-            self.go_tests.1 += 1;
+            self.record(0, 1, 0);
         } else if trimmed.starts_with("--- SKIP:") {
-            self.go_tests.2 += 1;
+            self.record(0, 0, 1);
         } else if trimmed.starts_with("ok  \t") || trimmed.starts_with("ok\t") {
             self.go_pkgs.0 += 1;
         } else if trimmed.starts_with("FAIL\t") {
@@ -302,32 +297,31 @@ impl TestTracker {
     }
 
     fn format_badge(&self) -> Option<String> {
-        let (p, f, s) = if self.saw_summary {
-            self.counts
-        } else if self
-            .go_tests
-            .0
-            .saturating_add(self.go_tests.1)
-            .saturating_add(self.go_tests.2)
-            > 0
-        {
-            self.go_tests
-        } else if self.go_pkgs.0.saturating_add(self.go_pkgs.1) > 0 {
-            (self.go_pkgs.0, self.go_pkgs.1, 0)
+        let mut badge = if self.saw_summary {
+            let (p, f, s) = self.counts;
+            let mut tests = format!("[tests: {p} passed, {f} failed");
+            if s > 0 {
+                tests.push_str(&format!(", {s} skipped"));
+            }
+            if self.js_suites.2 > 0 && f == 0 {
+                tests.push_str(&format!(", suites failed: {}", self.js_suites.2));
+            }
+            tests
         } else if self.js_suites.0 {
-            return Some(format!(
-                "[suites: {} passed, {} failed]",
+            format!(
+                "[suites: {} passed, {} failed",
                 self.js_suites.1, self.js_suites.2
+            )
+        } else if self.go_pkgs != (0, 0) {
+            return Some(format!(
+                "[packages: {} passed, {} failed]",
+                self.go_pkgs.0, self.go_pkgs.1
             ));
         } else {
             return None;
         };
-        let mut badge = format!("[tests: {p} passed, {f} failed");
-        if s > 0 {
-            badge.push_str(&format!(", {s} skipped"));
-        }
-        if self.js_suites.2 > 0 && f == 0 {
-            badge.push_str(&format!(", suites failed: {}", self.js_suites.2));
+        if self.go_pkgs.1 > 0 {
+            badge.push_str(&format!(", packages failed: {}", self.go_pkgs.1));
         }
         badge.push(']');
         Some(badge)

@@ -119,6 +119,31 @@ fn detects_hidden_failures_across_cargo_pytest_and_js_runners() {
 }
 
 #[test]
+fn nextest_non_pass_counts_agree_with_the_warning() {
+    let command = "cargo nextest run | tee log";
+    for status in ["timed out", "exec failed"] {
+        let line = format!("Summary [ 2.004s] 2 tests run: 1 passed, 1 {status}, 5 skipped");
+        assert!(detect_hidden_test_failure(command, 0, &line));
+        assert_eq!(
+            summarize_diagnostic_header(&line).as_deref(),
+            Some("[tests: 1 passed, 1 failed, 5 skipped]")
+        );
+    }
+    let mixed = "Summary [0.1s] 4 tests run: 1 timed out, 2 failed, 1 exec failed";
+    assert_eq!(
+        summarize_diagnostic_header(mixed).as_deref(),
+        Some("[tests: 0 passed, 4 failed]")
+    );
+    for tail in ["0 timed out, 0 exec failed", "1 timed event, 1 exec action"] {
+        assert!(!detect_hidden_test_failure(
+            command,
+            0,
+            &format!("Summary [0.1s] 1 test run: 1 passed, {tail}")
+        ));
+    }
+}
+
+#[test]
 fn detects_hidden_failures_across_go_and_unittest_runners() {
     let cases = [
         (
@@ -164,6 +189,9 @@ fn handles_shell_wrappers_quotes_paths_and_redirections() {
             "sudo -u dev nice -n 5 time -p stdbuf -o L nohup exec rtk pytest",
             pytest_fail,
         ),
+        ("uv --directory backend run pytest", pytest_fail),
+        ("poetry -C dir run pytest", pytest_fail),
+        ("pipenv --python 3.11 run pytest", pytest_fail),
         ("command -p pytest || true", pytest_fail),
         ("command -- pytest ; true", pytest_fail),
         (
@@ -200,6 +228,11 @@ fn handles_js_package_runners_and_node_invocations() {
         "pnpx jest.bat && echo ok",
         "bunx vitest | cat",
         "npm test | tee out.log",
+        "npm --prefix ./pkg test | tee log",
+        "npm --prefix=./pkg test",
+        "npm -w frontend run test",
+        "pnpm --filter frontend test",
+        "yarn --cwd frontend test",
         "npm t ; true",
         "npm --silent run test:unit && echo ok",
         "pnpm run test-ci || true",
@@ -216,6 +249,23 @@ fn handles_js_package_runners_and_node_invocations() {
             "JS runner command should detect hidden failure: `{cmd}`"
         );
     }
+}
+
+#[test]
+fn option_values_are_not_test_commands() {
+    for cmd in [
+        "npm --prefix test start",
+        "pnpm -F jest build",
+        "yarn --cwd vitest",
+        "npm --prefix",
+    ] {
+        assert!(!detect_hidden_test_failure(cmd, 0, "Tests: 1 failed"));
+    }
+    assert!(!detect_hidden_test_failure(
+        "uv --directory run pytest",
+        0,
+        "1 failed in 0.01s"
+    ));
 }
 
 #[test]

@@ -103,7 +103,14 @@ fn maybe_prepend_diagnostic_header(rendered: &mut Vec<String>, text: &str, was_c
         return;
     }
     if let Some(header) = summarize_diagnostic_header(text) {
-        rendered.insert(0, header);
+        let index = usize::from(
+            rendered
+                .first()
+                .is_some_and(|line| line == HIDDEN_TEST_FAILURE_BANNER),
+        );
+        if rendered.get(index) != Some(&header) {
+            rendered.insert(index, header);
+        }
     }
 }
 
