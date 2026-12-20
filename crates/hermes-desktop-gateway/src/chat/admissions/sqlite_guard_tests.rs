@@ -140,7 +140,13 @@ fn claim_and_forget_refuse_invalid_parents_locks_and_dbs() {
 
     let file_parent = base.path().join("not-a-dir");
     std::fs::write(&file_parent, b"x").expect("write file parent");
-    assert!(Admissions::claim(&file_parent).is_err());
+    let err = Admissions::claim(&file_parent)
+        .err()
+        .expect("file parent must fail claim");
+    assert!(
+        err.contains("refusing non-directory or symlinked parent"),
+        "{err}"
+    );
     let err = forget(&file_parent, "s-1").expect_err("file parent must fail forget");
     assert!(
         err.starts_with("the session's desktop prompts were not removed"),
@@ -414,6 +420,16 @@ fn unix_live_symlinks_fifos_and_legacy_file_tightening() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o400);
+
+    let ww_home = tempfile::tempdir().expect("create world-writable store home");
+    let ww_db = ww_home.path().join(FILE);
+    std::fs::write(&ww_db, b"").expect("create world-writable store");
+    std::fs::set_permissions(&ww_db, std::fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+    let err = open_guarded(&ww_db, BUSY_TIMEOUT).expect_err("world-writable store must not open");
+    assert!(
+        err.to_string().contains("insecure file permissions"),
+        "{err}"
+    );
 }
 
 /// `hermes sessions delete` runs in a home the gateway would refuse when it holds no store, and
