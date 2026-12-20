@@ -391,9 +391,9 @@ last check and the group signal can still receive the signal on those
 systems. A missing process descriptor or a failed identity read never
 authorises a signal.
 
-After signalling the group, the Unix worker waits for the leader and
-allows up to 1 second to confirm the group has gone. If it cannot
-confirm this, the row stays `processing`.
+The Unix worker waits for the leader and allows up to 1 second to
+confirm the group has gone, even when descendants redirected both
+output streams. If it cannot confirm this, the row stays `processing`.
 
 A timeout leaves the row for recovery when a report may have been
 written. With no report and successful cleanup the usual retry limit

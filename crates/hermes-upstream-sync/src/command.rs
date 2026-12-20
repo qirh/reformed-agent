@@ -300,12 +300,12 @@ pub fn run_ended(
     let (stdout, stderr) = (text(stdout), text(stderr));
     cleanup.map_err(wait_error)?;
     #[cfg(unix)]
-    let group = needs_cleanup.then(|| rustix::process::Pid::from_child(&child));
+    let group = rustix::process::Pid::from_child(&child);
     let status = child.wait().map_err(wait_error)?;
+    // EOF does not exclude descendants that redirected both pipes. Only
+    // probe after reaping, so PID reuse cannot signal another process.
     #[cfg(unix)]
-    if let Some(group) = group {
-        wait_for_group(group, Duration::from_secs(1)).map_err(wait_error)?;
-    }
+    wait_for_group(group, Duration::from_secs(1)).map_err(wait_error)?;
     if let Some(error) = interruption {
         if killed(status) || matches!(error, WorkerError::TimedOut { .. }) {
             return Err(error);

@@ -166,6 +166,23 @@ fn a_descendant_holding_a_pipe_cannot_outlast_the_timeout() {
     }
 }
 
+#[test]
+fn a_redirected_descendant_prevents_retry_after_normal_pipe_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = run(
+        std::path::Path::new("sh"),
+        &[
+            "-c",
+            "(sleep 2; touch late-report) </dev/null >/dev/null 2>&1 & exit 1",
+        ],
+        dir.path(),
+        Duration::from_secs(10),
+        &NO_STOP,
+    )
+    .unwrap_err();
+    assert!(matches!(error, WorkerError::Wait { .. }), "{error}");
+}
+
 // On targets without waitid, losing ps means try_wait can reap the leader
 // before the worker discovers that a descendant still has a pipe open.
 #[cfg(any(
