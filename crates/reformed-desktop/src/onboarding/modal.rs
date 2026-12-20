@@ -105,11 +105,12 @@ fn show_credential_inputs(flow: &mut OnboardingFlow, ui: &mut Ui) {
 
 fn show_custom_base_url_input(flow: &mut OnboardingFlow, ui: &mut Ui) {
     let url_label = ui.label("Endpoint base URL");
+    let mut endpoint = flow.base_url().to_owned();
     let response = ui
-        .add(egui::TextEdit::singleline(flow.base_url_mut()).hint_text(CUSTOM_URL_HINT))
+        .add(egui::TextEdit::singleline(&mut endpoint).hint_text(CUSTOM_URL_HINT))
         .labelled_by(url_label.id);
     if response.changed() {
-        flow.invalidate_in_flight();
+        flow.set_base_url(&endpoint);
     }
     if !flow.is_destination_blocked() {
         if let Some(err) = flow.custom_base_url_error() {

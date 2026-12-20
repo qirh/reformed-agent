@@ -250,6 +250,13 @@ impl OnboardingFlow {
 
     pub fn set_base_url(&mut self, value: &str) {
         if self.base_url != value {
+            if !self.api_key.as_str().is_empty() {
+                let origin = |raw: &str| url::Url::parse(raw.trim()).ok().map(|url| url.origin());
+                let previous = origin(&self.base_url);
+                if previous.is_none() || previous != origin(value) {
+                    self.api_key.clear_zeroized();
+                }
+            }
             self.base_url.clear();
             self.base_url.push_str(value);
             self.invalidate_in_flight();
@@ -443,10 +450,6 @@ impl OnboardingFlow {
             }
         }
         true
-    }
-
-    pub(super) fn base_url_mut(&mut self) -> &mut String {
-        &mut self.base_url
     }
 
     pub(super) fn model_mut(&mut self) -> &mut String {

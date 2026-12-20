@@ -211,15 +211,27 @@ fn custom_endpoint_modal_emits_canonical_request_and_invalidates_on_edit() {
     harness.get_by_label("Verification failed: timeout");
 
     // Editing Endpoint base URL clears the failed state via invalidate_in_flight().
-    type_into_field(
-        &mut harness,
-        A11yRole::TextInput,
-        "Endpoint base URL",
-        "/alt",
+    harness
+        .get_by_role_and_label(A11yRole::TextInput, "Endpoint base URL")
+        .click();
+    harness.run();
+    harness.input_mut().events.push(key_press(Key::End));
+    harness.input_mut().events.push(Event::Text("/alt".into()));
+    harness.run();
+    assert_eq!(
+        harness.state().onboarding.base_url(),
+        "https://API.Example.com:443/v1/alt"
     );
     assert!(harness
         .query_by_label("Verification failed: timeout")
         .is_none());
+    let flow = &mut harness.state_mut().onboarding;
+    assert_eq!(flow.api_key(), "sk-custom-ui");
+    flow.set_base_url("https://api.example.com/other");
+    assert_eq!(flow.api_key(), "sk-custom-ui");
+    flow.set_base_url("https://other.example.com/v1");
+    assert!(flow.api_key().is_empty());
+    assert!(flow.begin_verify().is_none());
 }
 
 #[test]
