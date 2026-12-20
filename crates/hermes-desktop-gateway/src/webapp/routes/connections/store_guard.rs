@@ -21,26 +21,6 @@ fn write_busy() -> StoreError {
     StoreError::Busy("gateway connections store could not be written".into())
 }
 
-#[cfg(target_os = "linux")]
-fn current_uid() -> io::Result<u32> {
-    std::fs::metadata("/proc/self").map(|meta| meta.uid())
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn current_uid() -> io::Result<u32> {
-    let output = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("id -u failed"));
-    }
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    text.trim()
-        .parse::<u32>()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
 pub(super) fn check_store_owner(file_uid: u32, expected_uid: u32) -> Result<(), StoreError> {
     if file_uid != expected_uid {
         return Err(StoreError::Busy(
@@ -83,7 +63,8 @@ pub(super) fn open_guarded_store(path: &Path) -> Result<Option<File>, StoreError
             "gateway connections store is unreadable".into(),
         ));
     }
-    check_store_owner(meta.uid(), current_uid().map_err(unreadable)?)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    check_store_owner(meta.uid(), unsafe { libc::geteuid() })?;
     tighten_store_permissions(&file, &meta)?;
     Ok(Some(file))
 }

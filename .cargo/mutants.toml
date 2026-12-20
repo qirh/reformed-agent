@@ -23,8 +23,12 @@ exclude_globs = [
 #   mutant stays in the gate.
 # - `+` to `*` in SseBuffer::push leaves the separator at the front of `rest`,
 #   so the loop finds it again for ever. The `+` to `-` mutant stays in the gate.
+# Equivalent mutant: `&` to `|` or `^` in tighten_store_permissions makes the
+# test always true, so a store already at 0600 is set to 0600 again; the mode
+# read back is the same. The `!=` to `==` mutant stays in the gate.
 exclude_re = [
     "error_body_reset\\.rs:.*replace > with >= in positive_duration_until",
     "sse_buffer\\.rs:.*replace SseEvents::next -> .* with Some\\(Ok\\(",
     "sse_buffer\\.rs:.*replace \\+ with \\* in SseBuffer::push$",
+    "store_guard\\.rs:.*replace & with [|^] in tighten_store_permissions",
 ]
