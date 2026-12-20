@@ -208,6 +208,7 @@ fn resource_link_to_parts(block: &serde_json::Map<String, Value>) -> Vec<Value> 
     } else {
         guess_image_mime_from_path(&path).map(ToString::to_string)
     };
+    if let Some(image_mime) = guessed_image_mime {
         return resource_io::resource_link_image_parts(&path, &uri, name, title, &image_mime);
     }
     resource_io::resource_link_file_parts(&path, &uri, name, title, mime)
@@ -239,7 +240,7 @@ fn embedded_resource_to_parts(block: &serde_json::Map<String, Value>) -> Vec<Val
             &uri, text, None, None, None,
         ))];
     }
-
+    if let Some(blob) = resource.get("blob").and_then(|v| v.as_str()) {
         return resource_io::embedded_blob_to_parts(&uri, mime, blob);
     }
 
