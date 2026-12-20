@@ -171,11 +171,16 @@ pub(super) fn redact_json_value(value: &mut Value) {
                     redact_next = false;
                     continue;
                 }
-                redact_next = item.as_str().is_some_and(|arg| {
-                    arg.starts_with('-')
-                        && !arg.contains('=')
-                        && hermes_core::secret_values::is_secret_name(arg)
-                });
+                if let Some(arg) = item.as_str().filter(|arg| arg.starts_with('-')) {
+                    if let Some((flag, _)) = arg.split_once('=') {
+                        if hermes_core::secret_values::is_secret_name(flag) {
+                            *item = Value::String(format!("{flag}={REDACTED}"));
+                            continue;
+                        }
+                    } else {
+                        redact_next = hermes_core::secret_values::is_secret_name(arg);
+                    }
+                }
                 redact_json_value(item);
             }
         }

@@ -3,6 +3,18 @@ use super::*;
 use crate::test_env::with_env;
 
 #[test]
+fn inline_sensitive_arguments_mask_the_entire_value_and_keep_the_next_flag() {
+    for value in ["demo", "example phrase", "example,tail", "example=tail", ""] {
+        let mut row = json!({"argv": [
+            "command", format!("--password={value}"), "--output=public"
+        ]});
+        redact_json_value(&mut row);
+        assert_eq!(row["argv"][1], "--password=<redacted>");
+        assert_eq!(row["argv"][2], "--output=public");
+    }
+}
+
+#[test]
 fn redaction_covers_a_separate_flag_value_without_hiding_other_arguments() {
     let mut row = json!({"argv": ["tool", "--password", "fixture", "keep", "--api-key", "another", "--token=synthetic", "path", "password", "heading"]});
     redact_json_value(&mut row);
