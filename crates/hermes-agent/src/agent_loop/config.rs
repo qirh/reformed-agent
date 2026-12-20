@@ -616,12 +616,12 @@ fn unlimited_turns_enabled() -> bool {
 // Each agent run snapshots the remaining allowance. The reservation at
 // dispatch also covers retries, other sessions and changes during a run.
 struct TurnGuard {
-    remaining: std::cell::Cell<u32>,
+    remaining: u32,
     reserve: Box<dyn Fn() -> Result<bool, AgentError> + Send>,
 }
 
 tokio::task_local! {
-    static TURN_GUARD: TurnGuard;
+    static TURN_GUARD: Arc<Mutex<TurnGuard>>;
 }
 
 impl AgentLoop {
@@ -631,21 +631,36 @@ impl AgentLoop {
         reserve: impl Fn() -> Result<bool, AgentError> + Send + 'static,
         run: F,
     ) -> F::Output {
-        let guard = TurnGuard {
-            remaining: std::cell::Cell::new(remaining),
+        let guard = Arc::new(Mutex::new(TurnGuard {
+            remaining,
             reserve: Box::new(reserve),
-        };
+        }));
         TURN_GUARD.scope(guard, run).await
+    }
+
+    // Capture before spawning. Tokio task locals do not propagate to children.
+    pub(crate) fn inherit_turn_guard<F: std::future::Future>(
+        run: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        let guard = TURN_GUARD.try_with(Arc::clone).ok();
+        async move {
+            match guard {
+                Some(guard) => TURN_GUARD.scope(guard, run).await,
+                None => run.await,
+            }
+        }
     }
 
     fn take_turn() -> Result<bool, AgentError> {
         TURN_GUARD
             .try_with(|guard| {
-                let remaining = guard.remaining.get();
-                if remaining == 0 || !(guard.reserve)()? {
+                let mut guard = guard
+                    .lock()
+                    .map_err(|_| AgentError::Config("Turn budget unavailable".into()))?;
+                if guard.remaining == 0 || !(guard.reserve)()? {
                     return Ok(false);
                 }
-                guard.remaining.set(remaining - 1);
+                guard.remaining -= 1;
                 Ok(true)
             })
             .unwrap_or(Ok(true))
@@ -655,7 +670,9 @@ impl AgentLoop {
         if Self::take_turn()? {
             Ok(())
         } else {
-            Err(AgentError::Config("No more turns available for this run".into()))
+            Err(AgentError::Config(
+                "No more turns available for this run".into(),
+            ))
         }
     }
 }
@@ -665,7 +682,7 @@ impl AgentLoop {
 fn effective_max_turns(config_max_turns: u32, isolated: bool) -> Option<u32> {
     let configured = (config_max_turns != 0 && (isolated || !unlimited_turns_enabled()))
         .then_some(config_max_turns);
-    match TURN_GUARD.try_with(|guard| guard.remaining.get()) {
+    match TURN_GUARD.try_with(|guard| guard.lock().map_or(0, |guard| guard.remaining)) {
         Ok(remaining) => Some(configured.unwrap_or(remaining).min(remaining)),
         Err(_) => configured,
     }

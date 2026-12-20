@@ -271,7 +271,7 @@ pub fn upsert_objective_contract(
             .as_ref()
             .filter(|_| preserve_existing_wait)
             .map(|v| v.turn_budget)
-            .unwrap_or(crate::kanban::DEFAULT_GOAL_MAX_TURNS),
+            .unwrap_or_else(default_objective_turn_budget),
         turns_used: existing
             .as_ref()
             .filter(|_| preserve_existing_wait)

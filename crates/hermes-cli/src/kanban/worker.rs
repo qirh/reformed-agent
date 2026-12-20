@@ -1,6 +1,6 @@
 use super::{KanbanLane, KanbanTask};
 
-pub const DEFAULT_GOAL_MAX_TURNS: u32 = 250;
+const DEFAULT_GOAL_MAX_TURNS: u32 = 20;
 
 pub fn build_worker_context(task: &KanbanTask) -> String {
     let mut lines = vec![format!("Execute Kanban task {}: {}", task.id, task.title)];

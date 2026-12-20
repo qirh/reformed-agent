@@ -496,7 +496,7 @@ fn apply_objective_wait_request(
 
 fn parse_goal_continue_turns(args: &[&str]) -> Result<u32, String> {
     let raw = match args {
-        [_] => return Ok(crate::kanban::DEFAULT_GOAL_MAX_TURNS),
+        [_] => return Ok(crate::alpha_runtime::default_objective_turn_budget()),
         [_, count] => count.trim(),
         _ => return Err("Usage: /goal continue [N]".into()),
     };

@@ -77,8 +77,8 @@ pub struct ObjectiveContract {
     pub turns_used: u32,
 }
 
-fn default_objective_turn_budget() -> u32 {
-    crate::kanban::DEFAULT_GOAL_MAX_TURNS
+pub(crate) fn default_objective_turn_budget() -> u32 {
+    250
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

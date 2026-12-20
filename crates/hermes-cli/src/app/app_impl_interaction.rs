@@ -725,17 +725,18 @@ impl App {
     /// Sends all messages to the agent loop and appends the result.
     /// Checks the interrupt controller before running and clears it after.
     async fn run_agent(&mut self) -> Result<(), AgentError> {
-        let Some(contract) = load_objective_contract()? else {
-            return self.run_agent_inner().await;
-        };
-        if !objective_lifecycle_is_active(&contract.lifecycle_status) {
-            if self.session_objective.as_deref() == Some(&contract.objective_text) {
-                self.set_session_objective(None);
-            }
+        if self.session_objective.is_none() {
             return self.run_agent_inner().await;
         }
+        let Some(contract) = load_objective_contract().ok().flatten().filter(|contract| {
+            self.session_objective.as_deref() == Some(&contract.objective_text)
+                && objective_lifecycle_is_active(&contract.lifecycle_status)
+        }) else {
+            self.set_session_objective(None);
+            return self.run_agent_inner().await;
+        };
 
-        let id = contract.id;
+        let id = contract.id.clone();
         let result = AgentLoop::with_turn_guard(
             contract.turn_budget.saturating_sub(contract.turns_used),
             move || crate::alpha_runtime::take_objective_turn(&id),
@@ -743,7 +744,7 @@ impl App {
         )
         .await;
         if let Ok(Some(saved)) = load_objective_contract() {
-            if saved.lifecycle_status == "budget_limited" {
+            if saved.id == contract.id && saved.lifecycle_status == "budget_limited" {
                 self.set_session_objective(None);
                 self.emit_ui_or_stdout(saved.status_reason);
             }
@@ -753,7 +754,9 @@ impl App {
 
     async fn run_agent_inner(&mut self) -> Result<(), AgentError> {
         let run_started_at = Instant::now();
-        self.maybe_autopin_contextlattice_topic_from_objective();
+        if self.session_objective.is_some() {
+            self.maybe_autopin_contextlattice_topic_from_objective();
+        }
         Self::emit_phase_event(
             &self.stream_handle_shared,
             "preflight",
@@ -825,7 +828,9 @@ impl App {
                     let total_turns = result.total_turns;
                     let interrupted = result.interrupted;
                     let finished_naturally = result.finished_naturally;
-                    if objective_continuation_attempts < objective_continuation_limit {
+                    if self.session_objective.is_some()
+                        && objective_continuation_attempts < objective_continuation_limit
+                    {
                         if let Some(reason) = self
                             .should_force_objective_continuation(&result, baseline_len)
                             .await

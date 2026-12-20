@@ -1901,7 +1901,7 @@ fn goal_budget_stops_automatic_continuation_and_resume_cannot_bypass_it() {
     contract.turn_budget = 1;
     contract.behavior_mode = "mission".into();
     let path = crate::alpha_runtime::alpha_state_dir().join("objective_contract.json");
-    std::fs::write(path, serde_json::to_vec(&contract).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&contract).unwrap()).unwrap();
     let recorder = Arc::new(OfferedToolsRecorder::default());
     let mut app = build_minimal_test_app_with_state_root(tmp.path().into());
     app.agent = Arc::new(AgentLoop::new(
@@ -1915,6 +1915,24 @@ fn goal_budget_stops_automatic_continuation_and_resume_cannot_bypass_it() {
         recorder.clone(),
     ));
     app.set_session_objective(Some("fixture".into()));
+    let mut unrelated = build_minimal_test_app_with_state_root(tmp.path().into());
+    unrelated.agent = app.agent.clone();
+    unrelated.messages.push(hermes_core::Message::user("ordinary chat"));
+    block_on_test(unrelated.run_agent()).unwrap();
+    assert_eq!(load_objective_contract().unwrap().unwrap().turns_used, 0);
+    std::fs::write(&path, b"{").unwrap();
+    unrelated.set_session_objective(Some("fixture".into()));
+    unrelated.messages.push(hermes_core::Message::user("ordinary chat again"));
+    block_on_test(unrelated.run_agent()).unwrap();
+    assert!(unrelated.session_objective.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    std::fs::write(&path, serde_json::to_vec(&contract).unwrap()).unwrap();
+    unrelated.set_session_objective(Some("old goal".into()));
+    unrelated.messages.push(hermes_core::Message::user("another chat"));
+    block_on_test(unrelated.run_agent()).unwrap();
+    assert!(unrelated.session_objective.is_none());
+    assert_eq!(load_objective_contract().unwrap().unwrap().turns_used, 0);
+    recorder.offered.lock().unwrap().clear();
     app.messages.push(hermes_core::Message::user("run"));
     block_on_test(app.run_agent()).unwrap();
     let saved = || load_objective_contract().unwrap().unwrap();
@@ -2057,6 +2075,7 @@ fn objective_continuation_keeps_the_turns_its_first_run_compressed() {
         .collect();
     app.messages
         .push(hermes_core::Message::user("and the kingfisher"));
+    app.set_session_objective(Some("Keep the river notes current".into()));
 
     let run = block_on_test(async {
         app.run_agent().await?;

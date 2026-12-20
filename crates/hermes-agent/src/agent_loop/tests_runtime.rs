@@ -248,6 +248,21 @@ impl LlmProvider for CounterReplyProvider {
 }
 
 #[tokio::test]
+async fn spawned_agents_share_the_final_goal_turn() {
+    AgentLoop::with_turn_guard(1, || Ok(true), async {
+        let child = || tokio::spawn(AgentLoop::inherit_turn_guard(async {
+            AgentLoop::take_turn().unwrap()
+        }));
+        let (first, second) = tokio::join!(child(), child());
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(!AgentLoop::take_turn().unwrap());
+    }).await;
+    assert!(tokio::spawn(AgentLoop::inherit_turn_guard(async {
+        AgentLoop::take_turn().unwrap()
+    })).await.unwrap());
+}
+
+#[tokio::test]
 async fn goal_guard_caps_both_loops_without_a_summary_request() {
     for streaming in [false, true] {
         let mut config = AgentConfig {
