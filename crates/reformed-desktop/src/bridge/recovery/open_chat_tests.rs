@@ -179,3 +179,21 @@ fn an_unavailable_replay_never_replaces_the_source_chat() {
     }
     unchanged();
 }
+
+#[test]
+fn a_closing_bridge_keeps_a_settled_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pending");
+    let (bridge, _) = bridge_with_unsaved_reply(&path);
+    let id = bridge.chat_snapshot().unsaved_reply.unwrap();
+    {
+        let mut state = bridge.state.lock().unwrap();
+        assert!(state.chat.dismiss_unsaved_reply(&id));
+        state.shutting_down = true;
+    }
+    bridge.chat_for_frame(true);
+    assert!(path.exists());
+    bridge.state.lock().unwrap().shutting_down = false;
+    bridge.chat_for_frame(true);
+    assert!(!path.exists());
+}

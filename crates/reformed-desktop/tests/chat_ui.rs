@@ -324,7 +324,13 @@ fn ui_chat_banners_and_uncertain_dismiss() {
     let chat = harness.state_mut().chat.as_mut().unwrap();
     chat.submit = SubmitState::Idle;
     chat.unsaved_reply = Some("reply-2".into());
+    let unsaved = "The reply was not saved. Copy it before you switch chats or close this window.";
+    chat.last_error = Some(unsaved.into());
     harness.run();
+    // The warning shows once, not again as an error.
+    assert!(harness
+        .query_by_label(&format!("Error: {unsaved}"))
+        .is_none());
     harness.get_by_label("Dismiss warning").click();
     harness.run();
     assert_eq!(

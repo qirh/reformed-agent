@@ -2175,12 +2175,14 @@ mod tests {
         let session = chat.new_session();
         let reading = session.publication.lock().await;
         let turn = test_turn(&chat, "early");
-        let mut run = Box::pin(turn.run("hello".into(), Vec::new(), Arc::clone(&session)));
+        // Well past 1.5 KiB and well under the 512 KiB prefix a legacy start keeps.
+        let prompt = "hello ".repeat(700);
+        let mut run = Box::pin(turn.run(prompt.clone(), Vec::new(), Arc::clone(&session)));
         assert!(run.as_mut().now_or_never().is_none());
         let before = session.events_since(0);
         assert_eq!(before.events.len(), 1);
         assert_eq!(before.events[0]["type"], "message.start");
-        assert_eq!(before.events[0]["payload"]["prompt"], "hello");
+        assert_eq!(before.events[0]["payload"]["prompt"], prompt.as_str());
         drop(reading);
         run.await;
         let after = session.events_since(before.latest_seq);

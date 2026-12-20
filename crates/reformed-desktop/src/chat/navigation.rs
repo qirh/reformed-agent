@@ -179,6 +179,23 @@ mod tests {
     }
 
     #[test]
+    fn an_observed_prompt_goes_before_its_own_reply_only() {
+        let mut state = ChatState::with_limits(8, 64);
+        for id in ["other", "r1"] {
+            state.push_message(ChatMessage {
+                id: id.into(),
+                role: Role::Assistant,
+                content: id.into(),
+                status: MessageStatus::Complete,
+            });
+        }
+        state.observe_prompt("r1", "q1");
+        state.observe_prompt("r2", "q2");
+        let order: Vec<&str> = state.transcript().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(order, ["other", "peer-r1", "r1", "peer-r2"]);
+    }
+
+    #[test]
     fn a_turn_finishing_during_resume_cannot_advance_past_an_unseen_reply() {
         let snapshot: SavedChat = serde_json::from_value(saved()).unwrap();
         assert!(snapshot.check_cursor("second", 7).is_err());

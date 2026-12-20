@@ -69,6 +69,44 @@ fn a_saved_copy_offers_open_and_dismiss_but_never_a_second_branch() {
 }
 
 #[test]
+fn a_saved_branch_notice_names_its_parent_and_replaces_only_its_branch_buttons() {
+    for (open, notice) in [("original", true), ("other", false)] {
+        let mut state = AppState::default();
+        state
+            .chats
+            .load(0, page(json!({"sessions": [row("original", "Sample")]})))
+            .unwrap();
+        state.chats.replies = Some(
+            serde_json::from_value(json!({"session_id": open, "points": [{
+                "through_message_id": 3, "prefix_sha256": "a".repeat(64),
+                "number": 1, "question": "q", "answer": "a"
+            }]}))
+            .unwrap(),
+        );
+        state.chats.saved_branches.insert(
+            "child".into(),
+            SavedBranch {
+                parent: "original".into(),
+                number: 2,
+                instance: "instance".into(),
+            },
+        );
+        let mut h = Harness::builder().allow_missing_glyphs().build_ui_state(
+            |ui, state| {
+                replies::show_retries(ui, state, true);
+                replies::show_replies(ui, state, true);
+            },
+            state,
+        );
+        h.run();
+        let shown = h.query_by_label("Branch saved from Sample at reply 2.");
+        assert_eq!(shown.is_some(), notice, "{open}");
+        let branch = h.query_by_label("Branch at reply 1");
+        assert_eq!(branch.is_some(), !notice, "{open}");
+    }
+}
+
+#[test]
 fn a_project_with_hidden_characters_cannot_be_submitted() {
     let mut state = AppState::default();
     let mut entry: Entry = serde_json::from_value(row("id", "Sample")).unwrap();

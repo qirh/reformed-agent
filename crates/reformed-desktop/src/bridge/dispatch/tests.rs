@@ -296,6 +296,37 @@ fn an_unreachable_gateway_keeps_the_record_and_opens_nothing() {
 }
 
 #[test]
+fn only_a_started_prompt_with_text_is_observed() {
+    let info = |running: bool, status: &str| {
+        json!({
+            "type": "session.info", "session_id": "s", "admission_id": "a",
+            "payload": {"stored_session_id": "s", "running": running, "pending": [
+                {"status": status, "admission_id": "a", "ref": {"session_id": "s"}, "text": "hi"}
+            ]}
+        })
+    };
+    let start = |turn: &str, prompt: &str| json!({"type": "message.start", "payload": {"turn_id": turn, "prompt": prompt}});
+    let seen = |value: serde_json::Value| {
+        observed_prompt(&serde_json::from_value::<Notification>(value).unwrap())
+    };
+    assert_eq!(
+        seen(info(true, "started")),
+        Some(GatewayEventKind::ObservedPrompt {
+            reply_id: "a".into(),
+            text: "hi".into(),
+        })
+    );
+    for ignored in [
+        info(false, "started"),
+        info(true, "queued"),
+        start("t", ""),
+        start("", "hi"),
+    ] {
+        assert_eq!(seen(ignored), None);
+    }
+}
+
+#[test]
 fn extract_model_options_handles_missing_providers_and_missing_models() {
     assert!(extract_model_options(&json!({})).is_empty());
     assert_eq!(

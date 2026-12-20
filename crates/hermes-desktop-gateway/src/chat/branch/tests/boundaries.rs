@@ -98,3 +98,36 @@ async fn an_oversized_copy_leaves_no_rows_or_receipt_and_a_shorter_prefix_works(
     assert_eq!(snapshot["messages"][2]["id"], 4);
     assert_eq!(snapshot["tool_activity_omitted"], true);
 }
+
+#[test]
+fn copied_rows_keep_their_positions_and_report_tool_rows() {
+    for tool in [false, true] {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, \
+             content TEXT, active INTEGER)",
+        )
+        .unwrap();
+        // Ten rows, so the last position needs two digits.
+        let mut roles = ["user"; 10];
+        if tool {
+            roles[4] = "tool";
+        }
+        for role in roles {
+            db.execute(
+                "INSERT INTO messages (session_id, role, content, active) VALUES ('c', ?1, 'x', 1)",
+                [role],
+            )
+            .unwrap();
+        }
+        let expected: Vec<usize> = (1..=10)
+            .zip(roles)
+            .filter(|(_, role)| *role != "tool")
+            .map(|(position, role)| {
+                crate::json_len(&crate::chat::history_row("c", position, role, "x"))
+            })
+            .collect();
+        let copied = crate::chat::branch::copied_row_lengths(&db, "c").unwrap();
+        assert_eq!(copied, (expected, tool));
+    }
+}

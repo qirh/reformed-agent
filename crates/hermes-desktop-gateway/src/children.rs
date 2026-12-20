@@ -801,6 +801,9 @@ impl Forwards {
 }
 
 #[cfg(test)]
+mod resume_limit_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn a_child_keeps_only_allowed_variables_and_on_windows_whatever_their_case() {

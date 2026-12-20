@@ -534,7 +534,7 @@ async fn a_retried_create_gets_the_same_session_and_both_connections_stream_it()
     let made = first.request("session.create", create.clone()).await;
     let session = made["result"]["session_id"].as_str().unwrap().to_string();
     let (mut second, _) = connect(&home, &runtime).await;
-    let again = second.request("session.create", create).await;
+    let again = second.request("session.create", create.clone()).await;
     assert_eq!(again["result"]["session_id"], session.as_str(), "{again}");
     let other = second
         .request("session.create", json!({"request_id": "r-other"}))
@@ -565,6 +565,14 @@ async fn a_retried_create_gets_the_same_session_and_both_connections_stream_it()
     assert_eq!(seqs(&on_first), seqs(&on_second));
     let done = &on_second.last().unwrap()["params"]["payload"];
     assert_eq!(done["text"], REPLY.concat().as_str());
+    // A retry after the turn answers with the saved question and reply.
+    let retried = first.request("session.create", create).await;
+    assert_eq!(
+        retried["result"]["session_id"],
+        session.as_str(),
+        "{retried}"
+    );
+    assert_eq!(retried["result"]["message_count"], 2, "{retried}");
 }
 
 /// A session resumed on another connection gets the turns started on the first.

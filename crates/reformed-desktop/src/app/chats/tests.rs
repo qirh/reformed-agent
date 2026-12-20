@@ -171,6 +171,11 @@ fn advancing_pending_refreshes_start_and_new_chat_clears_retry_key() {
     chats.new_chat = Some("idem-key".into());
     clear_completed_action(&mut chats, UiAction::NewChat);
     assert!(chats.new_chat.is_none());
+    chats
+        .retries
+        .insert("parent".into(), (branch(), "stable".into()));
+    clear_completed_action(&mut chats, branch());
+    assert!(chats.retries.is_empty());
 }
 
 #[test]
