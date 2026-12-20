@@ -170,14 +170,7 @@ impl OriginBoundOAuthGrant {
     }
 
     fn validate_optional_metadata(&self, server: &Url) -> Result<(), McpError> {
-        if self.token_type.is_empty()
-            || self
-                .token_type
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return Err(McpError::Auth("Invalid OAuth token_type".to_string()));
-        }
+        validate_bearer_type(&self.token_type)?;
         if let Some(issuer) = self.issuer.as_deref() {
             validate_oauth_issuer_for_server(issuer, server)?;
         }
@@ -224,10 +217,16 @@ impl fmt::Debug for OriginBoundOAuthGrant {
             .field("scope", &self.scope)
             .field("expires_at_unix", &self.expires_at_unix)
             .field("issuer", &self.issuer)
-            .field("token_endpoint", &self.token_endpoint)
             .field("client_id", &self.client_id)
             .finish()
     }
+}
+
+pub(crate) fn validate_bearer_type(token_type: &str) -> Result<(), McpError> {
+    if !token_type.eq_ignore_ascii_case("Bearer") {
+        return Err(McpError::Auth("Unsupported OAuth token_type".to_string()));
+    }
+    Ok(())
 }
 
 /// Validates a non-empty OAuth token without ASCII control characters or whitespace.
@@ -281,15 +280,4 @@ pub(crate) fn validate_oauth_issuer_for_server(
         ));
     }
     Ok(url)
-}
-
-/// Normalizes an OAuth issuer URL for exact RFC 8414 Section 3.3 equality comparison.
-pub(crate) fn normalized_issuer_string(url: &Url) -> Result<String, McpError> {
-    let origin = ServerOrigin::from_parsed(url)?;
-    let path = url.path().trim_end_matches('/');
-    if path.is_empty() {
-        Ok(origin.as_origin_string())
-    } else {
-        Ok(format!("{origin}{path}"))
-    }
 }

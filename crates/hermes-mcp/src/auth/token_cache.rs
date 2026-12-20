@@ -24,7 +24,7 @@ pub const DEFAULT_OAUTH_TOKEN_TTL_SECS: u64 = 300;
 pub const MAX_OAUTH_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 
 /// Response from an OAuth2 token endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct OAuthTokenResponse {
     pub(crate) access_token: String,
     #[serde(default = "default_token_type")]
@@ -129,7 +129,7 @@ pub(crate) async fn send_token_request(
     let response = tokio::time::timeout_at(deadline, client.post(url).form(params).send())
         .await
         .map_err(|_| McpError::Auth("Token request timed out".to_string()))?
-        .map_err(|e| McpError::Auth(format!("Token request failed: {e}")))?;
+        .map_err(|e| McpError::Auth(format!("Token request failed: {}", e.without_url())))?;
     ensure_auth_deadline(deadline)?;
     Ok(response)
 }
@@ -160,6 +160,7 @@ pub(crate) async fn read_token_response_body(
 pub(crate) fn parse_token_response(body: &[u8]) -> Result<OAuthTokenResponse, McpError> {
     let token_response: OAuthTokenResponse = serde_json::from_slice(body)
         .map_err(|_| McpError::Auth("Failed to parse token response".to_string()))?;
+    super::origin::validate_bearer_type(&token_response.token_type)?;
     if token_response.access_token.trim().is_empty() {
         return Err(McpError::Auth(
             "Token response contained empty access_token".to_string(),

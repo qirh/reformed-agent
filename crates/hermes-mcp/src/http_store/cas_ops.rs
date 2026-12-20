@@ -154,6 +154,10 @@ pub(crate) fn apply_url_update(
     let origin_changed = ServerOrigin::from_url(&server.url)? != ServerOrigin::from_url(new_url)?;
     server.url = new_url.to_string();
     let cleared_bearer_token = origin_changed && server.bearer_token.take().is_some();
+    if origin_changed {
+        // Custom headers can carry credentials under arbitrary names.
+        server.headers.clear();
+    }
     let summary = server.summary();
     let cleared_oauth_grant =
         clear_grant_if_origin_changed(&mut state.oauth_grants, name, new_url)?;
@@ -208,7 +212,7 @@ impl HttpMcpServerStore {
         })
     }
 
-    /// Updates an existing server's URL with CAS protection, clearing OAuth and bearer credentials on origin change.
+    /// Updates a URL with CAS protection, clearing headers and credentials on origin change.
     pub fn update_server_url_cas(
         &self,
         name: &str,

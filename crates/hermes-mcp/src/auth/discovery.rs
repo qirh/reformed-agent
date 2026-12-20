@@ -1,5 +1,6 @@
 //! RFC 9728 Protected Resource Metadata and RFC 8414 / OIDC Authorization Server discovery.
 
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 
@@ -8,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::auth::origin::{
-    normalized_issuer_string, validate_oauth_endpoint_for_server, validate_oauth_issuer_for_server,
-    ServerOrigin,
+    validate_oauth_endpoint_for_server, validate_oauth_issuer_for_server, ServerOrigin,
 };
 use crate::auth::pkce::{PkcePair, PKCE_CHALLENGE_METHOD};
 use crate::auth::registration::validate_oauth_redirect_uri;
@@ -35,7 +35,7 @@ const OAUTH_RESERVED_QUERY_KEYS: &[&str] = &[
 ];
 
 /// RFC 9728 Protected Resource Metadata document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectedResourceMetadata {
     /// Protected resource identifier URL.
     pub resource: String,
@@ -50,24 +50,26 @@ pub struct ProtectedResourceMetadata {
     pub bearer_methods_supported: Vec<String>,
 }
 
+impl fmt::Debug for ProtectedResourceMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtectedResourceMetadata")
+            .field("issuer_count", &self.authorization_servers.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProtectedResourceMetadata {
     /// Validates this metadata document for `server_url` and returns the primary issuer URL.
     pub fn validate_for_server(&self, server_url: &str) -> Result<Url, McpError> {
         let server = validate_configured_http_url(server_url, "MCP resource server")?;
-        validate_resource_origin(&self.resource, &server)?;
+        // RFC 9728 section 3.3 binds metadata to the full resource identifier.
+        if self.resource != server_url {
+            return Err(McpError::Auth(
+                "Protected resource identifier mismatch".into(),
+            ));
+        }
         validate_authorization_servers(&self.authorization_servers, &server)
     }
-}
-
-fn validate_resource_origin(resource: &str, server: &Url) -> Result<(), McpError> {
-    let server_origin = ServerOrigin::from_parsed(server)?;
-    let resource_origin = ServerOrigin::from_url(resource)?;
-    if resource_origin != server_origin {
-        return Err(McpError::Auth(format!(
-            "Protected resource origin '{resource_origin}' does not match server origin '{server_origin}'"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_authorization_servers(issuers: &[String], server: &Url) -> Result<Url, McpError> {
@@ -85,7 +87,7 @@ fn validate_authorization_servers(issuers: &[String], server: &Url) -> Result<Ur
 }
 
 /// RFC 8414 / OpenID Connect Authorization Server Metadata document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizationServerMetadata {
     /// Issuer identifier URL (must match the discovered issuer per RFC 8414 Section 3.3).
     pub issuer: String,
@@ -112,9 +114,9 @@ pub struct AuthorizationServerMetadata {
 }
 
 /// Validated, SSRF-checked OAuth 2.1 authorization server metadata ready for use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValidatedAuthorizationServer {
-    /// Normalized issuer string.
+    /// Exact issuer identifier from the validated metadata.
     pub issuer: String,
     /// Validated authorization endpoint URL, if advertised.
     pub authorization_endpoint: Option<Url>,
@@ -126,6 +128,22 @@ pub struct ValidatedAuthorizationServer {
     pub scopes_supported: Vec<String>,
 }
 
+impl fmt::Debug for AuthorizationServerMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizationServerMetadata")
+            .field("grant_types_supported", &self.grant_types_supported)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ValidatedAuthorizationServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedAuthorizationServer")
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AuthorizationServerMetadata {
     /// Validates issuer identity, PKCE `S256` support, and SSRF safety for every endpoint.
     pub fn validate_for_issuer(
@@ -134,7 +152,13 @@ impl AuthorizationServerMetadata {
         server_url: &str,
     ) -> Result<ValidatedAuthorizationServer, McpError> {
         let server = validate_configured_http_url(server_url, "MCP resource server")?;
-        let declared_norm = validate_matching_issuer(&self.issuer, expected_issuer, &server)?;
+        validate_oauth_issuer_for_server(expected_issuer, &server)?;
+        // RFC 8414 section 3.3 requires exact equality before URL normalisation.
+        if self.issuer != expected_issuer {
+            return Err(McpError::Auth(
+                "Authorization server issuer mismatch".into(),
+            ));
+        }
         validate_pkce_support(
             &self.code_challenge_methods_supported,
             self.authorization_endpoint.is_some(),
@@ -155,30 +179,13 @@ impl AuthorizationServerMetadata {
             "OAuth registration",
         )?;
         Ok(ValidatedAuthorizationServer {
-            issuer: declared_norm,
+            issuer: self.issuer.clone(),
             authorization_endpoint,
             token_endpoint,
             registration_endpoint,
             scopes_supported: self.scopes_supported.clone(),
         })
     }
-}
-
-fn validate_matching_issuer(
-    declared_raw: &str,
-    expected_raw: &str,
-    server: &Url,
-) -> Result<String, McpError> {
-    let expected = validate_oauth_issuer_for_server(expected_raw, server)?;
-    let declared = validate_oauth_issuer_for_server(declared_raw, server)?;
-    let expected_norm = normalized_issuer_string(&expected)?;
-    let declared_norm = normalized_issuer_string(&declared)?;
-    if declared_norm != expected_norm {
-        return Err(McpError::Auth(format!(
-            "Authorization server metadata issuer '{declared_norm}' does not match expected '{expected_norm}'"
-        )));
-    }
-    Ok(declared_norm)
 }
 
 fn validate_optional_endpoint(
@@ -257,7 +264,7 @@ pub(crate) fn parse_candidate_urls(candidates: &[String]) -> Result<Vec<Url>, Mc
 }
 
 /// Parameters required to build an OAuth 2.1 authorization URL with PKCE `S256` and RFC 8707 `resource`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthorizationUrlParams<'a> {
     /// Configured MCP server URL (validated and bound via `resource`).
     pub server_url: &'a str,
@@ -273,6 +280,14 @@ pub struct AuthorizationUrlParams<'a> {
     pub state: &'a str,
     /// Optional scopes to request.
     pub scopes: &'a [String],
+}
+
+impl fmt::Debug for AuthorizationUrlParams<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizationUrlParams")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Builds a validated OAuth 2.1 authorization request URL enforcing PKCE `S256` and `resource`.
@@ -302,7 +317,7 @@ pub fn build_authorization_url(params: &AuthorizationUrlParams<'_>) -> Result<Ur
         query.append_pair("code_challenge", params.pkce.challenge());
         query.append_pair("code_challenge_method", params.pkce.challenge_method());
         query.append_pair("state", params.state);
-        query.append_pair("resource", server.as_str());
+        query.append_pair("resource", params.server_url);
         if !params.scopes.is_empty() {
             query.append_pair("scope", &params.scopes.join(" "));
         }
@@ -403,7 +418,12 @@ where
     tokio::time::timeout(remaining, client.get(url).send())
         .await
         .map_err(|_| McpError::Auth("OAuth metadata request timed out".to_string()))?
-        .map_err(|err| McpError::Auth(format!("OAuth metadata request failed: {err}")))
+        .map_err(|err| {
+            McpError::Auth(format!(
+                "OAuth metadata request failed: {}",
+                err.without_url()
+            ))
+        })
 }
 
 async fn fetch_single_metadata<T, F, Fut>(

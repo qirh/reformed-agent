@@ -1,6 +1,5 @@
 //! Exclusive cross-platform advisory lockfile guard for [`crate::http_store::HttpMcpServerStore`].
 
-use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -20,7 +19,7 @@ use hermes_config::FileIdentity;
 use crate::McpError;
 
 /// Default advisory lock filename beside `mcp-servers.json`.
-pub const DEFAULT_LOCK_FILENAME: &str = "mcp-servers.lock";
+pub const DEFAULT_LOCK_FILENAME: &str = "mcp-servers.json.lock";
 /// Default maximum time to wait for the exclusive store lock.
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -38,9 +37,7 @@ pub(crate) struct StoreLockGuard {
 /// Derives the advisory lockfile path for a backing store file path.
 #[must_use]
 pub(crate) fn lock_path_for(store_path: &Path) -> PathBuf {
-    if store_path.extension().and_then(OsStr::to_str) == Some("json") {
-        return store_path.with_extension("lock");
-    }
+    // Match hermes_config::loader::lock_for_update, including the original extension.
     let mut name = store_path.as_os_str().to_os_string();
     name.push(".lock");
     PathBuf::from(name)

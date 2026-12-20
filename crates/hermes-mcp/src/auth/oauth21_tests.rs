@@ -1,6 +1,5 @@
 use reqwest::Url;
 
-use super::origin::normalized_issuer_string;
 use super::origin::validate_oauth_endpoint_for_server;
 use super::origin::validate_oauth_issuer_for_server;
 use super::pkce::decode_sha256_hex;
@@ -115,7 +114,7 @@ fn sample_origin_grant() -> OriginBoundOAuthGrant {
     grant.refresh_token = Some("ref-secret-2".to_string());
     grant.expires_at_unix = Some(1_000);
     grant.issuer = Some("https://auth.example.com/tenant".to_string());
-    grant.token_endpoint = Some("https://auth.example.com/tenant/token".to_string());
+    grant.token_endpoint = Some("https://auth.example.com/tenant/token?key=fixture-query".into());
     grant
 }
 
@@ -125,6 +124,7 @@ fn origin_bound_grant_validates_binding_expiry_and_redacts_debug() {
     let debug_str = format!("{grant:?}");
     assert!(!debug_str.contains("tok-secret-1"), "{debug_str}");
     assert!(!debug_str.contains("ref-secret-2"), "{debug_str}");
+    assert!(!debug_str.contains("fixture-query"), "{debug_str}");
     assert!(debug_str.contains("[REDACTED]"), "{debug_str}");
 
     assert!(!grant.is_expired_at(939, 60));
@@ -173,7 +173,7 @@ fn origin_bound_grant_rejects_malformed_tokens_and_ssrf_metadata() {
         .validate_for_server_url("https://mcp.example.com/v1")
         .is_err());
 
-    for bad_token_type in ["", "   ", "Bearer extra", "Bearer\r\n"] {
+    for bad_token_type in ["", "   ", "Bearer extra", "Bearer\r\n", "DPoP"] {
         let mut candidate = grant.clone();
         candidate.token_type = bad_token_type.to_string();
         assert!(candidate
@@ -224,14 +224,10 @@ fn oauth_endpoint_and_issuer_helpers_enforce_ssrf_and_rfc8414_rules() {
     )
     .is_err());
 
-    let root_iss = Url::parse("https://AUTH.EXAMPLE.COM:443/").expect("parse root issuer");
-    assert_eq!(
-        normalized_issuer_string(&root_iss).expect("normalize root issuer"),
-        "https://auth.example.com"
-    );
-    let path_iss = Url::parse("https://auth.example.com/tenant/").expect("parse path issuer");
-    assert_eq!(
-        normalized_issuer_string(&path_iss).expect("normalize path issuer"),
-        "https://auth.example.com/tenant"
-    );
+    for issuer in [
+        "https://AUTH.EXAMPLE.COM:443/",
+        "https://auth.example.com/tenant/",
+    ] {
+        assert!(validate_oauth_issuer_for_server(issuer, &public_server).is_ok());
+    }
 }

@@ -41,7 +41,7 @@ fn cas_revisions_enforce_optimistic_concurrency_and_detect_overflow() {
     assert_eq!(store.lock_path(), dir.path().join(DEFAULT_LOCK_FILENAME));
     assert_eq!(
         lock_path_for(Path::new("mcp-servers.json")),
-        PathBuf::from("mcp-servers.lock")
+        PathBuf::from("mcp-servers.json.lock")
     );
     assert_eq!(
         lock_path_for(Path::new("custom_store")),
@@ -202,6 +202,7 @@ fn origin_bound_grants_persist_on_same_origin_and_clear_on_upsert_origin_change(
     let store = HttpMcpServerStore::in_dir(dir.path());
     let mut srv = make_server("github", "https://mcp.github.example/v1");
     srv.bearer_token = Some("static-tok".to_string());
+    srv.headers.insert("X-Api-Key".into(), "fixture".into());
     store.upsert(srv).expect("insert github");
 
     assert!(store
@@ -229,6 +230,7 @@ fn origin_bound_grants_persist_on_same_origin_and_clear_on_upsert_origin_change(
     assert_eq!(same.revision, 3);
     assert!(!same.origin_changed && !same.cleared_oauth_grant && !same.cleared_bearer_token);
     assert!(same.summary.has_bearer_token);
+    assert_eq!(same.summary.header_names, ["X-Api-Key"]);
     store
         .upsert(make_server("github", "https://mcp.github.example/v3"))
         .expect("same-origin upsert");
@@ -248,6 +250,7 @@ fn url_update_clear_and_remove_purge_origin_bound_credentials() {
     let store = HttpMcpServerStore::in_dir(dir.path());
     let mut srv = make_server("github", "https://other.github.example/v1");
     srv.bearer_token = Some("old-bearer".into());
+    srv.headers.insert("X-Api-Key".into(), "fixture".into());
     store.upsert(srv).expect("insert github");
 
     let g1 = make_grant("https://other.github.example", "tok-other");
@@ -265,6 +268,8 @@ fn url_update_clear_and_remove_purge_origin_bound_credentials() {
     assert_eq!(changed.revision, 3);
     assert!(changed.origin_changed && changed.cleared_oauth_grant && changed.cleared_bearer_token);
     assert!(!changed.summary.has_bearer_token);
+    assert!(changed.summary.header_names.is_empty());
+    assert!(store.get("github").unwrap().unwrap().headers.is_empty());
     assert_eq!(store.get_oauth_grant("github").expect("read grant"), None);
     assert!(store
         .update_server_url_cas("missing", "https://third.github.example/mcp", 3)

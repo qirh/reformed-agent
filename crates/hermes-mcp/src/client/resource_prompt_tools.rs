@@ -81,7 +81,10 @@ impl CapabilityOp {
 fn cursor_schema(operation: &str) -> Value {
     json!({
         "type": "object",
-        "properties": {"cursor": {"type": "string", "description": format!("Optional pagination cursor returned by a previous {operation} call")}},
+        "properties": {
+            "paginated": {"type": "boolean", "description": "Set to true to request the first page instead of all items"},
+            "cursor": {"type": "string", "description": format!("Request the next page using nextCursor from a previous {operation} call")}
+        },
         "required": []
     })
 }
@@ -116,12 +119,11 @@ fn optional_cursor(params: &Value) -> Result<Option<&str>, ToolError> {
     let Some(raw) = params.get("cursor").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let trimmed = raw
+    let cursor = raw
         .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ToolError::InvalidParams("'cursor' must be a non-empty string".into()))?;
-    Ok(Some(trimmed))
+    Ok(Some(cursor))
 }
 
 fn optional_string_map(params: &Value) -> Result<Option<HashMap<String, String>>, ToolError> {
@@ -168,37 +170,48 @@ async fn execute_capability_op(
     }
 }
 
-async fn list_resources_value(client: &mut McpClient, params: &Value) -> Result<Value, ToolError> {
-    match optional_cursor(params)? {
-        Some(cursor) => {
-            list_page_with_cursor::<ResourceInfo>(client, "resources/list", "resources", cursor)
-                .await
-                .map_err(map_err)
+fn page_params(params: &Value) -> Result<Option<Value>, ToolError> {
+    let first = match params.get("paginated") {
+        None => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        _ => {
+            return Err(ToolError::InvalidParams(
+                "'paginated' must be a boolean".into(),
+            ))
         }
+    };
+    Ok(match optional_cursor(params)? {
+        Some(cursor) => Some(json!({"cursor": cursor})),
+        None => first.then(|| json!({})),
+    })
+}
+
+async fn list_resources_value(client: &mut McpClient, params: &Value) -> Result<Value, ToolError> {
+    match page_params(params)? {
+        Some(page) => list_page::<ResourceInfo>(client, "resources/list", "resources", page)
+            .await
+            .map_err(map_err),
         None => Ok(json!(client.list_resources().await.map_err(map_err)?)),
     }
 }
 
 async fn list_prompts_value(client: &mut McpClient, params: &Value) -> Result<Value, ToolError> {
-    match optional_cursor(params)? {
-        Some(cursor) => {
-            list_page_with_cursor::<PromptInfo>(client, "prompts/list", "prompts", cursor)
-                .await
-                .map_err(map_err)
-        }
+    match page_params(params)? {
+        Some(page) => list_page::<PromptInfo>(client, "prompts/list", "prompts", page)
+            .await
+            .map_err(map_err),
         None => Ok(json!(client.list_prompts().await.map_err(map_err)?)),
     }
 }
 
-async fn list_page_with_cursor<T: DeserializeOwned + Serialize>(
+async fn list_page<T: DeserializeOwned + Serialize>(
     client: &mut McpClient,
     method: &str,
     field: &str,
-    cursor: &str,
+    params: Value,
 ) -> Result<Value, McpError> {
     client.recover_modern_stdio().await?;
     let timeout = client.connect_timeout;
-    let params = json!({ "cursor": cursor });
     let mut page = if client.uses_modern_protocol() {
         client.send_modern_request(method, params, timeout).await?
     } else {
@@ -404,11 +417,13 @@ mod tests {
             None
         );
         assert_eq!(
-            optional_cursor(&json!({"cursor": " page-2 "})).expect("trimmed cursor"),
-            Some("page-2")
+            optional_cursor(&json!({"cursor": " page-2 "})).expect("opaque cursor"),
+            Some(" page-2 ")
         );
         assert!(optional_cursor(&json!({"cursor": "   "})).is_err());
         assert!(optional_cursor(&json!({"cursor": 123})).is_err());
+        assert!(page_params(&json!({"paginated": 1})).is_err());
+        assert_eq!(page_params(&json!({"paginated": false})).unwrap(), None);
         assert_eq!(optional_string_map(&json!({})).expect("absent args"), None);
         assert_eq!(
             optional_string_map(&json!({"arguments": null})).expect("null args"),
@@ -428,8 +443,34 @@ mod tests {
             let schema = op.schema("tool".into(), "srv");
             let props = schema.parameters.properties.expect("schema properties");
             assert_eq!(props["cursor"]["type"], "string");
+            assert_eq!(props["paginated"]["type"], "boolean");
             assert_eq!(schema.parameters.required, Some(vec![]));
         }
+    }
+
+    #[tokio::test]
+    async fn request_first_page_then_follow_opaque_cursor() {
+        let (mut client, sent) = stub_client(
+            vec![
+                rpc_ok(1, json!({"resources": [], "nextCursor": " next "})),
+                rpc_ok(2, json!({"resources": []})),
+                rpc_ok(3, json!({"prompts": []})),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let start = json!({"paginated": true});
+        let first = list_resources_value(&mut client, &start).await.unwrap();
+        let next = json!({"cursor": first["nextCursor"]});
+        let last = list_resources_value(&mut client, &next).await.unwrap();
+        assert_eq!(last, json!({"resources": []}));
+        let prompts = list_prompts_value(&mut client, &start).await.unwrap();
+        assert_eq!(prompts, json!({"prompts": []}));
+        let requests = sent.lock().unwrap().clone();
+        assert_eq!(requests[0]["params"], json!({}));
+        assert_eq!(requests[1]["params"]["cursor"], " next ");
+        assert_eq!(requests[2]["params"], json!({}));
+        client.disconnect().await.unwrap();
     }
 
     #[tokio::test]
@@ -454,7 +495,7 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        let res = list_resources_value(&mut client, &json!({"cursor": "page-2"}))
+        let res = list_resources_value(&mut client, &json!({"cursor": " page-2 "}))
             .await
             .expect("paged resources");
         assert_eq!(res["resources"][0]["uri"], "doc://p2");
@@ -466,7 +507,7 @@ mod tests {
         assert!(pr.get("nextCursor").is_none());
         let reqs = sent.lock().expect("lock sent log").clone();
         assert_eq!(reqs[0]["method"], "resources/list");
-        assert_eq!(reqs[0]["params"]["cursor"], "page-2");
+        assert_eq!(reqs[0]["params"]["cursor"], " page-2 ");
         assert_eq!(reqs[1]["method"], "prompts/list");
         assert_eq!(reqs[1]["params"]["cursor"], "p-cur");
         assert!(list_resources_value(&mut client, &json!({"cursor": "c3"}))
@@ -495,19 +536,27 @@ mod tests {
         )
         .await;
         modern.modern_http = true;
-        let page =
-            list_page_with_cursor::<ResourceInfo>(&mut modern, "resources/list", "resources", "m1")
-                .await
-                .expect("modern paged resources");
+        let page = list_page::<ResourceInfo>(
+            &mut modern,
+            "resources/list",
+            "resources",
+            json!({"cursor":"m1"}),
+        )
+        .await
+        .expect("modern paged resources");
         assert_eq!(page["resources"][0]["uri"], "doc://m");
         assert_eq!(page["nextCursor"], "m2");
 
         let (mut slow, _) = stub_client(vec![], Duration::from_millis(200)).await;
         slow.connect_timeout = Duration::from_millis(20);
-        let err =
-            list_page_with_cursor::<ResourceInfo>(&mut slow, "resources/list", "resources", "t1")
-                .await
-                .expect_err("slow page times out");
+        let err = list_page::<ResourceInfo>(
+            &mut slow,
+            "resources/list",
+            "resources",
+            json!({"cursor":"t1"}),
+        )
+        .await
+        .expect_err("slow page times out");
         assert!(matches!(err, McpError::ConnectionError(m) if m.contains("timed out")));
     }
 }

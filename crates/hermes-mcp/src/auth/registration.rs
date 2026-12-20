@@ -65,7 +65,7 @@ fn is_allowed_redirect_scheme(url: &Url, host: &str) -> bool {
 }
 
 /// RFC 7591 Dynamic Client Registration request payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicClientRegistrationRequest {
     /// Human-readable client display name.
     pub client_name: String,
@@ -80,6 +80,15 @@ pub struct DynamicClientRegistrationRequest {
     /// Optional space-delimited scope list requested at registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+}
+
+impl fmt::Debug for DynamicClientRegistrationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicClientRegistrationRequest")
+            .field("client_name", &self.client_name)
+            .field("grant_types", &self.grant_types)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DynamicClientRegistrationRequest {
@@ -289,7 +298,6 @@ impl fmt::Debug for DynamicClientRegistrationResponse {
             )
             .field("client_id_issued_at", &self.client_id_issued_at)
             .field("client_secret_expires_at", &self.client_secret_expires_at)
-            .field("redirect_uris", &self.redirect_uris)
             .field("grant_types", &self.grant_types)
             .field("response_types", &self.response_types)
             .field(
@@ -396,7 +404,12 @@ where
     tokio::time::timeout(remaining, client.post(url).json(request).send())
         .await
         .map_err(|_| McpError::Auth("Dynamic client registration timed out".to_string()))?
-        .map_err(|err| McpError::Auth(format!("Dynamic client registration failed: {err}")))
+        .map_err(|err| {
+            McpError::Auth(format!(
+                "Dynamic client registration failed: {}",
+                err.without_url()
+            ))
+        })
 }
 
 fn parse_and_validate_registration(

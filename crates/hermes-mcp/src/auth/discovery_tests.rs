@@ -28,7 +28,7 @@ fn http_reply(status: &str, body: &str) -> String {
 
 fn sample_as_metadata() -> AuthorizationServerMetadata {
     AuthorizationServerMetadata {
-        issuer: "https://auth.example.com/tenant/".to_string(),
+        issuer: "https://auth.example.com/tenant".to_string(),
         authorization_endpoint: Some("https://auth.example.com/authorize".to_string()),
         token_endpoint: "https://auth.example.com/token".to_string(),
         registration_endpoint: Some("https://auth.example.com/register".to_string()),
@@ -86,7 +86,7 @@ fn discovery_url_resolution_follows_rfc9728_and_rfc8414_and_blocks_ssrf() {
 #[test]
 fn protected_resource_metadata_blocks_origin_mismatch_and_ssrf_issuers() {
     let pr = ProtectedResourceMetadata {
-        resource: "https://MCP.EXAMPLE.COM:443/api".to_string(),
+        resource: "https://mcp.example.com/api".to_string(),
         authorization_servers: vec![
             "https://auth1.example.com".to_string(),
             "https://auth2.example.com/tenant".to_string(),
@@ -101,13 +101,19 @@ fn protected_resource_metadata_blocks_origin_mismatch_and_ssrf_issuers() {
         "https://auth1.example.com/"
     );
 
-    let wrong_res = ProtectedResourceMetadata {
-        resource: "https://other.example.com/api".to_string(),
-        ..pr.clone()
-    };
-    assert!(wrong_res
-        .validate_for_server("https://mcp.example.com/api")
-        .is_err());
+    for resource in [
+        "https://other.example.com/api",
+        "https://mcp.example.com/other",
+        "https://MCP.EXAMPLE.COM:443/api",
+    ] {
+        let wrong_res = ProtectedResourceMetadata {
+            resource: resource.into(),
+            ..pr.clone()
+        };
+        assert!(wrong_res
+            .validate_for_server("https://mcp.example.com/api")
+            .is_err());
+    }
 
     let empty_as = ProtectedResourceMetadata {
         authorization_servers: vec![],
@@ -147,7 +153,8 @@ fn authorization_server_metadata_blocks_mixup_weak_pkce_and_ssrf_endpoints() {
         .validate_for_issuer("https://auth.example.com/tenant", "https://mcp.example.com")
         .is_ok());
 
-    let bad_cases: [fn(&mut AuthorizationServerMetadata); 7] = [
+    let bad_cases: [fn(&mut AuthorizationServerMetadata); 8] = [
+        |m| m.issuer = "https://auth.example.com/tenant/".into(),
         |m| m.issuer = "https://evil.example.com/tenant".into(),
         |m| m.code_challenge_methods_supported = vec!["plain".into()],
         |m| m.code_challenge_methods_supported.clear(),
@@ -166,6 +173,34 @@ fn authorization_server_metadata_blocks_mixup_weak_pkce_and_ssrf_endpoints() {
             .validate_for_issuer("https://auth.example.com/tenant", "https://mcp.example.com")
             .is_err());
     }
+}
+
+#[test]
+fn discovery_debug_omits_endpoint_queries_and_state() {
+    let mut meta = sample_as_metadata();
+    meta.token_endpoint.push_str("?key=fixture-query");
+    let validated = meta
+        .validate_for_issuer(&meta.issuer, "https://mcp.example.com")
+        .unwrap();
+    let resource = ProtectedResourceMetadata {
+        resource: "https://mcp.example.com?key=fixture-query".into(),
+        authorization_servers: vec![meta.issuer.clone()],
+        scopes_supported: vec![],
+        bearer_methods_supported: vec![],
+    };
+    let pkce = PkcePair::generate();
+    let params = AuthorizationUrlParams {
+        server_url: &resource.resource,
+        authorization_endpoint: "https://auth.example.com/authorize?key=fixture-query",
+        client_id: "client",
+        redirect_uri: "https://app.example.com/callback",
+        pkce: &pkce,
+        state: "fixture-state",
+        scopes: &[],
+    };
+    let text = format!("{meta:?} {validated:?} {resource:?} {params:?}");
+    assert!(!text.contains("fixture-query"));
+    assert!(!text.contains("fixture-state"));
 }
 
 #[test]
@@ -209,7 +244,7 @@ fn build_authorization_url_handles_empty_scopes_and_blocks_collisions() {
     let pkce = PkcePair::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
         .expect("valid verifier");
     let no_scope = build_authorization_url(&AuthorizationUrlParams {
-        server_url: "https://mcp.example.com/api",
+        server_url: "https://mcp.example.com",
         authorization_endpoint: "https://auth.example.com/authorize",
         client_id: "client-1",
         redirect_uri: "https://app.example.com/callback",
@@ -219,6 +254,9 @@ fn build_authorization_url_handles_empty_scopes_and_blocks_collisions() {
     })
     .expect("build authorization URL without scopes");
     assert!(!no_scope.as_str().contains("scope="));
+    assert!(no_scope
+        .query_pairs()
+        .any(|(k, v)| k == "resource" && v == "https://mcp.example.com"));
 
     for (endpoint, state) in [
         ("http://evil.example/authorize", "ok"),

@@ -110,6 +110,16 @@ fn registration_request_validation_enforces_boundaries_and_oauth21_rules() {
 }
 
 #[test]
+fn registration_debug_omits_redirect_queries() {
+    let mut req = sample_request();
+    let mut resp = sample_response();
+    req.redirect_uris
+        .push("https://example.com/?key=fixture-query".into());
+    resp.redirect_uris.clone_from(&req.redirect_uris);
+    assert!(!format!("{req:?} {resp:?}").contains("fixture-query"));
+}
+
+#[test]
 fn registration_response_validation_redacts_secret_and_enforces_boundaries() {
     let req = sample_request();
     let resp = sample_response();

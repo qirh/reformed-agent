@@ -1,7 +1,7 @@
 //! Sealed, atomic, lock-coordinated CAS persistence for named HTTP MCP server configurations.
 //!
 //! Stores server definitions and origin-bound OAuth grants in `mcp-servers.json`
-//! with exclusive advisory locking (`mcp-servers.lock`), optimistic CAS revision
+//! with exclusive advisory locking (`mcp-servers.json.lock`), optimistic CAS revision
 //! checks, owner-only file permissions (`0o600` on Unix, owner-only DACL on
 //! Windows), symlink refusal, bounded reads, strict server-name and
 //! HTTPS/loopback URL validation, and secret redaction on display/debug/summary
@@ -198,7 +198,7 @@ impl HttpMcpServerStore {
         &self.path
     }
 
-    /// Returns the sibling advisory lockfile path (`mcp-servers.lock`).
+    /// Returns the sibling advisory lockfile path (`mcp-servers.json.lock`).
     #[must_use]
     pub fn lock_path(&self) -> PathBuf {
         lock_path_for(&self.path)
@@ -300,6 +300,7 @@ impl HttpMcpServerStore {
             oauth_grants: state.oauth_grants.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)?;
+        check_store_size(bytes.len() as u64)?;
         atomic_write_owner_only(&self.path, &bytes).map_err(map_config_err)
     }
 }
@@ -315,13 +316,18 @@ fn read_store_file_content(path: &Path) -> Result<Option<String>, McpError> {
             "MCP HTTP server store path must be a regular file".into(),
         ));
     }
-    if meta.len() > MAX_STORE_BYTES {
+    check_store_size(meta.len())?;
+    let read = read_regular_file_no_follow(path).map_err(map_config_err)?;
+    Ok(Some(read.content))
+}
+
+fn check_store_size(bytes: u64) -> Result<(), McpError> {
+    if bytes > MAX_STORE_BYTES {
         return Err(McpError::Config(format!(
             "MCP HTTP server store exceeds {MAX_STORE_BYTES} bytes"
         )));
     }
-    let read = read_regular_file_no_follow(path).map_err(map_config_err)?;
-    Ok(Some(read.content))
+    Ok(())
 }
 
 fn parse_and_validate_store_payload(content: &str) -> Result<StoreState, McpError> {

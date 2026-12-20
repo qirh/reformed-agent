@@ -27,6 +27,38 @@ async fn read_one_http_request(stream: &mut tokio::net::TcpStream) {
     let _ = stream.read(&mut buf).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn token_deadline_includes_waiting_for_an_inflight_request() {
+    let cfg = OAuthConfig::new("fixture", "fixture", "about:blank", "invalid");
+    let _held = cfg.token_cache.lock().await;
+    let result = tokio::time::timeout(OAUTH_TOTAL_TIMEOUT + Duration::from_secs(1), async {
+        tokio::join!(cfg.get_token(), cfg.get_token())
+    })
+    .await
+    .expect("both callers must time out even if the previous fetch holds the lock");
+    for error in [result.0, result.1] {
+        assert!(matches!(error, Err(McpError::Auth(m)) if m.contains("timed out")));
+    }
+}
+
+#[tokio::test]
+async fn token_endpoint_queries_stay_out_of_debug_and_transport_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/token?key=fixture-query",
+        listener.local_addr().unwrap()
+    );
+    let cfg = OAuthConfig::new("fixture", "fixture", &url, &url);
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_one_http_request(&mut stream).await;
+    });
+    let error = cfg.get_token().await.expect_err("closed connection");
+    task.await.unwrap();
+    assert!(!error.to_string().contains("fixture-query"));
+    assert!(!format!("{cfg:?}").contains("fixture-query"));
+}
+
 async fn run_cached_fetch(
     cfg: &OAuthConfig,
     fetches: &Arc<AtomicUsize>,
@@ -266,8 +298,10 @@ async fn oauth_token_validation_rejects_control_chars_whitespace_and_oversized_t
         r#"{"access_token":"tok\r\nX-Injected: 1"}"#,
         r#"{"access_token":"tok with space"}"#,
     ] {
-        let err = parse_token_response(raw.as_bytes()).expect_err("reject invalid access_token");
-        assert!(matches!(&err, McpError::Auth(m) if m.contains("invalid access_token")));
+        assert!(matches!(
+            parse_token_response(raw.as_bytes()),
+            Err(McpError::Auth(m)) if m.contains("invalid access_token")
+        ));
     }
 
     let cfg = OAuthConfig::new(

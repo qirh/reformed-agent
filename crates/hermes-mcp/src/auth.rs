@@ -25,7 +25,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::time::Instant;
 use tracing::debug;
-use tracing::info;
 
 use crate::http_security::build_pinned_resource_client_builder;
 use crate::http_security::is_loopback_host;
@@ -178,8 +177,6 @@ impl fmt::Debug for OAuthConfig {
         f.debug_struct("OAuthConfig")
             .field("client_id", &self.client_id)
             .field("client_secret", &REDACTED_SECRET)
-            .field("auth_url", &self.auth_url)
-            .field("token_url", &self.token_url)
             .field("scopes", &self.scopes)
             .field("audience", &self.audience)
             .finish()
@@ -274,7 +271,6 @@ impl OAuthConfig {
         max_bytes: usize,
     ) -> Result<OAuthTokenResponse, McpError> {
         let url = validate_configured_http_url(&self.token_url, "OAuth token endpoint")?;
-        info!("Fetching OAuth2 access token from {}", url);
         let params = self.build_token_form_params();
         let deadline = Instant::now() + total_timeout;
         let mut response = send_token_request(client, url, &params, deadline).await?;
@@ -327,16 +323,18 @@ where
 impl McpAuthProvider for OAuthConfig {
     async fn get_token(&self) -> Result<String, McpError> {
         debug!("Getting OAuth token via client credentials flow");
-        self.get_token_with(Instant::now, DEFAULT_TOKEN_EXPIRY_SKEW, || async {
-            let deadline = Instant::now() + OAUTH_TOTAL_TIMEOUT;
+        let deadline = Instant::now() + OAUTH_TOTAL_TIMEOUT;
+        let token = self.get_token_with(Instant::now, DEFAULT_TOKEN_EXPIRY_SKEW, || async {
             let (_url, client) =
                 prepare_oauth_token_client_with(&self.token_url, deadline, system_lookup_host)
                     .await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             self.fetch_token_response_with_limits(&client, remaining, OAUTH_TOKEN_MAX_BYTES)
                 .await
-        })
-        .await
+        });
+        tokio::time::timeout_at(deadline, token)
+            .await
+            .map_err(|_| McpError::Auth("Token request timed out".into()))?
     }
 
     fn provider_type(&self) -> &str {
@@ -512,6 +510,11 @@ mod tests {
                 "200 OK",
                 r#"{"expires_in":3600}"#,
                 "Failed to parse token response",
+            ),
+            (
+                "200 OK",
+                r#"{"access_token":"fixture-access","token_type":"DPoP"}"#,
+                "Unsupported OAuth token_type",
             ),
         ] {
             let (result, form) = exchange_with_fixture(status, body, |config| config).await;
