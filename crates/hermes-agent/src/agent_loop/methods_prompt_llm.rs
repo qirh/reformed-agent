@@ -1256,11 +1256,15 @@ impl AgentLoop {
                     last_usage = Some(usage.clone());
                 }
                 if let Some(ref fr) = chunk.finish_reason {
-                    finish_reason = Some(fr.clone());
-                    if let Some(model) = chunk
-                        .delta
-                        .as_ref()
-                        .and_then(|delta| delta.extra.as_ref())
+                    let extra = chunk.delta.as_ref().and_then(|delta| delta.extra.as_ref());
+                    finish_reason = Some(if fr == "length"
+                        && extra.is_some_and(|value| value["truncated_tool_call"] == true)
+                    {
+                        "truncated_tool_call".to_string()
+                    } else {
+                        fr.clone()
+                    });
+                    if let Some(model) = extra
                         .and_then(|extra| extra.get("response_model"))
                         .and_then(serde_json::Value::as_str)
                     {

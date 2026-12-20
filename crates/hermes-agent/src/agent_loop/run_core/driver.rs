@@ -58,6 +58,12 @@ impl AgentLoop {
         response: LlmResponse,
         turn_governor_runtime: GovernorRuntimeState,
     ) -> Option<Result<AgentResult, AgentError>> {
+        // A rejected batch has exhausted its fresh requests. Never reinterpret
+        // partial text as a tool call or report a successful answer.
+        if self.discarded_batch_limit(&response).is_some() {
+            self.memory_on_session_end(state.ctx.get_messages());
+            return Some(Ok(self.stopped_result(state)));
+        }
         let history_includes_tool = state
             .ctx
             .get_messages()

@@ -442,16 +442,16 @@ impl CodexProvider {
             .to_string();
         let raw_status = json.get("status").and_then(Value::as_str);
         let incomplete_reason = codex_guard::extract_incomplete_reason(json);
-        if codex_guard::response_status_is_cut_off(raw_status) || items.has_incomplete_tool {
+        if codex_guard::response_status_is_cut_off(raw_status) || items.tool_error.is_some() {
             items.tool_calls.clear();
         }
-        let stop_reason = if items.has_incomplete_tool
-            && raw_status.is_none_or(|s| s.eq_ignore_ascii_case("completed"))
-        {
-            Some("incomplete".to_string())
-        } else {
-            raw_status.map(|s| codex_guard::map_responses_status(s, incomplete_reason))
-        };
+        let stop_reason = items
+            .tool_error
+            .filter(|_| raw_status.is_none_or(|s| s.eq_ignore_ascii_case("completed")))
+            .map(str::to_owned)
+            .or_else(|| {
+                raw_status.map(|s| codex_guard::map_responses_status(s, incomplete_reason))
+            });
         let reasoning_content = codex_guard::reasoning_summary(json);
         let message = Message {
             role: MessageRole::Assistant,
@@ -561,6 +561,7 @@ impl CodexProvider {
         let mut completed_response: Option<Value> = None;
         let mut incomplete_response: Option<Value> = None;
         let mut saw_completed = false;
+        let mut tool_buffer = codex_guard::StreamToolCallBuffer::default();
 
         while let Some(event_block) = events.next().await {
             let event_block = event_block?;
@@ -584,16 +585,40 @@ impl CodexProvider {
                 "response.failed" => {
                     return Err(AgentError::LlmApi(format!("response failed: {json}")));
                 }
-                _ => {}
+                _ => tool_buffer.observe(&event_type, &json),
             }
         }
-        Ok(Self::finalize_collected_stream(
+        let terminal = incomplete_response.as_ref().or(completed_response.as_ref());
+        let saw_calls = tool_buffer.has_calls(terminal);
+        let conflict = tool_buffer.conflicts(terminal);
+        if saw_completed && incomplete_response.is_none() && saw_calls && !conflict {
+            let response = completed_response.get_or_insert_with(|| serde_json::json!({}));
+            if !response["output"].is_array() {
+                if !response.is_object() {
+                    return Err(AgentError::LlmApi("Invalid completed response".into()));
+                }
+                response["output"] = tool_buffer.into_output();
+            }
+        }
+        let mut result = Self::finalize_collected_stream(
             completed_response,
             incomplete_response,
             content_text,
             effective_model,
             saw_completed,
-        ))
+        );
+        if saw_calls && result.finish_reason.as_deref() == Some("length") {
+            result.finish_reason = Some("truncated_tool_call".into());
+        } else if conflict
+            && matches!(
+                result.finish_reason.as_deref(),
+                Some("stop" | "invalid_tool_arguments")
+            )
+        {
+            result.message.tool_calls = None;
+            result.finish_reason = Some("incomplete".into());
+        }
+        Ok(result)
     }
 }
 
@@ -769,17 +794,9 @@ impl LlmProvider for CodexProvider {
                             });
                         }
                     }
-                    "response.output_item.added" | "response.output_item.done" => {
-                        tool_buffer.push_output_item(&json);
-                    }
-                    "response.function_call_arguments.delta" => {
-                        tool_buffer.push_arguments_delta(&json);
-                    }
-                    "response.function_call_arguments.done" => {
-                        tool_buffer.finish_arguments(&json);
-                    }
                     "response.completed" => {
                         let resp_obj = json.get("response");
+                        let saw_calls = tool_buffer.has_calls(resp_obj);
                         let (validated_calls, finish_reason) =
                             tool_buffer.finalize_completed(resp_obj);
                         if !validated_calls.is_empty() {
@@ -793,7 +810,7 @@ impl LlmProvider for CodexProvider {
                                 usage: None,
                             });
                         }
-                        yield Ok(responses_terminal(resp_obj, finish_reason));
+                        yield Ok(responses_terminal(resp_obj, finish_reason, saw_calls));
                         return;
                     }
                     "response.incomplete" => {
@@ -801,14 +818,14 @@ impl LlmProvider for CodexProvider {
                         let reason = resp_obj
                             .and_then(codex_guard::extract_incomplete_reason);
                         let mapped = codex_guard::map_responses_status("incomplete", reason);
-                        yield Ok(responses_terminal(resp_obj, mapped));
+                        yield Ok(responses_terminal(resp_obj, mapped, tool_buffer.has_calls(resp_obj)));
                         return;
                     }
                     "response.failed" => {
                         yield Err(AgentError::LlmApi(format!("response failed: {json}")));
                         return;
                     }
-                    _ => {}
+                    _ => tool_buffer.observe(&event_type, &json),
                 }
             }
             yield Ok(StreamChunk {
@@ -821,9 +838,12 @@ impl LlmProvider for CodexProvider {
     }
 }
 
-fn responses_terminal(response: Option<&Value>, reason: String) -> StreamChunk {
+fn responses_terminal(response: Option<&Value>, reason: String, saw_calls: bool) -> StreamChunk {
     let response = response.unwrap_or(&Value::Null);
     let mut extra = serde_json::Map::new();
+    if saw_calls && reason == "length" {
+        extra.insert("truncated_tool_call".into(), true.into());
+    }
     if let Some(model) = response
         .get("model")
         .and_then(Value::as_str)

@@ -152,6 +152,149 @@ async fn streaming_truncation_and_incomplete_completed_never_execute_tools() {
     assert!(ok_res.finished_naturally);
 }
 
+async fn check_rejected_batch(first: String, recover: bool, stream: bool) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/retry/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(first, "text/event-stream"))
+        .up_to_n_times(if recover { 1 } else { 2 })
+        .mount(&server)
+        .await;
+    mount_sse(
+        &server,
+        "/retry",
+        "event: response.output_text.delta\ndata: {\"delta\":\"recovered\"}\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n".into(),
+    )
+    .await;
+    let provider = CodexProvider::openai_pro("fixture", "test")
+        .with_base_url(format!("{}/retry", server.uri()));
+    let config = AgentConfig {
+        max_turns: 4,
+        truncated_tool_call_max_retries: 1,
+        invalid_tool_json_max_retries: 1,
+        skip_memory: true,
+        skip_context_files: true,
+        ..Default::default()
+    };
+    let agent = AgentLoop::new(config, Arc::new(ToolRegistry::new()), Arc::new(provider));
+    let input = vec![Message::user("test")];
+    let result = if stream {
+        agent.run_stream(input, None, Some(Box::new(|_| {}))).await
+    } else {
+        agent.run(input, None).await
+    }
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(result.finished_naturally, recover);
+    assert!(result
+        .messages
+        .iter()
+        .all(|m| m.tool_calls.is_none() && m.role != MessageRole::Tool));
+    if recover {
+        assert_eq!(
+            result.messages.last().unwrap().content.as_deref(),
+            Some("recovered")
+        );
+    }
+}
+
+#[tokio::test]
+async fn retries_discarded_tool_calls_at_the_output_limit() {
+    let limit = json!({"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}});
+    for event in ["response.incomplete", "response.completed"] {
+        let first = format!("{STREAM_TOOL_PREFIX}event: {event}\ndata: {limit}\n\n");
+        for stream in [false, true] {
+            check_rejected_batch(first.clone(), true, stream).await;
+            check_rejected_batch(first.clone(), false, stream).await;
+        }
+    }
+    let mut terminal = limit;
+    terminal["response"]["output"] = json!([{"type":"function_call","status":"in_progress"}]);
+    for stream in [false, true] {
+        check_rejected_batch(
+            format!("event: response.incomplete\ndata: {terminal}\n\n"),
+            true,
+            stream,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn collected_stream_rejects_a_changed_terminal_identity() {
+    let server = MockServer::start().await;
+    let batch = json!({"response":{"status":"completed","output":[
+        {"type":"function_call","id":"fc_1","call_id":"c1","name":"other","arguments":"{}"}
+    ]}});
+    mount_sse(
+        &server,
+        "/conflict",
+        format!("{STREAM_TOOL_PREFIX}event: response.completed\ndata: {batch}\n\n"),
+    )
+    .await;
+    let provider = CodexProvider::openai_pro("fixture", "test")
+        .with_base_url(format!("{}/conflict", server.uri()));
+    let result = provider
+        .chat_completion(&[Message::user("test")], &[], None, None, None, None)
+        .await
+        .unwrap();
+    assert!(result.message.tool_calls.is_none());
+    assert_eq!(result.finish_reason.as_deref(), Some("incomplete"));
+}
+
+#[tokio::test]
+async fn retries_buffered_malformed_arguments_without_terminal_output() {
+    let item = json!({"item":{"type":"function_call","id":"fc","name":"echo","call_id":"c","status":"completed","arguments":"{bad}"}});
+    let first = format!("event: response.output_text.delta\ndata: {{\"delta\":\"partial\"}}\n\nevent: response.output_item.done\ndata: {item}\n\nevent: response.completed\ndata: {{\"response\":{{\"status\":\"completed\"}}}}\n\n");
+    for stream in [false, true] {
+        check_rejected_batch(first.clone(), true, stream).await;
+    }
+}
+
+#[tokio::test]
+async fn retries_malformed_completed_arguments_without_dispatching_siblings() {
+    let batch = json!({"response":{"status":"completed","output":[
+        {"type":"function_call","call_id":"a","name":"run_cmd","arguments":"{}"},
+        {"type":"function_call","call_id":"b","name":"run_cmd","status":"completed","arguments":"{\"x\":1,}"}
+    ]}});
+    for stream in [false, true] {
+        let first = format!("event: response.output_text.delta\ndata: {{\"delta\":\"partial\"}}\n\nevent: response.completed\ndata: {batch}\n\n");
+        check_rejected_batch(first.clone(), true, stream).await;
+        check_rejected_batch(first, false, stream).await;
+    }
+}
+
+#[test]
+fn invalid_arguments_reject_the_whole_batch_for_a_fresh_request() {
+    for arguments in [
+        Some(json!("[]")),
+        Some(json!("{bad}")),
+        Some(json!("{\"x\":1,}")),
+        Some(Value::Null),
+        Some(json!(42)),
+        Some(json!({})),
+        None,
+    ] {
+        let mut response = json!({"status":"completed","output":[
+            {"type":"function_call","call_id":"a","name":"echo","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"echo","status":"completed"}
+        ]});
+        if let Some(arguments) = arguments {
+            response["output"][1]["arguments"] = arguments;
+        }
+        let parsed = CodexProvider::parse_response(&response).unwrap();
+        assert_eq!(
+            parsed.finish_reason.as_deref(),
+            Some("invalid_tool_arguments")
+        );
+        assert!(parsed.message.tool_calls.is_none());
+        let (calls, reason) =
+            codex_guard::StreamToolCallBuffer::default().finalize_completed(Some(&response));
+        assert!(calls.is_empty());
+        assert_eq!(reason, "invalid_tool_arguments");
+    }
+}
+
 #[test]
 fn malformed_call_rejects_the_whole_batch() {
     let valid = json!({"type":"function_call", "call_id":"good", "name":"echo", "arguments":"{}"});
@@ -160,8 +303,6 @@ fn malformed_call_rejects_the_whole_batch() {
         json!({"type":"function_call", "name":"echo", "arguments":"{}"}),
         json!({"type":"function_call", "call_id":"  ", "name":"echo", "arguments":"{}"}),
         json!({"type":"function_call", "call_id":"b", "arguments":"{}"}),
-        json!({"type":"function_call", "call_id":"b", "name":"echo", "arguments":"[]"}),
-        json!({"type":"function_call", "call_id":"b", "name":"echo", "status":"completed", "arguments":"{bad}"}),
         json!({"type":"function_call", "call_id":"b", "name":"echo", "arguments":"{}", "status":"failed"}),
     ] {
         let response = json!({
@@ -291,7 +432,7 @@ fn collected_stream_keeps_reasoning_and_fails_closed_on_conflicting_terminals() 
     );
     assert_eq!(summary.message.reasoning_content.as_deref(), Some("Check"));
     assert_eq!(summary.finish_reason.as_deref(), Some("stop"));
-    let live = responses_terminal(Some(&completed), "stop".into());
+    let live = responses_terminal(Some(&completed), "stop".into(), false);
     let extra = live.delta.unwrap().extra.unwrap();
     assert_eq!(extra["thinking"], "Check");
     assert!(extra.get("response_model").is_none());

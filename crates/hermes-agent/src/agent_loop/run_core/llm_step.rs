@@ -246,6 +246,14 @@ impl AgentLoop {
         }
     }
 
+    fn discarded_batch_limit(&self, response: &LlmResponse) -> Option<u32> {
+        match response.finish_reason.as_deref()? {
+            "truncated_tool_call" => Some(self.config.truncated_tool_call_max_retries),
+            "invalid_tool_arguments" => Some(self.config.invalid_tool_json_max_retries),
+            _ => None,
+        }
+    }
+
     fn should_retry_semantic_response(
         &self,
         state: &mut RunLoopState,
@@ -265,8 +273,18 @@ impl AgentLoop {
             .max_cost_usd
             .is_some_and(|limit| spent_usd >= limit)
             || has_tools
-            || Self::assistant_visible_text(&r.message)
         {
+            return false;
+        }
+        if let Some(limit) = self.discarded_batch_limit(r) {
+            if state.truncated_tool_call_retries >= limit {
+                return false;
+            }
+            state.truncated_tool_call_retries += 1;
+            self.emit_status("lifecycle", "Discarded tool batch, requesting a fresh response.");
+            return true;
+        }
+        if Self::assistant_visible_text(&r.message) {
             return false;
         }
         let has_reasoning = Self::assistant_has_reasoning(&r.message);

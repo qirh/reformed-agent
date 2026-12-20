@@ -198,7 +198,10 @@ fn parse_response_extracts_reasoning_summary_text() {
     .expect("edge parses");
     assert!(edge.message.reasoning_content.is_none());
     assert!(edge.message.tool_calls.is_none());
-    assert_eq!(edge.finish_reason.as_deref(), Some("incomplete"));
+    assert_eq!(
+        edge.finish_reason.as_deref(),
+        Some("invalid_tool_arguments")
+    );
 }
 
 #[tokio::test]

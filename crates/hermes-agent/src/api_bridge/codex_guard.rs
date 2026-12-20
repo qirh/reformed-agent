@@ -64,11 +64,11 @@ fn completed_call(item: &Value) -> Option<hermes_core::ToolCall> {
     }
     let id = item.get("call_id")?.as_str()?;
     let name = item.get("name")?.as_str()?;
-    let arguments = item.get("arguments")?.as_str()?;
+    // Missing or non-string arguments fail the same object check as malformed JSON.
+    let arguments = item["arguments"].as_str().unwrap_or_default();
     if id.trim().is_empty() || name.trim().is_empty() {
         return None;
     }
-    serde_json::from_str::<Value>(arguments).ok()?.as_object()?;
     Some(hermes_core::ToolCall {
         id: id.into(),
         function: hermes_core::FunctionCall {
@@ -110,7 +110,7 @@ pub(super) fn reasoning_summary(response: &Value) -> Option<String> {
 pub(super) struct ParsedOutputItems {
     pub content_text: String,
     pub tool_calls: Vec<hermes_core::ToolCall>,
-    pub has_incomplete_tool: bool,
+    pub tool_error: Option<&'static str>,
 }
 
 /// Parses `output` items from a Responses API body, flagging incomplete tool calls.
@@ -118,7 +118,7 @@ pub(super) fn parse_output_items(json: &Value) -> ParsedOutputItems {
     let mut out = ParsedOutputItems {
         content_text: String::new(),
         tool_calls: Vec::new(),
-        has_incomplete_tool: false,
+        tool_error: None,
     };
     let Some(output) = json.get("output").and_then(Value::as_array) else {
         return out;
@@ -136,9 +136,17 @@ pub(super) fn parse_output_items(json: &Value) -> ParsedOutputItems {
                             .and_then(Value::as_str)
                             .is_none_or(|id| item_ids.insert(id)) =>
                 {
-                    out.tool_calls.push(call);
+                    if matches!(
+                        serde_json::from_str::<Value>(&call.function.arguments),
+                        Ok(Value::Object(_))
+                    ) {
+                        out.tool_calls.push(call);
+                    } else {
+                        // Request a fresh batch. Never substitute an empty object or run siblings.
+                        out.tool_error.get_or_insert("invalid_tool_arguments");
+                    }
                 }
-                _ => out.has_incomplete_tool = true,
+                _ => out.tool_error = Some("incomplete"),
             },
             _ => {}
         }
@@ -225,6 +233,37 @@ pub(super) struct StreamToolCallBuffer {
 }
 
 impl StreamToolCallBuffer {
+    pub(super) fn observe(&mut self, event: &str, json: &Value) {
+        match event {
+            "response.output_item.added" | "response.output_item.done" => {
+                self.push_output_item(json)
+            }
+            "response.function_call_arguments.delta" => self.push_arguments_delta(json),
+            "response.function_call_arguments.done" => self.finish_arguments(json),
+            _ => {}
+        }
+    }
+
+    pub(super) fn conflicts(&self, response: Option<&Value>) -> bool {
+        self.identity_conflict
+            || response
+                .and_then(|r| r.get("output"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    self.calls
+                        .iter()
+                        .any(|call| call.conflicts_with_output(items))
+                })
+    }
+
+    pub(super) fn has_calls(&self, response: Option<&Value>) -> bool {
+        !self.calls.is_empty()
+            || response
+                .and_then(|r| r.get("output"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "function_call"))
+    }
+
     fn slot_mut(&mut self, event: &Value, item: Option<&Value>) -> &mut BufferedCall {
         let (source, id_field) = item.map_or((event, "item_id"), |item| (item, "id"));
         let key = source.get(id_field).and_then(Value::as_str);
@@ -300,10 +339,7 @@ impl StreamToolCallBuffer {
         &mut self,
         response: Option<&Value>,
     ) -> (Vec<hermes_core::ToolCallDelta>, String) {
-        let Self {
-            calls: buffered,
-            identity_conflict,
-        } = std::mem::take(self);
+        let buffered = std::mem::take(self);
         if let Some(resp) = response {
             let raw_status = resp.get("status").and_then(Value::as_str);
             if let Some(status) = raw_status.filter(|s| response_status_is_cut_off(Some(s))) {
@@ -313,21 +349,20 @@ impl StreamToolCallBuffer {
                 );
             }
         }
-        if identity_conflict {
+        if buffered.conflicts(response) {
             return (Vec::new(), "incomplete".to_string());
         }
         if let Some(resp) = response {
-            if let Some(output) = resp.get("output").and_then(Value::as_array) {
-                if buffered
-                    .iter()
-                    .any(|call| call.conflicts_with_output(output))
-                {
-                    return (Vec::new(), "incomplete".to_string());
-                }
+            if resp["output"].is_array() {
                 return finalize_from_output(resp, resp.get("status").and_then(Value::as_str));
             }
         }
-        let output: Vec<_> = buffered
+        finalize_from_output(&serde_json::json!({"output": buffered.into_output()}), None)
+    }
+
+    pub(super) fn into_output(self) -> Value {
+        let output = self
+            .calls
             .into_iter()
             .map(|call| {
                 let mut item = serde_json::json!({
@@ -343,7 +378,7 @@ impl StreamToolCallBuffer {
                 item
             })
             .collect();
-        finalize_from_output(&serde_json::json!({"output": output}), None)
+        Value::Array(output)
     }
 }
 
@@ -352,8 +387,8 @@ fn finalize_from_output(
     raw_status: Option<&str>,
 ) -> (Vec<hermes_core::ToolCallDelta>, String) {
     let items = parse_output_items(resp);
-    if items.has_incomplete_tool {
-        return (Vec::new(), "incomplete".to_string());
+    if let Some(reason) = items.tool_error {
+        return (Vec::new(), reason.to_string());
     }
     let finish = raw_status
         .map(|s| map_responses_status(s, extract_incomplete_reason(resp)))
