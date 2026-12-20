@@ -52,6 +52,8 @@ mod tests {
         std::fs::create_dir_all(&session_dir).expect("mkdir");
         let valid = session_dir.join("lid-mapping-1001.json");
         std::fs::write(&valid, "\"15550001001\"").expect("write valid");
+        let padded = format!("\"15550004004\"{}", " ".repeat(2 * 1024));
+        std::fs::write(session_dir.join("lid-mapping-4004.json"), padded).expect("write padded");
         let oversized = format!("\"{}\"", "9".repeat(5 * 1024));
         std::fs::write(session_dir.join("lid-mapping-2002.json"), oversized)
             .expect("write oversized");
@@ -62,7 +64,7 @@ mod tests {
             std::os::unix::fs::symlink(&target, session_dir.join("lid-mapping-3003.json"))
                 .expect("symlink");
         }
-        assert_eq!(dm.load_whatsapp_lid_mappings_from_home(tmp.path()), 1);
+        assert_eq!(dm.load_whatsapp_lid_mappings_from_home(tmp.path()), 2);
         assert!(super::read_lid_mapping_file_bounded(&session_dir, 4096).is_none());
     }
 

@@ -58,7 +58,7 @@ pub(super) async fn read_matrix_upload_bounded(
 
 #[cfg(test)]
 mod tests {
-    use super::read_matrix_upload_bounded;
+    use super::{read_matrix_upload_bounded, MAX_MATRIX_UPLOAD_BYTES};
 
     #[tokio::test]
     async fn read_matrix_upload_bounded_enforces_size_and_file_type() {
@@ -71,6 +71,15 @@ mod tests {
             .await
             .expect("file of exactly the limit");
         assert_eq!(exact, b"hello");
+
+        let large_path = dir.path().join("large.bin");
+        tokio::fs::write(&large_path, vec![0u8; 2_000_000])
+            .await
+            .expect("write");
+        let large = read_matrix_upload_bounded(&large_path, MAX_MATRIX_UPLOAD_BYTES)
+            .await
+            .expect("file well under the upload limit");
+        assert_eq!(large.len(), 2_000_000);
 
         let big_path = dir.path().join("big.bin");
         tokio::fs::write(&big_path, vec![0u8; 32])

@@ -419,6 +419,21 @@ mod mention_cache_tests {
     }
 
     #[test]
+    fn mention_pattern_cache_evicts_only_when_full() {
+        let mut cache = MentionPatternCache::new();
+        let keys: Vec<Vec<String>> = (0..=SLACK_MENTION_CACHE_MAX_ENTRIES)
+            .map(|idx| vec![format!("hermes_bound_{idx}")])
+            .collect();
+        for (idx, key) in keys.iter().enumerate() {
+            cache.insert(key.clone(), Arc::new(Vec::new()));
+            let expected = (idx + 1).min(SLACK_MENTION_CACHE_MAX_ENTRIES);
+            assert_eq!(cache.map.len(), expected, "after {} inserts", idx + 1);
+        }
+        assert!(cache.get(&keys[0]).is_none());
+        assert!(cache.get(&keys[1]).is_some());
+    }
+
+    #[test]
     fn mention_pattern_compiler_enforces_regex_size_limit() {
         let oversized = vec!["a{1000}{1000}".to_string()];
         let compiled = compile_slack_mention_patterns(&oversized);

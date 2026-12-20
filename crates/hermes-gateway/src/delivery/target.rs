@@ -227,3 +227,21 @@ pub fn parse_target_with_origin(
 ) -> DeliveryTarget {
     DeliveryTarget::parse_with_origin(target_str, origin)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_platform_targets_are_local() {
+        for (target, local, label) in [
+            ("local", true, "local"),
+            ("local:123", true, "local"),
+            ("telegram:123", false, "telegram:123"),
+        ] {
+            let parsed = DeliveryTarget::parse(target);
+            assert_eq!(parsed.is_local(), local, "{target}");
+            assert_eq!(parsed.target_label(), label, "{target}");
+        }
+    }
+}

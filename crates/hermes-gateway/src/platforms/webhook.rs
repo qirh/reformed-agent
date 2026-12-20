@@ -518,7 +518,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
-    const TEST_NOW: i64 = 1_760_000_000;
+    pub(super) const TEST_NOW: i64 = 1_760_000_000;
 
     fn test_clock() -> WebhookClock {
         Arc::new(|| Some(TEST_NOW))
@@ -532,13 +532,13 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     }
 
-    fn sign_v2(secret: &str, ts: i64, body: &[u8]) -> String {
+    pub(super) fn sign_v2(secret: &str, ts: i64, body: &[u8]) -> String {
         let mut msg = format!("{ts}.").into_bytes();
         msg.extend_from_slice(body);
         sign(secret, &msg)
     }
 
-    fn make_adapter(mut config: WebhookConfig) -> (tempfile::TempDir, WebhookAdapter) {
+    pub(super) fn make_adapter(mut config: WebhookConfig) -> (tempfile::TempDir, WebhookAdapter) {
         let dir = tempfile::tempdir().unwrap();
         config.replay_store_path = Some(dir.path().join("replay.sqlite3"));
         (dir, WebhookAdapter::new(config).with_clock(test_clock()))
@@ -719,7 +719,7 @@ mod tests {
         );
     }
 
-    fn config_with_route_secret(host: &str, route_secret: &str) -> WebhookConfig {
+    pub(super) fn config_with_route_secret(host: &str, route_secret: &str) -> WebhookConfig {
         let mut routes = BTreeMap::new();
         routes.insert(
             "open".into(),
@@ -996,7 +996,7 @@ mod tests {
     }
 
     /// What `handle_webhook_request` replies to a raw `request`.
-    async fn request_reply(adapter: &WebhookAdapter, request: &str) -> String {
+    pub(super) async fn request_reply(adapter: &WebhookAdapter, request: &str) -> String {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())

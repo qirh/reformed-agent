@@ -503,3 +503,6 @@ async fn handle_simple_payload(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

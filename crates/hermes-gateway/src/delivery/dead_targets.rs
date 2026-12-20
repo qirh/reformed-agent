@@ -183,3 +183,56 @@ pub(super) fn dead_target_reason_from_error(error: &GatewayError) -> Option<Stri
     let kind = error.send_error_kind();
     DeadTargetRegistry::is_dead_error_kind(kind).then(|| format!("{kind}: {rendered}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_keys_targets_by_platform_and_chat() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = DeadTargetRegistry::with_path(tmp.path().join(DEAD_TARGETS_FILE));
+        assert!(registry.is_empty());
+        assert!(registry.mark_dead("Telegram", " 1 ", "forbidden"));
+        assert!(registry.mark_dead("telegram", "2", "forbidden"));
+        assert_eq!(registry.len(), 2);
+        assert!(!registry.is_empty());
+        assert!(registry.is_dead("telegram", "1"));
+        assert!(!registry.is_dead("telegram", "3"));
+        assert!(!registry.is_dead("discord", "1"));
+    }
+
+    #[test]
+    fn registry_loads_a_file_well_under_the_byte_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(DEAD_TARGETS_FILE);
+        let entry = DeadTargetEntry {
+            platform: "telegram".into(),
+            chat_id: "42".into(),
+            reason: "forbidden".into(),
+            marked_at_unix: 0,
+        };
+        let entries = HashMap::from([(dead_target_key("telegram", "42"), entry)]);
+        let mut text = serde_json::to_string(&entries).expect("serialise");
+        text.push_str(&" ".repeat(64 * 1024));
+        std::fs::write(&path, text).expect("write");
+        assert!(DeadTargetRegistry::with_path(&path).is_dead("telegram", "42"));
+    }
+
+    #[test]
+    fn each_thread_or_message_not_found_phrase_is_recognised() {
+        for phrase in [
+            "Thread not found",
+            "TOPIC_DELETED",
+            "message to reply not found",
+            "Message to edit not found",
+            "MESSAGE_ID_INVALID",
+        ] {
+            let text = format!("Bad Request: {phrase}");
+            assert!(is_thread_or_message_not_found(&text), "{phrase}");
+        }
+        assert!(!is_thread_or_message_not_found(
+            "Bad Request: chat not found"
+        ));
+    }
+}

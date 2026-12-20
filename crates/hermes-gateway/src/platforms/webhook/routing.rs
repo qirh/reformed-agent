@@ -291,13 +291,12 @@ pub(super) fn delivery_id(headers: &ParsedHeaders, route: &WebhookRouteConfig) -
     None
 }
 
-pub(super) fn prune_seen(seen: &mut HashMap<String, Instant>) {
-    let now = Instant::now();
+pub(super) fn prune_seen(seen: &mut HashMap<String, Instant>, now: Instant) {
     seen.retain(|_, at| now.duration_since(*at) <= DELIVERY_TTL);
 }
 
 pub(super) fn record_delivery_seen(seen: &mut HashMap<String, Instant>, key: String) -> bool {
-    prune_seen(seen);
+    prune_seen(seen, Instant::now());
     if seen.contains_key(&key) {
         return false;
     }
@@ -475,4 +474,19 @@ pub(super) fn reason_phrase(status: u16) -> &'static str {
         .iter()
         .find_map(|(code, phrase)| (*code == status).then_some(*phrase))
         .unwrap_or("OK")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_seen_keeps_deliveries_for_one_hour() {
+        let start = Instant::now();
+        for (age_secs, kept) in [(0, true), (600, true), (3_600, true), (3_601, false)] {
+            let mut seen = HashMap::from([("delivery".to_string(), start)]);
+            prune_seen(&mut seen, start + Duration::from_secs(age_secs));
+            assert_eq!(seen.contains_key("delivery"), kept, "age {age_secs}s");
+        }
+    }
 }
