@@ -35,11 +35,12 @@ use frame_reader::BoundedFrameReader;
 use frame_reader::FrameReadOutcome;
 use frame_reader::MAX_ACP_LINE_BYTES;
 
+/// Requests whose session updates are written before their response: a load
+/// or resume replays the history first, and no update for a closed session
+/// follows the close's answer (unless the close gave up waiting for its turn).
 fn flush_events_before_response(method: &str) -> bool {
-    matches!(
-        method,
-        "session/load" | "load_session" | "session/resume" | "resume_session"
-    )
+    use AcpMethod::{CloseSession as Close, LoadSession as Load, ResumeSession as Resume};
+    matches!(AcpMethod::from(method), Load | Resume | Close)
 }
 
 /// ACP JSON-RPC server with full protocol support.
@@ -105,7 +106,8 @@ impl AcpServer {
     /// `session/cancel`, `/steer` and other requests are handled whilst it
     /// runs. A request that starts a session (new, load, resume or fork)
     /// also runs in the background, as starting the MCP servers it names
-    /// can be slow. Other requests are handled one at a time in arrival
+    /// can be slow, and so does `session/close`, as it waits up to 10 s for
+    /// the session's turn to end. Other requests are handled one at a time in arrival
     /// order. A notification (a request without an `id`) gets no response.
     /// Returns once the reader ends and every background request has
     /// answered.
@@ -220,7 +222,7 @@ impl AcpServer {
         }
     }
 
-    /// A background request (a prompt or a session start) whose task
+    /// A background request (a prompt, a session start or a close) whose task
     /// panicked: answer it with an error, mark a prompt's session failed,
     /// and keep serving the others.
     fn request_failed(
@@ -263,8 +265,8 @@ impl AcpServer {
             self.spawn_prompt(request, outbox, prompts);
             return;
         }
-        if starts_mcp_servers(&request.method) {
-            self.spawn_session_start(request, outbox, prompts);
+        if answers_in_background(&request.method) {
+            self.spawn_in_background(request, outbox, prompts);
             return;
         }
         answer(
@@ -295,9 +297,10 @@ impl AcpServer {
             .insert(task.id(), (request_id, session_id, seq));
     }
 
-    fn spawn_session_start(&self, request: AcpRequest, outbox: &Outbox, prompts: &mut Prompts) {
+    fn spawn_in_background(&self, request: AcpRequest, outbox: &Outbox, prompts: &mut Prompts) {
         // Starting a client's MCP servers can take up to their connect
-        // timeout, so it must not hold off a cancel or other requests.
+        // timeout, and a close waits up to 10 s for the session's turn to
+        // end, so neither may hold off a cancel or other requests.
         let request_id = request.id.clone();
         let task = prompts.tasks.spawn(answer(
             self.handler.clone(),
@@ -311,14 +314,13 @@ impl AcpServer {
     }
 }
 
-/// The requests that start the MCP servers a client names.
-fn starts_mcp_servers(method: &str) -> bool {
+/// The requests that start the MCP servers a client names, and
+/// `session/close`.
+fn answers_in_background(method: &str) -> bool {
+    use AcpMethod::{CloseSession, ForkSession, LoadSession, NewSession, ResumeSession};
     matches!(
         AcpMethod::from(method),
-        AcpMethod::NewSession
-            | AcpMethod::LoadSession
-            | AcpMethod::ResumeSession
-            | AcpMethod::ForkSession
+        NewSession | LoadSession | ResumeSession | ForkSession | CloseSession
     )
 }
 
@@ -347,7 +349,7 @@ async fn answer(
     }
 }
 
-/// Requests running in the background (prompts and session starts), with
+/// Requests running in the background (prompts, session starts and closes), with
 /// the request and session of each, so one that panics can still be
 /// answered.
 #[derive(Default)]

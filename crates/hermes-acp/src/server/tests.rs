@@ -3,7 +3,6 @@ use tokio::sync::mpsc;
 
 use super::generate_mcp_server_config;
 use super::send;
-use super::starts_mcp_servers;
 use super::tests_streaming::cancel_request;
 use super::tests_streaming::client_with;
 use super::tests_streaming::gated_client;
@@ -161,7 +160,8 @@ async fn run_on_replays_load_history_before_response() {
     assert_eq!(lines[4]["result"], serde_json::json!({}));
 }
 
-/// Answers each request at once, except that a session start waits for `release`.
+/// Answers `session/list` at once and every other request once
+/// `release` is notified.
 struct GatedStartHandler {
     release: Arc<tokio::sync::Notify>,
 }
@@ -169,7 +169,7 @@ struct GatedStartHandler {
 #[async_trait::async_trait]
 impl AcpHandler for GatedStartHandler {
     async fn handle_request(&self, request: AcpRequest) -> AcpResponse {
-        if starts_mcp_servers(&request.method) {
+        if request.method != "session/list" {
             self.release.notified().await;
         }
         AcpResponse::success(request.id, serde_json::json!({}))
@@ -186,7 +186,7 @@ fn client_on(handler: Arc<dyn AcpHandler>) -> Client {
 }
 
 #[tokio::test]
-async fn run_on_serves_other_requests_whilst_any_kind_of_session_starts() {
+async fn run_on_serves_other_requests_whilst_a_session_starts_or_closes() {
     for method in [
         "session/new",
         "new_session",
@@ -196,6 +196,8 @@ async fn run_on_serves_other_requests_whilst_any_kind_of_session_starts() {
         "resume_session",
         "session/fork",
         "fork_session",
+        "session/close",
+        "close_session",
     ] {
         let release = Arc::new(tokio::sync::Notify::new());
         let mut client = client_on(Arc::new(GatedStartHandler {

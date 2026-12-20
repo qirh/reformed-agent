@@ -30,6 +30,8 @@ use crate::session::{
 };
 
 mod resource_io;
+mod session_meta;
+use session_meta::session_meta_from_params;
 
 /// Trait for handling ACP requests.
 #[async_trait::async_trait]
@@ -106,6 +108,8 @@ include!("handler/hermes_handler_impl.rs");
 
 include!("handler/session_helpers.rs");
 include!("handler/request_dispatch.rs");
+
+mod session_close;
 
 /// A test's step for one session, run when a prompt for it finds the turn
 /// busy, at the last point before the handler answers: it forces another
