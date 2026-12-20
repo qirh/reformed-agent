@@ -253,7 +253,6 @@ fn validates_bearer_headers_redaction_limits_and_client_builder_errors() {
 
     assert_eq!(execute_response_limit(64), (16 * 1024 + 64) * 1024);
     assert_eq!(execute_response_limit(4 << 20), (24 * 1024 + 64) * 1024);
-    assert_eq!(execute_response_limit(usize::MAX), usize::MAX);
 
     let err = build_client_from_builder(Client::builder().user_agent("bad\r\nagent"))
         .expect_err("invalid user agent must fail client build");
@@ -378,11 +377,13 @@ async fn error_bodies_and_timeouts_are_bounded_and_redacted() {
 async fn bodies_exactly_at_the_cap_are_read_whole() {
     let body = "0123456789abcdef";
     let (first_half, second_half) = body.as_bytes().split_at(8);
+    let full_error_body = "e".repeat(64 * 1024);
     let (addr, server) = spawn_replies(
         vec![
             fixed_reply("200 OK", body),
             chunked_reply("200 OK", &[first_half, second_half]),
             fixed_reply("500 Internal Server Error", body),
+            fixed_reply("500 Internal Server Error", &full_error_body),
         ],
         false,
     )
@@ -395,6 +396,12 @@ async fn bodies_exactly_at_the_cap_are_read_whole() {
     }
     let error = fetch_get(&client, format!("http://{addr}/error")).await;
     assert_eq!(read_bounded_error_body(error, body.len()).await, body);
+    let full_error = fetch_get(&client, format!("http://{addr}/full-error")).await;
+    let snippet = read_bounded_error_body(full_error, MAX_DAYTONA_ERROR_BYTES).await;
+    assert_eq!(
+        snippet, full_error_body,
+        "a 64 KiB error body is read whole"
+    );
     server.await.expect("cap server join");
 }
 

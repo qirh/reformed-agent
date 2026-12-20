@@ -19,6 +19,8 @@ pub(super) const EXECUTE_JSON_OVERHEAD_BYTES: usize = 64 * 1024;
 const JSON_ESCAPE_FACTOR: usize = 6;
 pub(super) const MAX_DAYTONA_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_DAYTONA_ERROR_BYTES: usize = 64 * 1024;
+/// Keeps a huge `max_output_size` from lifting the execute body cap towards `usize::MAX`.
+const MAX_EXECUTE_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
 const TOOLBOX_POLICY_ERROR: &str = "Daytona Toolbox URL must be HTTPS, or canonical loopback HTTP, without user information, query or fragment";
 
@@ -33,12 +35,14 @@ pub(super) struct ValidatedToolbox {
 }
 
 /// Daytona returns the whole output, which `execute_command` then truncates to
-/// `max_output_size`, so this cap bounds memory only and stays far above it.
+/// `max_output_size`, so this cap bounds memory only and stays far above it,
+/// up to `MAX_EXECUTE_RESPONSE_BYTES`.
 pub(super) fn execute_response_limit(max_output_size: usize) -> usize {
     max_output_size
         .saturating_mul(JSON_ESCAPE_FACTOR)
         .max(MAX_DAYTONA_DOWNLOAD_BYTES)
         .saturating_add(EXECUTE_JSON_OVERHEAD_BYTES)
+        .min(MAX_EXECUTE_RESPONSE_BYTES)
 }
 
 fn validate_sandbox_id(id: Option<&str>) -> Result<&str, AgentError> {

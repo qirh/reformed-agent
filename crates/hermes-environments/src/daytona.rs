@@ -2,6 +2,8 @@
 
 mod http_guard;
 #[cfg(test)]
+mod http_guard_edge_tests;
+#[cfg(test)]
 mod http_guard_tests;
 
 use std::sync::OnceLock;
