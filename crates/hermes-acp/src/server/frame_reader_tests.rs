@@ -218,3 +218,22 @@ async fn server_run_on_propagates_invalid_utf8_stream_error() {
         "expected UTF-8 error message, got: {err}"
     );
 }
+
+/// The line buffer grows by doubling as small chunks arrive, but never
+/// reserves past the cap.
+#[tokio::test]
+async fn read_bounded_line_never_reserves_past_the_cap() {
+    let max_bytes = 100;
+    let mut data = vec![b'a'; max_bytes - 1];
+    data.push(b'\n');
+    let mut reader = BufReader::with_capacity(1, &data[..]);
+    let outcome = read_bounded_line(&mut reader, max_bytes)
+        .await
+        .expect("read line");
+    let line = match outcome {
+        FrameReadOutcome::Line(line) => line,
+        other => panic!("expected a line, got {other:?}"),
+    };
+    assert_eq!(line.len(), max_bytes - 1);
+    assert!(line.capacity() <= max_bytes, "capacity {}", line.capacity());
+}

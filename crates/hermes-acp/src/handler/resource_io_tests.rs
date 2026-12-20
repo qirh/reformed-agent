@@ -278,6 +278,12 @@ fn resource_link_to_parts_handles_text_binary_and_uri_parsing() {
     let trunc_parts = resource_link_to_parts(object(&json!({"uri": trunc_uri})));
     assert!(only_text(&trunc_parts).contains("truncated to"));
 
+    let exact_txt = dir.path("exact.txt");
+    fs::write(&exact_txt, vec![b'x'; MAX_ACP_RESOURCE_BYTES]).expect("write exact text");
+    let exact_uri = exact_txt.to_str().expect("utf8 path");
+    let exact_parts = resource_link_to_parts(object(&json!({"uri": exact_uri})));
+    assert!(!only_text(&exact_parts).contains("truncated to"));
+
     let bin_file = dir.path("blob.bin");
     fs::write(&bin_file, b"\x00\x01\x02").expect("write binary");
     let bin_uri = bin_file.to_str().expect("utf8 path");
@@ -301,17 +307,19 @@ fn resource_link_to_parts_handles_text_binary_and_uri_parsing() {
 }
 
 #[test]
-fn embedded_resource_to_parts_rejects_oversized_blobs_before_decode() {
+fn embedded_resource_to_parts_refuses_oversized_images_before_decode() {
     let over_encoded = "A".repeat(max_base64_encoded_len(MAX_ACP_RESOURCE_BYTES) + 4);
     let over_img = embedded_resource_to_parts(object(&json!({
         "resource": {"uri": "big.png", "mimeType": "image/png", "blob": over_encoded}
     })));
     assert!(only_text(&over_img).contains("[Embedded image too large to inline:"));
 
-    let over_txt = embedded_resource_to_parts(object(&json!({
-        "resource": {"uri": "big.txt", "mimeType": "text/plain", "blob": over_encoded}
+    let exact_blob = BASE64_STANDARD.encode(vec![0_u8; MAX_ACP_RESOURCE_BYTES]);
+    let exact_img = embedded_resource_to_parts(object(&json!({
+        "resource": {"uri": "exact.png", "mimeType": "image/png", "blob": exact_blob}
     })));
-    assert!(only_text(&over_txt).contains("[Embedded resource too large to inline:"));
+    assert_eq!(exact_img.len(), 2, "an image of exactly the cap is inlined");
+    assert_eq!(exact_img[1]["type"], "image_url");
 
     let boundary_blob = BASE64_STANDARD.encode(vec![0_u8; MAX_ACP_RESOURCE_BYTES + 1]);
     let boundary_img = embedded_resource_to_parts(object(&json!({
@@ -320,6 +328,54 @@ fn embedded_resource_to_parts_rejects_oversized_blobs_before_decode() {
     assert!(only_text(&boundary_img).contains(&format!(
         "[Embedded image too large to inline: {} bytes, cap={MAX_ACP_RESOURCE_BYTES}]",
         MAX_ACP_RESOURCE_BYTES + 1
+    )));
+}
+
+/// A text blob over the cap keeps its first `MAX_ACP_RESOURCE_BYTES` bytes,
+/// whether it is base64 or raw text, and a binary blob reports its full size.
+#[test]
+fn embedded_resource_to_parts_truncates_large_text_blobs_at_the_cap() {
+    let one_mib = 1024 * 1024;
+    let kept = "y".repeat(MAX_ACP_RESOURCE_BYTES);
+    let note = format!("[Truncated to {MAX_ACP_RESOURCE_BYTES} of {one_mib} bytes]");
+
+    let encoded = BASE64_STANDARD.encode(vec![b'y'; one_mib]);
+    let base64_txt = embedded_resource_to_parts(object(&json!({
+        "resource": {"uri": "big.txt", "mimeType": "text/plain", "blob": encoded}
+    })));
+    let text = only_text(&base64_txt);
+    assert!(
+        text.contains(&format!("{kept}\n\n{note}")),
+        "base64 text kept"
+    );
+    assert!(!text.contains(&format!("{kept}y")));
+
+    // '-' is outside the base64 alphabet, so this blob is taken as raw text.
+    let raw_kept = "-".repeat(MAX_ACP_RESOURCE_BYTES);
+    let raw_txt = embedded_resource_to_parts(object(&json!({
+        "resource": {"uri": "big.log", "mimeType": "text/plain", "blob": "-".repeat(one_mib)}
+    })));
+    let text = only_text(&raw_txt);
+    assert!(
+        text.contains(&format!("{raw_kept}\n\n{note}")),
+        "raw text kept"
+    );
+    assert!(!text.contains(&format!("{raw_kept}-")));
+
+    let exact = BASE64_STANDARD.encode(vec![b'y'; MAX_ACP_RESOURCE_BYTES]);
+    let exact_txt = embedded_resource_to_parts(object(&json!({
+        "resource": {"uri": "exact.txt", "mimeType": "text/plain", "blob": exact}
+    })));
+    let text = only_text(&exact_txt);
+    assert!(text.ends_with(&kept));
+    assert!(!text.contains("[Truncated to"));
+
+    let binary = BASE64_STANDARD.encode(vec![0_u8; one_mib]);
+    let bin_embedded = embedded_resource_to_parts(object(&json!({
+        "resource": {"uri": "big.bin", "blob": binary}
+    })));
+    assert!(only_text(&bin_embedded).contains(&format!(
+        "[Binary embedded file omitted: {one_mib} bytes, mime=unknown]"
     )));
 }
 
