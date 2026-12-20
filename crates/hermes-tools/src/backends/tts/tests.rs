@@ -467,3 +467,23 @@ async fn command_input_result_mapper_covers_join_and_io_errors() {
     let e2 = map_command_input_result(Ok(Err(std::io::Error::other("disk")))).expect_err("io");
     assert!(e2.to_string().contains("write TTS command input"));
 }
+
+#[tokio::test]
+async fn a_two_mebibyte_reply_fits_under_the_audio_cap() {
+    let server = wiremock::MockServer::start().await;
+    let audio = vec![0_u8; 2 * 1024 * 1024];
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(audio.clone()))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let resp = client.get(server.uri()).send().await.expect("get");
+    let (saved, len) = save_tts_audio_response(resp, None, "Direct")
+        .await
+        .expect("2 MiB is under the audio cap");
+    assert_eq!(len, audio.len());
+    let _ = tokio::fs::remove_file(saved).await;
+}
