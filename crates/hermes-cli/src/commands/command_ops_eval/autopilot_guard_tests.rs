@@ -7,25 +7,24 @@ use super::http_test_fixtures::{
 
 #[test]
 fn contextlattice_url_validation_accepts_https_http_and_canonical_loopback() {
-    for (raw, expected_https, expected_loopback) in [
-        ("http://127.0.0.1:8075", false, true),
-        ("http://127.0.0.2:8075/", false, true),
-        ("http://localhost:8075", false, true),
-        ("http://LOCALHOST:8075", false, true),
-        ("http://[::1]:8075", false, true),
-        ("http://[::1]", false, true),
-        ("http://contextlattice:8075", false, false),
-        ("http://example.com:8075", false, false),
-        ("http://169.254.169.254", false, false),
-        ("https://127.0.0.1:8443", true, true),
-        ("https://cl.example.com", true, false),
-        ("https://cl.example.com/v1", true, false),
-        ("https://192.0.2.1:8443", true, false),
-        ("https://[2001:db8::1]:8443", true, false),
+    for (raw, expected_loopback) in [
+        ("http://127.0.0.1:8075", true),
+        ("http://127.0.0.2:8075/", true),
+        ("http://localhost:8075", true),
+        ("http://LOCALHOST:8075", true),
+        ("http://[::1]:8075", true),
+        ("http://[::1]", true),
+        ("http://contextlattice:8075", false),
+        ("http://example.com:8075", false),
+        ("http://169.254.169.254", false),
+        ("https://127.0.0.1:8443", true),
+        ("https://cl.example.com", false),
+        ("https://cl.example.com/v1", false),
+        ("https://192.0.2.1:8443", false),
+        ("https://[2001:db8::1]:8443", false),
     ] {
         let validated = validate_contextlattice_base_url(raw)
             .unwrap_or_else(|e| panic!("expected valid url {raw}: {e}"));
-        assert_eq!(validated.is_https, expected_https, "{raw}");
         assert_eq!(validated.is_loopback, expected_loopback, "{raw}");
     }
     assert!(build_contextlattice_http_client(true).is_ok());
@@ -109,17 +108,15 @@ async fn contextlattice_preflight_blocks_redirects_and_rejected_urls() {
 }
 
 #[tokio::test]
-async fn contextlattice_preflight_skips_non_loopback_plain_http_without_failing() {
-    let sec = run_contextlattice_preflight_for_url("http://contextlattice:8075").await;
-    assert_eq!(sec["ok"], true);
-    assert_eq!(sec["exit_code"], 0);
-    assert_eq!(sec["skipped"], "non-loopback http");
-    assert_eq!(sec["stdout_tail"], "");
-    assert!(sec["stderr_tail"]
-        .as_str()
-        .expect("stderr")
-        .contains("http://contextlattice:8075"));
-    assert!(autopilot_section_ok(&sec));
+async fn contextlattice_preflight_probes_a_self_hosted_plain_http_url() {
+    // A user-configured plain-HTTP server off this machine is probed like any
+    // other: the `.invalid` name never resolves, so both requests fail.
+    assert_preflight_warnings(
+        "http://contextlattice.invalid:8075",
+        "health_request_failed",
+        "search_request_failed",
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -12,7 +12,6 @@ const CONTEXTLATTICE_LOOPBACK_ADDRS: [std::net::SocketAddr; 2] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ValidatedContextLatticeBase {
     pub(super) base_url: String,
-    pub(super) is_https: bool,
     pub(super) is_loopback: bool,
 }
 
@@ -190,14 +189,12 @@ fn has_disallowed_contextlattice_url_chars(raw: &str, trimmed: &str) -> bool {
         || trimmed.chars().any(|c| c.is_whitespace() || c == '\\')
 }
 
-fn parse_contextlattice_scheme(trimmed: &str) -> Result<(bool, &str), String> {
+fn parse_contextlattice_scheme(trimmed: &str) -> Result<&str, String> {
     let Some((scheme, after)) = trimmed.split_once("://") else {
         return Err("ContextLattice URL must use http:// or https://".into());
     };
-    if scheme.eq_ignore_ascii_case("https") {
-        Ok((true, after))
-    } else if scheme.eq_ignore_ascii_case("http") {
-        Ok((false, after))
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        Ok(after)
     } else {
         Err(format!(
             "ContextLattice URL scheme '{scheme}' is disallowed; use http:// or https://"
@@ -225,7 +222,7 @@ pub(super) fn validate_contextlattice_base_url(
     if has_disallowed_contextlattice_url_chars(raw, trimmed) {
         return Err("ContextLattice URL contains empty or disallowed characters".into());
     }
-    let (is_https, after_scheme) = parse_contextlattice_scheme(trimmed)?;
+    let after_scheme = parse_contextlattice_scheme(trimmed)?;
     let raw_is_loopback = validate_contextlattice_authority(after_scheme)?;
     let parsed =
         reqwest::Url::parse(trimmed).map_err(|err| format!("Invalid ContextLattice URL: {err}"))?;
@@ -235,7 +232,6 @@ pub(super) fn validate_contextlattice_base_url(
     }
     Ok(ValidatedContextLatticeBase {
         base_url: trimmed.to_string(),
-        is_https,
         is_loopback: raw_is_loopback,
     })
 }
@@ -406,23 +402,6 @@ async fn run_contextlattice_preflight_with_validated_base<E: std::fmt::Display>(
     )
 }
 
-/// Plain HTTP to a host other than loopback is what the agent itself uses for
-/// such a URL, so the preflight neither fails nor sends anything: it reports a
-/// skipped, passing section with a warning.
-fn skipped_contextlattice_preflight(base: &str, started: jiff::Timestamp) -> serde_json::Value {
-    let mut report = autopilot_probe_report(
-        "ContextLattice preflight (skipped)",
-        0,
-        true,
-        started,
-        jiff::Timestamp::now(),
-        String::new(),
-        format!("warning: preflight skipped for non-loopback plain-HTTP URL {base}"),
-    );
-    report["skipped"] = serde_json::Value::from("non-loopback http");
-    report
-}
-
 async fn run_contextlattice_preflight_with_builder<E, F>(
     raw_base: &str,
     build_client: F,
@@ -446,9 +425,6 @@ where
             );
         }
     };
-    if !validated.is_https && !validated.is_loopback {
-        return skipped_contextlattice_preflight(&validated.base_url, started);
-    }
     run_contextlattice_preflight_with_validated_base(
         &validated.base_url,
         build_client(validated.is_loopback),
