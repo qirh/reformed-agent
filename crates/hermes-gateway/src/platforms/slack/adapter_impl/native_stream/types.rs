@@ -14,7 +14,7 @@ use crate::platforms::slack::{BlockKitMessage, SlackResponse, MAX_MESSAGE_LENGTH
 /// Default UTF-8 byte budget per Slack streaming chunk (`markdown_text`).
 pub const SLACK_STREAM_DEFAULT_CHUNK_BYTES: usize = MAX_MESSAGE_LENGTH;
 
-/// Hard Slack Web API upper bound on `markdown_text` per streaming call.
+/// Conservative UTF-8 byte cap per call, separate from Slack's stream character limit.
 pub const SLACK_STREAM_MAX_CHUNK_BYTES: usize = 12_000;
 
 /// Default total streamed byte budget per session (256 KiB).
@@ -265,14 +265,15 @@ impl SlackStopStreamOptions {
 }
 
 /// Active handle returned by `SlackAdapter::start_stream` (`chat.startStream`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Keep one owner for the stream identity, delivered text and stop state.
+#[derive(Debug, PartialEq, Eq)]
 pub struct SlackNativeStreamHandle {
     /// Channel ID returned by Slack (or the requested channel ID).
-    pub channel: String,
+    pub(super) channel: String,
     /// Message timestamp (`ts`) identifying the active stream on Slack.
-    pub ts: String,
+    pub(super) ts: String,
     /// Optional thread root timestamp when streaming inside a thread.
-    pub thread_ts: Option<String>,
+    pub(super) thread_ts: Option<String>,
     pub(super) streamed_content: String,
     pub(super) stop_start: Option<usize>,
     pub(super) chunks_sent: usize,
@@ -377,7 +378,9 @@ pub(super) fn classify_unsupported_stream_error(code: &str) -> Option<Capability
         "unknown_method" | "not_allowed_token_type" | "missing_scope" => {
             Some(CapabilityFallbackScope::Adapter)
         }
-        "method_not_supported_for_channel_type" => Some(CapabilityFallbackScope::Channel),
+        "method_not_supported_for_channel_type" | "channel_type_not_supported" => {
+            Some(CapabilityFallbackScope::Channel)
+        }
         _ => None,
     }
 }

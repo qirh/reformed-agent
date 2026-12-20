@@ -296,7 +296,7 @@ impl<'adapter> SlackStreamSession<'adapter> {
                 "Slack finish partially delivered. Retry finish.".into(),
             ));
         }
-        self.ensure_within_budget(delta.len())?;
+        self.ensure_within_budget(delta)?;
         self.pending_buffer.push_str(delta);
         if self.pending_buffer.len() >= self.buffer_threshold_bytes {
             self.flush().await?;
@@ -336,7 +336,7 @@ impl<'adapter> SlackStreamSession<'adapter> {
         let valid_blocks = validate_stop_blocks(options.blocks.as_ref())?.cloned();
         let final_delta = options.final_text.as_deref().unwrap_or_default();
         let remaining = super::remaining_final_text(final_delta, self.delivered_final_prefix())?;
-        self.ensure_within_budget(remaining.len())?;
+        self.ensure_within_budget(remaining)?;
         // Native stop tracks its own prefix for direct API callers as well.
         let text = if matches!(self.backend, SessionBackend::Native(_)) {
             final_delta
@@ -360,12 +360,12 @@ impl<'adapter> SlackStreamSession<'adapter> {
             }
             SlackStreamState::Active => {}
         }
-        self.pending_buffer.clear();
         if let SessionBackend::Native(handle) = &mut self.backend {
             self.adapter
                 .stop_stream(handle, &SlackStopStreamOptions::default())
                 .await?;
         }
+        self.pending_buffer.clear();
         self.state = SlackStreamState::Cancelled;
         Ok(())
     }
@@ -379,15 +379,22 @@ impl<'adapter> SlackStreamSession<'adapter> {
         Ok(())
     }
 
-    fn ensure_within_budget(&self, incoming_bytes: usize) -> Result<(), GatewayError> {
+    fn ensure_within_budget(&self, incoming: &str) -> Result<(), GatewayError> {
         let queued = self
             .delivered_content()
             .len()
             .saturating_add(self.pending_buffer.len());
-        if queued.saturating_add(incoming_bytes) > self.max_total_bytes {
+        if queued.saturating_add(incoming.len()) > self.max_total_bytes {
             return Err(GatewayError::SendFailed(
                 "Slack stream exceeded maximum total byte budget".into(),
             ));
+        }
+        if let SessionBackend::Native(handle) = &self.backend {
+            super::ensure_native_character_limit(&[
+                handle.streamed_content(),
+                &self.pending_buffer,
+                incoming,
+            ])?;
         }
         Ok(())
     }

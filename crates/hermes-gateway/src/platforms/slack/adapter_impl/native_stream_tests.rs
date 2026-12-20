@@ -387,3 +387,93 @@ async fn handle_enforces_max_total_bytes_on_append_and_stop() {
         .expect_err("handle stop budget overflow rejected");
     assert!(over_stop.to_string().contains("total byte budget"));
 }
+
+#[tokio::test]
+async fn native_stream_counts_characters_across_start_append_and_stop() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    let request = SlackStartStreamRequest::new("C1").with_max_chunk_bytes(12_000);
+    let oversized = request.clone().with_initial_text("a".repeat(12_001));
+    let err = adapter.start_stream(&oversized).await.unwrap_err();
+    assert!(err.to_string().contains("12,000 markdown characters"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let initial = "a".repeat(11_998);
+    mount_json_posts(
+        &server,
+        &[
+            (
+                "/chat.startStream",
+                json!({"channel": "C1", "markdown_text": initial}),
+                json!({"ok": true, "ts": "1.0"}),
+            ),
+            (
+                "/chat.appendStream",
+                json!({"channel": "C1", "ts": "1.0", "markdown_text": "🍎"}),
+                json!({"ok": true}),
+            ),
+            (
+                "/chat.stopStream",
+                json!({"channel": "C1", "ts": "1.0", "markdown_text": "é"}),
+                json!({"ok": true}),
+            ),
+        ],
+    )
+    .await;
+    let mut handle = adapter
+        .start_stream(&request.with_initial_text(&initial))
+        .await
+        .unwrap();
+    adapter.append_stream(&mut handle, "🍎").await.unwrap();
+    let err = adapter.append_stream(&mut handle, "ab").await.unwrap_err();
+    assert!(err.to_string().contains("12,000 markdown characters"));
+    let stop = SlackStopStreamOptions::new().with_final_text("ab");
+    let err = adapter.stop_stream(&mut handle, &stop).await.unwrap_err();
+    assert!(err.to_string().contains("12,000 markdown characters"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    let stop = SlackStopStreamOptions::new().with_final_text("é");
+    adapter.stop_stream(&mut handle, &stop).await.unwrap();
+    assert_eq!(handle.streamed_content(), format!("{initial}🍎é"));
+    assert_eq!(handle.chunks_sent(), 3);
+}
+
+#[tokio::test]
+async fn buffered_native_session_rejects_overflow_before_flushing() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    let initial = "b".repeat(11_999);
+    mount_json_posts(
+        &server,
+        &[
+            (
+                "/chat.startStream",
+                json!({"channel": "C2", "markdown_text": initial}),
+                json!({"ok": true, "ts": "2.0"}),
+            ),
+            (
+                "/chat.stopStream",
+                json!({"channel": "C2", "ts": "2.0", "markdown_text": "界"}),
+                json!({"ok": true}),
+            ),
+        ],
+    )
+    .await;
+    let request = SlackStartStreamRequest::new("C2")
+        .with_initial_text(&initial)
+        .with_max_chunk_bytes(12_000)
+        .with_buffer_threshold_bytes(10);
+    let mut session = adapter.start_or_fallback_stream(&request).await.unwrap();
+    session.append("界").await.unwrap();
+    let err = session.append("!").await.unwrap_err();
+    assert!(err.to_string().contains("12,000 markdown characters"));
+    let stop = SlackStopStreamOptions::new().with_final_text("!".repeat(12_000));
+    let err = session.finish(&stop).await.unwrap_err();
+    assert!(err.to_string().contains("12,000 markdown characters"));
+    assert_eq!(session.pending_bytes(), "界".len());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let summary = session
+        .finish(&SlackStopStreamOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.content, format!("{initial}界"));
+}

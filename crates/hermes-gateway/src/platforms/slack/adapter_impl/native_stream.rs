@@ -91,16 +91,27 @@ fn remaining_final_text<'a>(text: &'a str, delivered: &str) -> Result<&'a str, G
     })
 }
 
+// Slack counts markdown characters across start, append and stop on one stream.
+fn ensure_native_character_limit(parts: &[&str]) -> Result<(), GatewayError> {
+    const MAX_STREAM_CHARS: usize = 12_000;
+    if parts.iter().map(|text| text.chars().count()).sum::<usize>() > MAX_STREAM_CHARS {
+        return Err(GatewayError::SendFailed(
+            "Slack native stream exceeds 12,000 markdown characters".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_handle_budget(
     handle: &SlackNativeStreamHandle,
-    incoming_bytes: usize,
+    incoming: &str,
 ) -> Result<(), GatewayError> {
-    if handle.streamed_content.len().saturating_add(incoming_bytes) > handle.max_total_bytes {
+    if handle.streamed_content.len().saturating_add(incoming.len()) > handle.max_total_bytes {
         return Err(GatewayError::SendFailed(
             "Slack native stream exceeded maximum total byte budget".into(),
         ));
     }
-    Ok(())
+    ensure_native_character_limit(&[&handle.streamed_content, incoming])
 }
 
 async fn read_bounded_response_bytes(
@@ -188,7 +199,7 @@ impl SlackAdapter {
                 "Slack stop partially delivered. Retry stop instead of appending.".into(),
             ));
         }
-        ensure_handle_budget(handle, delta.len())?;
+        ensure_handle_budget(handle, delta)?;
         let chunks = split_message(delta, handle.max_chunk_bytes);
         for chunk in chunks {
             self.append_stream_single_chunk(handle, &chunk).await?;
@@ -277,7 +288,7 @@ impl SlackAdapter {
         };
         let start = handle.stop_start.unwrap_or(handle.streamed_content.len());
         let text = remaining_final_text(text, &handle.streamed_content[start..])?;
-        ensure_handle_budget(handle, text.len())?;
+        ensure_handle_budget(handle, text)?;
         let mut chunks = split_message(text, handle.max_chunk_bytes);
         let tail = chunks.pop();
         for chunk in chunks {
@@ -292,6 +303,9 @@ impl SlackAdapter {
         request: &SlackStartStreamRequest,
     ) -> Result<SlackNativeStreamHandle, StreamApiError> {
         let channel = validate_start_request(request).map_err(StreamApiError::Fatal)?;
+        if let Some(initial) = &request.initial_text {
+            ensure_native_character_limit(&[initial]).map_err(StreamApiError::Fatal)?;
+        }
         let chunk_bytes = request.effective_chunk_bytes();
         let initial_chunks = split_initial_chunks(request.initial_text.as_deref(), chunk_bytes);
         let first_chunk = initial_chunks.first().map(String::as_str);

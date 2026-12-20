@@ -314,6 +314,40 @@ async fn native_session_flushes_oversized_finish_and_retries_stop_error() {
 }
 
 #[tokio::test]
+async fn failed_native_cancel_preserves_buffered_text_for_finish() {
+    let (server, adapter) = native_test_server(
+        "C3",
+        "23.1",
+        &[(
+            "/chat.stopStream",
+            json!({"channel": "C3", "ts": "23.1", "markdown_text": "keep"}),
+            json!({"ok": true}),
+        )],
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/chat.stopStream"))
+        .and(body_json(json!({"channel": "C3", "ts": "23.1"})))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let req = SlackStartStreamRequest::new("C3").with_buffer_threshold_bytes(10);
+    let mut session = adapter.start_or_fallback_stream(&req).await.unwrap();
+    session.append("keep").await.unwrap();
+    let err = session.cancel().await.unwrap_err();
+    assert!(err.to_string().contains("HTTP 503"));
+    assert_eq!(session.state(), SlackStreamState::Active);
+    assert_eq!(session.pending_bytes(), 4);
+    let summary = session
+        .finish(&SlackStopStreamOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.content, "keep");
+    assert_eq!(session.pending_bytes(), 0);
+}
+
+#[tokio::test]
 async fn native_session_restores_pending_buffer_when_stop_fails() {
     let (server, adapter) = native_test_server("C2", "20.3", &[]).await;
     Mock::given(method("POST"))

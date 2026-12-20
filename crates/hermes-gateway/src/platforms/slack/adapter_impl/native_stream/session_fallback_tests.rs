@@ -70,6 +70,11 @@ const FALLBACK_CASES: &[(u16, &str, bool)] = &[
     (200, r#"{"ok":false,"error":"missing_scope"}"#, true),
     (
         200,
+        r#"{"ok":false,"error":"channel_type_not_supported"}"#,
+        false,
+    ),
+    (
+        200,
         r#"{"ok":false,"error":"method_not_supported_for_channel_type"}"#,
         false,
     ),
