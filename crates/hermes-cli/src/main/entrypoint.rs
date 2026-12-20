@@ -25,12 +25,13 @@ fn main() -> ExitCode {
         .name("hermes-main".to_string())
         .stack_size(MAIN_RUNTIME_STACK_BYTES)
         .spawn(move || {
-            let cli = Cli::parse_from(raw_args);
+            // Select the home before Tokio starts workers that can read the environment.
+            let startup = run_main_with_cli(Cli::parse_from(raw_args));
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("Failed building the Runtime")
-                .block_on(run_main_with_cli(cli))
+                .block_on(startup)
         })
         .expect("failed to spawn the main runtime thread");
     join_main(runtime_thread)
@@ -44,9 +45,25 @@ fn join_main(runtime_thread: std::thread::JoinHandle<ExitCode>) -> ExitCode {
     }
 }
 
-async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
+fn run_main_with_cli(mut cli: Cli) -> impl std::future::Future<Output = ExitCode> {
+    let prepared = prepare_cli(&mut cli);
+    async move {
+        match prepared {
+            Ok((command, early)) => run_prepared_cli(cli, command, early).await,
+            Err(exit) => exit,
+        }
+    }
+}
+
+fn prepare_cli(cli: &mut Cli) -> Result<(CliCommand, bool), ExitCode> {
     let effective_command = cli.effective_command();
-    let runs_before_oneshot = runs_before_oneshot(&effective_command);
+    if matches!(&effective_command, CliCommand::Gateway(args) if args.multiplex && args.action.as_deref() != Some("migrate"))
+    {
+        eprintln!("Error: --multiplex is only valid with 'gateway migrate'.");
+        return Err(ExitCode::FAILURE);
+    }
+    let runs_before_oneshot = runs_before_oneshot(&effective_command)
+        || matches!(effective_command, CliCommand::Storage(_));
     if (cli.oneshot.is_none() || runs_before_oneshot)
         && !matches!(
             &effective_command,
@@ -113,10 +130,6 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
         }
     }
 
-    let global_model_override = cli.model.clone();
-    let global_provider_override = cli.provider.clone();
-    let global_allow_tools_override = cli.allow_tools;
-
     if !runs_before_oneshot {
         let starts_session = cli.oneshot.is_some()
             || matches!(
@@ -133,7 +146,7 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
             || matches!(&effective_command, CliCommand::Acp(args) if matches!(
                 acp_action_from_flags(args.action.clone(), args.check, args.setup, args.setup_browser, args.version).as_deref(), Some("start" | "restart")))
             || matches!(&effective_command, CliCommand::Gateway(args) if matches!(args.action.as_deref(), None | Some("run" | "start" | "restart" | "ensure" | "install")));
-        if starts_session && hermes_config::paths::needs_profile_choice() {
+        if starts_session && hermes_cli::profiles::needs_profile_choice(cli) {
             eprintln!("{}", hermes_config::paths::profile_choice_message());
             std::process::exit(2);
         }
@@ -144,6 +157,19 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
             std::env::set_var("HERMES_IGNORE_RULES", "1");
             std::env::set_var("HERMES_AGENT_SKIP_CONTEXT_FILES", "1");
         }
+    }
+    Ok((effective_command, runs_before_oneshot))
+}
+
+async fn run_prepared_cli(
+    cli: Cli,
+    effective_command: CliCommand,
+    runs_before_oneshot: bool,
+) -> ExitCode {
+    let global_model_override = cli.model.clone();
+    let global_provider_override = cli.provider.clone();
+    let global_allow_tools_override = cli.allow_tools;
+    if !runs_before_oneshot {
         let run_limits = cli.run_limits;
         run_limits.install();
         let oneshot_auth_model_hint = global_model_override.clone().or_else(|| {
@@ -420,6 +446,9 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
         CliCommand::Gateway(GatewayArgs {
             action, timeout, ..
         }) if action.as_deref() == Some("ensure") => return run_gateway_ensure(&timeout),
+        CliCommand::Gateway(args) if args.action.as_deref() == Some("migrate") => {
+            return run_gateway_migrate_here(&args)
+        }
         CliCommand::Gateway(GatewayArgs {
             action,
             platform,
@@ -429,6 +458,7 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
             run_as_user,
             replace,
             dry_run,
+            multiplex: _,
             yes,
             deep,
             json: _,
@@ -757,6 +787,10 @@ async fn run_main_with_cli(mut cli: Cli) -> ExitCode {
         }
         CliCommand::Backup(BackupArgs { output }) => {
             hermes_cli::commands::handle_cli_backup(output).await
+        }
+        CliCommand::Storage(hermes_cli::cli::StorageArgs { json }) => {
+            println!("{}", hermes_cli::commands::handle_cli_storage(json));
+            Ok(())
         }
         CliCommand::Import(ImportArgs { path }) => {
             hermes_cli::commands::handle_cli_import(path).await
