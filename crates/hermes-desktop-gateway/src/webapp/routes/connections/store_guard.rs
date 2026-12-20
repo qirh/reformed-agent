@@ -64,6 +64,7 @@ pub(super) fn open_guarded_store(path: &Path) -> Result<Option<File>, StoreError
         ));
     }
     // SAFETY: geteuid has no preconditions and cannot fail.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     check_store_owner(meta.uid(), unsafe { libc::geteuid() })?;
     tighten_store_permissions(&file, &meta)?;
     Ok(Some(file))
