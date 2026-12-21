@@ -249,14 +249,8 @@ struct NousDeviceGrant {
 
 fn resolve_nous_device_options(options: NousDeviceCodeOptions) -> ResolvedNousDeviceOptions {
     let portal_base_url = trimmed_non_empty(options.portal_base_url.as_deref())
-        .unwrap_or_else(|| {
-            env_or_default(
-                "HERMES_PORTAL_BASE_URL",
-                &env_or_default("NOUS_PORTAL_BASE_URL", DEFAULT_NOUS_PORTAL_URL),
-            )
-        })
-        .trim_end_matches('/')
-        .to_string();
+        .map(|url| trim_nous_portal_path(&url))
+        .unwrap_or_else(default_nous_portal_url);
     let requested_inference_base_url = trimmed_non_empty(options.inference_base_url.as_deref())
         .unwrap_or_else(|| env_or_default("NOUS_INFERENCE_BASE_URL", DEFAULT_NOUS_INFERENCE_URL))
         .trim_end_matches('/')
@@ -426,19 +420,23 @@ fn build_nous_auth_state(
     Ok(state)
 }
 
+fn nous_oauth_url(mut portal: reqwest::Url, endpoint: &str) -> reqwest::Url {
+    let path = format!("{}/api/oauth/{endpoint}", portal.path().trim_end_matches('/'));
+    portal.set_path(&path);
+    portal
+}
+
 pub async fn login_nous_device_code(
     options: NousDeviceCodeOptions,
 ) -> Result<NousAuthState, AgentError> {
     let cfg = resolve_nous_device_options(options);
-    let (mut device_url, client) = prepare_oauth_http_client_for(
+    let (portal, client) = prepare_oauth_http_client_for(
         &cfg.portal_base_url,
         cfg.timeout_secs,
         "Nous device code request failed",
     )?;
-    let mut token_url = device_url.clone();
-    let prefix = device_url.path().trim_end_matches('/');
-    token_url.set_path(&format!("{prefix}/api/oauth/token"));
-    device_url.set_path(&format!("{prefix}/api/oauth/device/code"));
+    let token_url = nous_oauth_url(portal.clone(), "token");
+    let device_url = nous_oauth_url(portal, "device/code");
 
     println!("Starting Hermes login via Nous Portal...");
     println!("Portal: {}", device_url.origin().ascii_serialization());

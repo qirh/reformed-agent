@@ -92,12 +92,12 @@ async fn nous_portal_paths_precede_the_tenant_query_on_both_requests() {
         r#"{"error":"access_denied"}"#,
     )
     .await;
-    let base = format!("{}/tenant/?org=a%2Fb", portal.uri());
+    let base = format!("{}/tenant/?org=a%2Fb/", portal.uri());
     err_has(login_nous_device_code(n_opts(&base)).await, "access_denied");
     let requests = portal.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests {
-        assert_eq!(request.url.query(), Some("org=a%2Fb"));
+        assert_eq!(request.url.query(), Some("org=a%2Fb/"));
     }
 }
 
