@@ -6,6 +6,10 @@ use std::fs::OpenOptions;
 use std::fs::TryLockError;
 use std::io;
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
@@ -58,15 +62,80 @@ pub(crate) fn acquire_store_lock(
 fn open_verified_lock_file(lock_path: &Path) -> Result<(File, FileIdentity), McpError> {
     ensure_parent_dir(lock_path)?;
     check_lock_metadata(fs::symlink_metadata(lock_path))?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
+    let file = open_lock_file(lock_path)?;
+    check_lock_metadata(file.metadata())?;
     let on_disk = regular_lock_identity(lock_path)?;
     let opened = verify_identity_options(file_identity_from_file(&file), on_disk)?;
+    #[cfg(unix)]
+    restrict_lock_file(&file, nix::unistd::geteuid().as_raw())?;
     Ok((file, opened))
+}
+
+#[cfg(unix)]
+fn restrict_lock_file(file: &File, expected_owner: u32) -> Result<(), McpError> {
+    if file.metadata()?.uid() != expected_owner {
+        return Err(McpError::Config(
+            "MCP store lock belongs to another user".into(),
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        let flags = OFlag::O_NOFOLLOW.union(OFlag::O_NONBLOCK);
+        options.mode(0o600).custom_flags(flags.bits());
+    }
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    match options.create_new(true).open(path) {
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => options.create_new(false).open(path),
+        result => result,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_creation_failure_other_than_already_exists_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    // On Linux a missing directory component at the end gives EISDIR on
+    // creation but ENOENT on a plain open. Retrying would hide the cause.
+    let path = dir.path().join("missing.lock/");
+    let creation = File::create_new(&path).unwrap_err();
+    assert_eq!(open_lock_file(&path).unwrap_err().kind(), creation.kind());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn foreign_lock_is_rejected_without_changing_permissions() {
+    let file = tempfile::tempfile().unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o640))
+        .unwrap();
+    let other_uid = file.metadata().unwrap().uid() ^ 1;
+    assert!(matches!(
+        restrict_lock_file(&file, other_uid),
+        Err(McpError::Config(_))
+    ));
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o640);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn final_lock_open_never_follows_a_swapped_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("outside");
+    let path = dir.path().join("store.lock");
+    check_lock_metadata(fs::symlink_metadata(&path)).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(open_lock_file(&path).is_err());
+    assert!(!target.exists());
+    fs::write(&target, b"existing").unwrap();
+    assert!(open_lock_file(&path).is_err());
 }
 
 pub(crate) fn regular_lock_identity(lock_path: &Path) -> Result<Option<FileIdentity>, McpError> {

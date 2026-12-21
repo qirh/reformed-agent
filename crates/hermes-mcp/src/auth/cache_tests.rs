@@ -102,6 +102,8 @@ async fn serve_cached_tokens(listener: TcpListener, hits: Arc<AtomicUsize>) {
     }
 }
 
+mod rejection;
+
 #[tokio::test]
 async fn oauth_config_caches_and_single_flights_concurrent_get_token() {
     let listener = TcpListener::bind("127.0.0.1:0")

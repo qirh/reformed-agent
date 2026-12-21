@@ -40,6 +40,24 @@ fn sample_as_metadata() -> AuthorizationServerMetadata {
 }
 
 #[test]
+fn protected_resource_candidates_preserve_the_resource_query() {
+    let urls =
+        protected_resource_metadata_urls("https://mcp.example.com/a%2Fb?tenant=a%2Fb&tenant=+")
+            .expect("valid query");
+    assert_eq!(urls.len(), 2);
+    assert_eq!(
+        urls[0].path(),
+        "/.well-known/oauth-protected-resource/a%2Fb"
+    );
+    assert_eq!(urls[1].path(), "/.well-known/oauth-protected-resource");
+    for url in urls {
+        assert_eq!(url.query(), Some("tenant=a%2Fb&tenant=+"));
+    }
+    let root = protected_resource_metadata_urls("https://mcp.example.com/?").unwrap();
+    assert_eq!(root[0].query(), Some(""));
+}
+
+#[test]
 fn discovery_url_resolution_follows_rfc9728_and_rfc8414_and_blocks_ssrf() {
     let pr_path =
         protected_resource_metadata_urls("https://mcp.example.com/api/v1/").expect("PR path URLs");
@@ -220,7 +238,7 @@ fn build_authorization_url_enforces_pkce_s256_and_resource() {
         server_url: "https://mcp.example.com/api",
         authorization_endpoint: "https://auth.example.com/authorize?tenant=acme",
         client_id: "client-1",
-        redirect_uri: "http://127.0.0.1:43210/callback",
+        redirect_uri: "http://127.0.0.1:80/callback",
         pkce: &pkce,
         state: "state-xyz",
         scopes: &scopes,
@@ -231,6 +249,7 @@ fn build_authorization_url_enforces_pkce_s256_and_resource() {
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     assert_eq!(pairs.get("response_type").map(String::as_str), Some("code"));
+    assert_eq!(pairs["redirect_uri"], "http://127.0.0.1:80/callback");
     assert_eq!(
         pairs.get("code_challenge_method").map(String::as_str),
         Some("S256")

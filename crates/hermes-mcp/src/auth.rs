@@ -97,6 +97,9 @@ pub trait McpAuthProvider: Send + Sync {
     /// Get an authentication token suitable for an Authorization header.
     async fn get_token(&self) -> Result<String, McpError>;
 
+    /// Discard a cached token rejected by the resource server, if it is still current.
+    async fn token_rejected(&self, _token: &str) {}
+
     /// Get the type name of this auth provider (for logging/debugging).
     fn provider_type(&self) -> &str;
 }
@@ -328,6 +331,16 @@ where
 
 #[async_trait::async_trait]
 impl McpAuthProvider for OAuthConfig {
+    async fn token_rejected(&self, token: &str) {
+        let mut cache = self.token_cache.lock().await;
+        if cache
+            .as_ref()
+            .is_some_and(|entry| entry.matches(&self.cache_key(), token))
+        {
+            *cache = None;
+        }
+    }
+
     async fn get_token(&self) -> Result<String, McpError> {
         debug!("Getting OAuth token via client credentials flow");
         let deadline = Instant::now() + OAUTH_TOTAL_TIMEOUT;

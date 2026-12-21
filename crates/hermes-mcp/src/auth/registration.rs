@@ -49,7 +49,9 @@ pub fn validate_oauth_redirect_uri(raw: &str) -> Result<Url, McpError> {
             "OAuth redirect URI must not contain credentials or fragments".to_string(),
         ));
     }
-    if is_allowed_redirect_scheme(&url, host) {
+    if url.scheme() == "https"
+        || (url.scheme() == "http" && is_loopback_host(host) && has_explicit_port(raw))
+    {
         return Ok(url);
     }
     Err(McpError::Auth(
@@ -57,11 +59,14 @@ pub fn validate_oauth_redirect_uri(raw: &str) -> Result<Url, McpError> {
     ))
 }
 
-fn is_allowed_redirect_scheme(url: &Url, host: &str) -> bool {
-    url.scheme() == "https"
-        || (url.scheme() == "http"
-            && is_loopback_host(host)
-            && url.port().is_some_and(|port| port != 0))
+// Url::port normalises an explicit :80 away. Inspect only the validated authority.
+fn has_explicit_port(raw: &str) -> bool {
+    raw.trim()
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .and_then(|authority| authority.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
 }
 
 /// RFC 7591 Dynamic Client Registration request payload.

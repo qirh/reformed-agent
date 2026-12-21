@@ -51,6 +51,9 @@ fn redirect_uri_validation_rejects_port_zero_degenerate_hosts_and_unsafe_uris() 
         "http://127.0.0.1:4321/cb",
         "http://[::1]:4321/cb",
         "http://localhost:4321/cb",
+        "http://127.0.0.1:80/cb",
+        "http://[::1]:80/cb",
+        "http://localhost:080/cb",
     ] {
         assert!(validate_oauth_redirect_uri(good).is_ok(), "{good}");
     }
@@ -59,6 +62,13 @@ fn redirect_uri_validation_rejects_port_zero_degenerate_hosts_and_unsafe_uris() 
         "mailto:user@example.com",
         "https://./cb",
         "http://127.0.0.1/cb",
+        "http://127.0.0.1/cb:80",
+        "http://[::1]/cb?port=:80",
+        "http://localhost:/cb",
+        "http://localhost:000/cb",
+        "http://example.com:80/cb",
+        "http://user@localhost:80/cb",
+        "http://localhost\\:80/cb",
         "http://127.0.0.1:0/cb",
         "http://localhost:0/cb",
         "http://[::1]:0/cb",

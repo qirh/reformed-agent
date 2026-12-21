@@ -218,16 +218,15 @@ fn validate_pkce_support(
 pub fn protected_resource_metadata_urls(server_url: &str) -> Result<Vec<Url>, McpError> {
     let server = validate_configured_http_url(server_url, "MCP resource server")?;
     let validated = validate_oauth_endpoint_for_server(server_url, &server, "MCP resource server")?;
-    let origin = ServerOrigin::from_parsed(&validated)?.as_origin_string();
+    let mut root = validated.clone();
+    root.set_path("/.well-known/oauth-protected-resource");
     let path = validated.path().trim_end_matches('/');
-    let mut raw_urls = Vec::with_capacity(2);
-    if !path.is_empty() {
-        raw_urls.push(format!(
-            "{origin}/.well-known/oauth-protected-resource{path}"
-        ));
+    if path.is_empty() {
+        return Ok(vec![root]);
     }
-    raw_urls.push(format!("{origin}/.well-known/oauth-protected-resource"));
-    parse_candidate_urls(&raw_urls)
+    let mut specific = validated.clone();
+    specific.set_path(&format!("{}{path}", root.path()));
+    Ok(vec![specific, root])
 }
 
 /// Computes RFC 8414 and OpenID Connect authorization-server discovery URLs in priority order.

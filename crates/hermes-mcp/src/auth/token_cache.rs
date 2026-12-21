@@ -58,6 +58,10 @@ pub(crate) struct CachedToken {
 }
 
 impl CachedToken {
+    pub(super) fn matches(&self, key: &TokenCacheKey, token: &str) -> bool {
+        self.key == *key && self.access_token == token
+    }
+
     fn is_usable(&self, expected_key: &TokenCacheKey, now: Instant, skew: Duration) -> bool {
         self.key == *expected_key
             && now

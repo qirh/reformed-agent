@@ -158,6 +158,35 @@ fn advisory_lockfile_rejects_bad_paths_and_identity_mismatches() {
 }
 
 #[test]
+#[cfg(unix)]
+fn advisory_lockfile_is_private_on_creation_and_reopening() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let store = HttpMcpServerStore::in_dir(dir.path());
+    let path = store.lock_path();
+    for name in ["new", "existing"] {
+        store
+            .upsert(make_server(name, "https://example.com"))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let alias = dir.path().join("other");
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(store
+        .upsert(make_server("alias", "https://example.com"))
+        .is_err());
+    assert_eq!(
+        fs::metadata(alias).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[test]
 fn advisory_lockfile_rejects_hard_linked_lockfile() {
     let dir = tempdir().expect("create hard-link tempdir");
     let store = HttpMcpServerStore::in_dir(dir.path());

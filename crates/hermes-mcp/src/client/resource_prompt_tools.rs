@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use hermes_core::{JsonSchema, ToolError, ToolHandler, ToolSchema};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -170,6 +172,33 @@ async fn execute_capability_op(
     }
 }
 
+// The model boundary strips invisible characters. Escape affected cursors and the
+// prefix itself so copying nextCursor into the next call is always reversible.
+const CURSOR_PREFIX: &str = "mcp64:";
+
+fn needs_cursor_encoding(cursor: &str) -> bool {
+    cursor.starts_with(CURSOR_PREFIX)
+        || cursor.chars().any(crate::boundary::is_invisible_or_control)
+}
+
+fn request_cursor(cursor: &str, limit: usize) -> Result<String, ToolError> {
+    let invalid = || ToolError::InvalidParams("Invalid or oversized MCP cursor".into());
+    let Some(encoded) = cursor.strip_prefix(CURSOR_PREFIX) else {
+        return (cursor.len() <= limit)
+            .then(|| cursor.to_owned())
+            .ok_or_else(invalid);
+    };
+    if encoded.len() > limit.saturating_add(limit.div_ceil(3)) {
+        return Err(invalid());
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    let decoded = String::from_utf8(bytes).map_err(|_| invalid())?;
+    if !needs_cursor_encoding(&decoded) || decoded.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(decoded)
+}
+
 fn page_params(params: &Value) -> Result<Option<Value>, ToolError> {
     let first = match params.get("paginated") {
         None => false,
@@ -181,7 +210,10 @@ fn page_params(params: &Value) -> Result<Option<Value>, ToolError> {
         }
     };
     Ok(match optional_cursor(params)? {
-        Some(cursor) => Some(json!({"cursor": cursor})),
+        Some(cursor) => {
+            let raw = request_cursor(cursor, crate::transport::max_message_bytes_from_env())?;
+            Some(json!({"cursor": raw}))
+        }
         None => first.then(|| json!({})),
     })
 }
@@ -240,6 +272,10 @@ fn build_paginated_page_value<T: Serialize>(
 ) -> Result<Value, McpError> {
     match next_cursor {
         None | Some(Value::Null) => Ok(json!({ field: items })),
+        Some(Value::String(next)) if needs_cursor_encoding(next) && !next.trim().is_empty() => {
+            let encoded = format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(next));
+            Ok(json!({ field: items, "nextCursor": encoded }))
+        }
         Some(Value::String(next)) if !next.trim().is_empty() => {
             Ok(json!({ field: items, "nextCursor": next }))
         }
@@ -344,219 +380,4 @@ pub(super) fn register_mcp_capability_tools(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::transport::McpTransport;
-
-    struct StubTransport {
-        responses: Mutex<VecDeque<Value>>,
-        sent: Arc<Mutex<Vec<Value>>>,
-        delay: Duration,
-    }
-
-    #[async_trait::async_trait]
-    impl McpTransport for StubTransport {
-        async fn start(&mut self) -> Result<(), McpError> {
-            Ok(())
-        }
-        async fn send(&mut self, message: Value) -> Result<(), McpError> {
-            self.sent.lock().expect("lock sent log").push(message);
-            Ok(())
-        }
-        async fn receive(&mut self) -> Result<Value, McpError> {
-            if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
-            }
-            self.responses
-                .lock()
-                .expect("lock stub responses")
-                .pop_front()
-                .ok_or(McpError::ConnectionClosed)
-        }
-        async fn close(&mut self) -> Result<(), McpError> {
-            Ok(())
-        }
-    }
-
-    fn rpc_ok(id: u64, result: Value) -> Value {
-        json!({"jsonrpc": "2.0", "id": id, "result": result})
-    }
-
-    async fn stub_client(
-        responses: Vec<Value>,
-        delay: Duration,
-    ) -> (McpClient, Arc<Mutex<Vec<Value>>>) {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mut transport = StubTransport {
-            responses: Mutex::new(VecDeque::from(responses)),
-            sent: Arc::clone(&sent),
-            delay,
-        };
-        transport.start().await.expect("start stub transport");
-        let mut client = McpClient::new(McpServerConfig::stdio("demo", vec![]));
-        client.transport = Some(Box::new(transport));
-        client.connected = true;
-        (client, sent)
-    }
-
-    #[test]
-    fn required_string_optional_cursor_and_schema_validation() {
-        assert_eq!(
-            required_string(&json!({"uri": " doc://a "}), "uri").expect("required uri"),
-            "doc://a"
-        );
-        assert!(required_string(&json!({"uri": "   "}), "uri").is_err());
-        assert!(required_string(&json!({}), "uri").is_err());
-        assert_eq!(optional_cursor(&json!({})).expect("absent cursor"), None);
-        assert_eq!(
-            optional_cursor(&json!({"cursor": null})).expect("null cursor"),
-            None
-        );
-        assert_eq!(
-            optional_cursor(&json!({"cursor": " page-2 "})).expect("opaque cursor"),
-            Some(" page-2 ")
-        );
-        assert!(optional_cursor(&json!({"cursor": "   "})).is_err());
-        assert!(optional_cursor(&json!({"cursor": 123})).is_err());
-        assert!(page_params(&json!({"paginated": 1})).is_err());
-        assert_eq!(page_params(&json!({"paginated": false})).unwrap(), None);
-        assert_eq!(optional_string_map(&json!({})).expect("absent args"), None);
-        assert_eq!(
-            optional_string_map(&json!({"arguments": null})).expect("null args"),
-            None
-        );
-        let args = optional_string_map(&json!({"arguments": {"topic": "rust"}}))
-            .expect("valid args")
-            .expect("expected map");
-        assert_eq!(args.get("topic").map(String::as_str), Some("rust"));
-        assert!(optional_string_map(&json!({"arguments": 42})).is_err());
-        assert!(optional_string_map(&json!({"arguments": {"topic": 42}})).is_err());
-        assert_eq!(
-            parse_capability_schema(json!("bad")).schema_type.as_deref(),
-            Some("object")
-        );
-        for op in [CapabilityOp::ListResources, CapabilityOp::ListPrompts] {
-            let schema = op.schema("tool".into(), "srv");
-            let props = schema.parameters.properties.expect("schema properties");
-            assert_eq!(props["cursor"]["type"], "string");
-            assert_eq!(props["paginated"]["type"], "boolean");
-            assert_eq!(schema.parameters.required, Some(vec![]));
-        }
-    }
-
-    #[tokio::test]
-    async fn request_first_page_then_follow_opaque_cursor() {
-        let (mut client, sent) = stub_client(
-            vec![
-                rpc_ok(1, json!({"resources": [], "nextCursor": " next "})),
-                rpc_ok(2, json!({"resources": []})),
-                rpc_ok(3, json!({"prompts": []})),
-            ],
-            Duration::ZERO,
-        )
-        .await;
-        let start = json!({"paginated": true});
-        let first = list_resources_value(&mut client, &start).await.unwrap();
-        let next = json!({"cursor": first["nextCursor"]});
-        let last = list_resources_value(&mut client, &next).await.unwrap();
-        assert_eq!(last, json!({"resources": []}));
-        let prompts = list_prompts_value(&mut client, &start).await.unwrap();
-        assert_eq!(prompts, json!({"prompts": []}));
-        let requests = sent.lock().unwrap().clone();
-        assert_eq!(requests[0]["params"], json!({}));
-        assert_eq!(requests[1]["params"]["cursor"], " next ");
-        assert_eq!(requests[2]["params"], json!({}));
-        client.disconnect().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn list_resources_and_prompts_forward_cursor_and_validate_pages() {
-        let (mut client, sent) = stub_client(
-            vec![
-                rpc_ok(
-                    1,
-                    json!({"resources": [{"uri": "doc://p2", "name": "P2"}], "nextCursor": "p3"}),
-                ),
-                rpc_ok(
-                    2,
-                    json!({"prompts": [{"name": "review"}], "nextCursor": null}),
-                ),
-                rpc_ok(
-                    3,
-                    json!({"resources": [{"uri": "doc://b", "name": "B"}], "nextCursor": "  "}),
-                ),
-                rpc_ok(4, json!({"wrong_key": []})),
-                rpc_ok(5, json!({"prompts": "not-an-array"})),
-            ],
-            Duration::ZERO,
-        )
-        .await;
-        let res = list_resources_value(&mut client, &json!({"cursor": " page-2 "}))
-            .await
-            .expect("paged resources");
-        assert_eq!(res["resources"][0]["uri"], "doc://p2");
-        assert_eq!(res["nextCursor"], "p3");
-        let pr = list_prompts_value(&mut client, &json!({"cursor": "p-cur"}))
-            .await
-            .expect("paged prompts");
-        assert_eq!(pr["prompts"][0]["name"], "review");
-        assert!(pr.get("nextCursor").is_none());
-        let reqs = sent.lock().expect("lock sent log").clone();
-        assert_eq!(reqs[0]["method"], "resources/list");
-        assert_eq!(reqs[0]["params"]["cursor"], " page-2 ");
-        assert_eq!(reqs[1]["method"], "prompts/list");
-        assert_eq!(reqs[1]["params"]["cursor"], "p-cur");
-        assert!(list_resources_value(&mut client, &json!({"cursor": "c3"}))
-            .await
-            .is_err());
-        assert!(list_resources_value(&mut client, &json!({"cursor": "c4"}))
-            .await
-            .is_err());
-        assert!(list_prompts_value(&mut client, &json!({"cursor": "c5"}))
-            .await
-            .is_err());
-        assert!(list_resources_value(&mut client, &json!({"cursor": 99}))
-            .await
-            .is_err());
-        client.disconnect().await.expect("disconnect stub client");
-    }
-
-    #[tokio::test]
-    async fn list_page_with_cursor_handles_modern_protocol_and_timeout() {
-        let (mut modern, _) = stub_client(
-            vec![rpc_ok(
-                1,
-                json!({"resultType": "complete", "resources": [{"uri": "doc://m", "name": "M"}], "nextCursor": "m2"}),
-            )],
-            Duration::ZERO,
-        )
-        .await;
-        modern.modern_http = true;
-        let page = list_page::<ResourceInfo>(
-            &mut modern,
-            "resources/list",
-            "resources",
-            json!({"cursor":"m1"}),
-        )
-        .await
-        .expect("modern paged resources");
-        assert_eq!(page["resources"][0]["uri"], "doc://m");
-        assert_eq!(page["nextCursor"], "m2");
-
-        let (mut slow, _) = stub_client(vec![], Duration::from_millis(200)).await;
-        slow.connect_timeout = Duration::from_millis(20);
-        let err = list_page::<ResourceInfo>(
-            &mut slow,
-            "resources/list",
-            "resources",
-            json!({"cursor":"t1"}),
-        )
-        .await
-        .expect_err("slow page times out");
-        assert!(matches!(err, McpError::ConnectionError(m) if m.contains("timed out")));
-    }
-}
+mod tests;
