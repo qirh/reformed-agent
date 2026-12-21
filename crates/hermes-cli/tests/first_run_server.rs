@@ -49,7 +49,10 @@ async fn start(mut command: Command, log: &Path, ready: &str) -> Child {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let transcript = fs::read_to_string(log).unwrap_or_default();
-        if transcript.contains(ready) {
+        if transcript
+            .split_inclusive('\n')
+            .any(|line| line.ends_with('\n') && line.contains(ready))
+        {
             return child;
         }
         if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
@@ -91,7 +94,7 @@ fn listening(pid: u32) -> Vec<String> {
 /// Redeem the test launch link only on the loopback port owned by this child.
 async fn dashboard_status(serve: Command, sandbox: &Path) -> String {
     let log = sandbox.join("serve.log");
-    let mut child = start(serve, &log, "Press Ctrl+C to stop the dashboard.").await;
+    let mut child = start(serve, &log, "/launch#ticket=").await;
     let sockets = listening(child.id().unwrap());
     assert_eq!(sockets.len(), 1);
     let (host, port) = sockets[0].split_once(':').unwrap();

@@ -432,31 +432,50 @@ async fn run_dashboard(cli: Cli, host: String, port: u16, no_open: bool) -> Resu
         listener.local_addr()?,
         running_gateway_pid,
     ));
-    // As `reformed webapp`: a link goes to a browser launcher only where the connection that
-    // spends it can be checked as this user's; elsewhere it is printed.
+    // Only launch the browser when the redeemer can be checked as this user.
     let open = !no_open && !hermes_cli::browser_open_disabled() && handoff::launch_links_checked();
-    let link = board.launch_link(open).map_err(AgentError::Config)?;
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(dashboard::serve(listener, board, async move {
-        let _ = stop_rx.await;
-    }));
-    tokio::task::yield_now().await;
-    if open && try_open_url(&link).is_ok() {
-        println!("Opened the dashboard in your browser.");
-    } else {
-        println!(
-            "Open the dashboard with this link within {} seconds. It works once and signs the browser in as you, so keep it private:",
-            handoff::LAUNCH_TTL.as_secs()
-        );
-        println!("  {link}");
-    }
+    let server = dashboard::serve(listener, std::sync::Arc::clone(&board), async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    tokio::pin!(server);
     println!("Press Ctrl+C to stop the dashboard.");
-    let _ = tokio::signal::ctrl_c().await;
-    let _ = stop_tx.send(());
-    server
-        .await
-        .map_err(|err| AgentError::Config(format!("dashboard server task failed: {err}")))?
-        .map_err(AgentError::from)
+    tokio::select! {
+        biased;
+        result = &mut server => result?,
+        shown = show_dashboard_link(&board, open) => {
+            shown?;
+            server.await?;
+        }
+    }
+    Ok(())
+}
+
+async fn show_dashboard_link(
+    board: &hermes_desktop_gateway::dashboard::Dashboard,
+    open: bool,
+) -> Result<(), AgentError> {
+    use hermes_desktop_gateway::webapp::handoff;
+
+    if open {
+        let link = board.launch_link(true).map_err(AgentError::Config)?;
+        if tokio::process::Command::from(hermes_cli::browser_open_command(&link))
+            .kill_on_drop(true)
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
+        {
+            println!("Opened the dashboard in your browser.");
+            return Ok(());
+        }
+    }
+    // A failed launcher can outlive its ticket. Start the printed ticket's lifetime here.
+    let link = board.launch_link(false).map_err(AgentError::Config)?;
+    println!(
+        "Open the dashboard with this link within {} seconds. It works once and signs the browser in as you, so keep it private:",
+        handoff::LAUNCH_TTL.as_secs()
+    );
+    println!("  {link}");
+    Ok(())
 }
 
 fn debug_paste_upload_request() -> reqwest::RequestBuilder {

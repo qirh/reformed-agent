@@ -82,6 +82,7 @@ pub type GatewayProbe = fn(&Path) -> std::io::Result<Option<u32>>;
 pub struct Dashboard {
     home: PathBuf,
     local: SocketAddr,
+    cookie_name: String,
     gateway: GatewayProbe,
     tickets: Tickets,
     sessions: Sessions,
@@ -119,6 +120,8 @@ impl Dashboard {
         Dashboard {
             home,
             local,
+            // Browsers share cookies across ports on the same host.
+            cookie_name: format!("ra_dashboard_{}", local.port()),
             gateway,
             tickets: Tickets::default(),
             sessions: Sessions::default(),
@@ -136,7 +139,8 @@ impl Dashboard {
     }
 
     fn signed_in(&self, headers: &HeaderMap) -> bool {
-        auth::session_cookie(headers).is_some_and(|id| self.sessions.check(id, Instant::now()))
+        auth::session_cookie(headers, &self.cookie_name)
+            .is_some_and(|id| self.sessions.check(id, Instant::now()))
     }
 
     fn page(&self, status: StatusCode, name: &str, context: Value) -> Response {
@@ -319,7 +323,10 @@ async fn redeem(
             let session = dashboard.sessions.start(Instant::now());
             (
                 StatusCode::NO_CONTENT,
-                [(header::SET_COOKIE, auth::cookie(&session))],
+                [(
+                    header::SET_COOKIE,
+                    auth::cookie(&dashboard.cookie_name, &session),
+                )],
             )
                 .into_response()
         }
@@ -344,12 +351,15 @@ fn same_user(client: SocketAddr, server: SocketAddr) -> bool {
 }
 
 async fn logout(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap) -> Response {
-    if let Some(id) = auth::session_cookie(&headers) {
+    if let Some(id) = auth::session_cookie(&headers, &dashboard.cookie_name) {
         dashboard.sessions.end(id);
     }
     (
         StatusCode::SEE_OTHER,
-        [(header::LOCATION, "/"), (header::SET_COOKIE, auth::CLEARED)],
+        [
+            (header::LOCATION, "/".to_owned()),
+            (header::SET_COOKIE, auth::cleared(&dashboard.cookie_name)),
+        ],
     )
         .into_response()
 }
@@ -388,7 +398,7 @@ fn render_status(dashboard: &Dashboard) -> Response {
     let config_path = dashboard.home.join("config.yaml");
     let config = match config_path.metadata() {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES => {
-            hermes_config::load_user_config_file(&config_path).ok()
+            hermes_config::loader::load_existing_user_config_file(&config_path).ok()
         }
         _ => None,
     };

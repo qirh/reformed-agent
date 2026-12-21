@@ -256,6 +256,8 @@ mod local_operator_commands {
 
     #[test]
     fn dashboard_opener_passes_one_url_argument_and_reports_errors() {
+        use hermes_cli::try_open_url;
+
         isolated(
             "dashboard_opener_passes_one_url_argument_and_reports_errors",
             |root| {
@@ -601,7 +603,7 @@ const SDP_COV_PASS: &str = "sdp_cov_pass";
 async fn run_cov_mode_child(mode: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let cli = cli_for(tmp.path());
-    if mode.starts_with("dashboard") {
+    if mode.starts_with("dashboard") && mode != "dashboard-stuck" {
         let no_open = mode == "dashboard-no-open";
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(800),
@@ -609,7 +611,7 @@ async fn run_cov_mode_child(mode: &str) {
         )
         .await;
     } else {
-        assert_eq!(mode, "logs-ctrl-c");
+        assert!(matches!(mode, "logs-ctrl-c" | "dashboard-stuck"));
         let log_dir = tmp.path().join("logs");
         std::fs::create_dir_all(&log_dir).unwrap();
         std::fs::write(log_dir.join("hermes.log"), "hello\n").unwrap();
@@ -627,7 +629,14 @@ async fn run_cov_mode_child(mode: &str) {
             assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
         };
         // Start waiting before the mock tail can signal readiness.
-        let ((), result) = tokio::join!(biased; interrupt, run_logs(cli, 5, true));
+        let command = async {
+            if mode == "dashboard-stuck" {
+                run_dashboard(cli, "127.0.0.1".into(), 0, false).await
+            } else {
+                run_logs(cli, 5, true).await
+            }
+        };
+        let ((), result) = tokio::join!(biased; interrupt, command);
         result.unwrap();
         assert!(ready_file.exists());
     }
@@ -651,6 +660,7 @@ fn run_cov_mode_parent(mode: &str, bin_name: &str, script: &str) {
         ))
         .arg("--nocapture")
         .env(SDP_COV_MODE, mode)
+        .env("HERMES_SDP_OPENED", bin_dir.path().join("opened"))
         .env("PATH", format!("{}:{orig_path}", bin_dir.path().display()))
         .env_remove("HERMES_NO_BROWSER");
     if mode == "dashboard-no-browser" {
@@ -673,11 +683,22 @@ fn run_cov_mode_parent(mode: &str, bin_name: &str, script: &str) {
     // wanted; otherwise, or when the browser does not open, it is printed.
     let opened = mode == "dashboard-opened"
         && hermes_desktop_gateway::webapp::handoff::launch_links_checked();
-    if opened {
+    if mode == "dashboard-stuck" {
+        assert!(stdout.contains("Press Ctrl+C to stop the dashboard."));
+        assert!(!stdout.contains("#ticket="));
+    } else if opened {
         assert!(stdout.contains("Opened the dashboard in your browser."));
         assert!(!stdout.contains("#ticket="));
     } else if mode.starts_with("dashboard") {
         assert!(stdout.contains("/launch#ticket="));
+        if mode == "dashboard" && hermes_desktop_gateway::webapp::handoff::launch_links_checked() {
+            let attempted = std::fs::read_to_string(bin_dir.path().join("opened")).unwrap();
+            assert!(attempted.contains("/launch#ticket="));
+            assert!(
+                !stdout.contains(attempted.trim()),
+                "reused a failed launch ticket"
+            );
+        }
     } else {
         assert!(stdout.contains("Stopped tailing logs."));
     }
@@ -692,8 +713,10 @@ async fn dashboard_auto_open_and_logs_follow_ctrl_c_subprocess() {
     }
 
     for (mode, bin_name, script) in [
-        ("dashboard", "xdg-open", "#!/bin/sh\nexit 1\n"),
+        ("dashboard", "xdg-open", "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$HERMES_SDP_OPENED\"\nexit 1\n"),
         ("dashboard-opened", "xdg-open", "#!/bin/sh\nexit 0\n"),
+        #[cfg(target_os = "linux")]
+        ("dashboard-stuck", "xdg-open", "#!/bin/sh\ntouch \"$HERMES_SDP_TAIL_READY\"\nexec sleep 30\n"),
         ("dashboard-no-open", "xdg-open", "#!/bin/sh\nexit 0\n"),
         ("dashboard-no-browser", "xdg-open", "#!/bin/sh\nexit 0\n"),
         (

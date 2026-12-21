@@ -98,26 +98,57 @@ fn a_new_session_reclaims_idle_slots_before_evicting_the_oldest() {
 
 #[test]
 fn the_session_cookie_is_found_by_its_exact_name() {
+    let name = "ra_dashboard_9119";
     let with = |values: &[&str]| {
         let mut headers = HeaderMap::new();
         for value in values {
             headers.append(header::COOKIE, value.parse().unwrap());
         }
-        auth::session_cookie(&headers).map(str::to_string)
+        auth::session_cookie(&headers, name).map(str::to_string)
     };
     assert_eq!(with(&[]), None);
-    assert_eq!(with(&["ra_dashboard=abc"]).as_deref(), Some("abc"));
+    assert_eq!(with(&["ra_dashboard_9119=abc"]).as_deref(), Some("abc"));
     assert_eq!(
-        with(&["a=1; ra_dashboard=abc; b=2"]).as_deref(),
+        with(&["a=1; ra_dashboard_9119=abc; b=2"]).as_deref(),
         Some("abc")
     );
-    assert_eq!(with(&["a=1", "ra_dashboard=abc"]).as_deref(), Some("abc"));
-    assert_eq!(with(&["xra_dashboard=abc; ra_dashboard2=def"]), None);
     assert_eq!(
-        auth::cookie("abc"),
-        "ra_dashboard=abc; HttpOnly; SameSite=Strict; Path=/"
+        with(&["a=1", "ra_dashboard_9119=abc"]).as_deref(),
+        Some("abc")
     );
-    assert!(auth::CLEARED.starts_with(&format!("{}=;", auth::COOKIE)));
+    assert_eq!(
+        with(&["xra_dashboard_9119=abc; ra_dashboard_91190=def"]),
+        None
+    );
+    assert_eq!(with(&["ra_dashboard=old; ra_dashboard_9120=other"]), None);
+    assert_eq!(
+        auth::cookie(name, "abc"),
+        "ra_dashboard_9119=abc; HttpOnly; SameSite=Strict; Path=/"
+    );
+    assert_eq!(
+        auth::cleared(name),
+        "ra_dashboard_9119=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    );
+}
+
+#[tokio::test]
+async fn dashboards_on_different_ports_sign_in_and_out_independently() {
+    let first = Served::start(PLAIN_CONFIG, stopped).await;
+    let second = Served::start(PLAIN_CONFIG, stopped).await;
+    let cookies = format!("{}; {}", first.sign_in().await, second.sign_in().await);
+    let headers = [("Cookie", cookies.as_str())];
+    for server in [&first, &second] {
+        assert_eq!(server.call("GET", "/", &headers).await.status, 200);
+    }
+    let out = first.post("/logout", &headers).await;
+    assert_eq!(
+        out.header("set-cookie"),
+        Some(auth::cleared(&first.dashboard.cookie_name))
+    );
+    assert_eq!(first.call("GET", "/", &headers).await.status, 401);
+    assert_eq!(second.call("GET", "/", &headers).await.status, 200);
+    first.stop().await;
+    second.stop().await;
 }
 
 #[tokio::test]
@@ -129,7 +160,7 @@ async fn a_launch_ticket_buys_one_strict_http_only_session() {
     first.assert_strict();
     let cookie = first.header("set-cookie").unwrap();
     let id = cookie
-        .strip_prefix("ra_dashboard=")
+        .strip_prefix(&format!("ra_dashboard_{}=", served.addr.port()))
         .and_then(|rest| rest.strip_suffix("; HttpOnly; SameSite=Strict; Path=/"))
         .unwrap();
     assert_eq!(id.len(), 43, "{cookie}");
@@ -192,7 +223,11 @@ async fn a_missing_wrong_or_signed_out_cookie_gets_the_sign_in_again_page() {
         !missing.body.contains("Sign out"),
         "no sign-out form while signed out"
     );
-    let wrong = format!("ra_dashboard={}", handoff::random_token());
+    let wrong = format!(
+        "{}={}",
+        served.dashboard.cookie_name,
+        handoff::random_token()
+    );
     assert_eq!(
         served
             .call("GET", "/", &[("Cookie", wrong.as_str())])

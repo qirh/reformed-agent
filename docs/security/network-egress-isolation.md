@@ -22,7 +22,7 @@ traffic is explicitly routed through an allowlisted path.
 ```text
 Docker network: internal, no internet
 
-  gateway (includes the local dashboard)
+  gateway
           |
           v
 
@@ -121,17 +121,15 @@ messaging platforms.
 
 ## Validation
 
-After starting the stack, verify that internet access is blocked where expected
-and internal service traffic still works:
+After starting the stack, check that the gateway is running and that only
+allowlisted traffic can leave through the proxy.
 
 ```bash
 docker --context orbstack compose exec gateway \
   curl -sf --max-time 5 https://example.com \
   && echo "FAIL: egress not blocked" || echo "OK: egress blocked"
 
-docker --context orbstack compose exec gateway \
-  curl -sf --max-time 5 http://127.0.0.1:9119/health \
-  && echo "OK: internal reachable" || echo "FAIL: dashboard unreachable"
+docker --context orbstack compose exec gateway reformed gateway status
 
 docker --context orbstack compose exec gateway \
   curl -sf --max-time 5 --proxy http://egress-proxy:3128 https://api.openai.com/v1/models \

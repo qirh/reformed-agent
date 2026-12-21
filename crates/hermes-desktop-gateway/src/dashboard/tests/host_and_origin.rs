@@ -95,7 +95,10 @@ async fn an_unsafe_method_needs_this_exact_origin() {
         let reply = served.post("/logout", extra).await;
         assert_eq!(reply.status, 303);
         assert_eq!(reply.header("location").as_deref(), Some("/"));
-        assert_eq!(reply.header("set-cookie").as_deref(), Some(auth::CLEARED));
+        assert_eq!(
+            reply.header("set-cookie"),
+            Some(auth::cleared(&served.dashboard.cookie_name))
+        );
         reply.assert_strict();
     }
     // A redemption with the right origin and a live ticket passes the same guard.

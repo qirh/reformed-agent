@@ -65,18 +65,19 @@ Opening any port on an internet facing machine is a security risk. You should no
 
 ## Running the dashboard
 
-Run the read-only [web dashboard](./features/web-dashboard.md) with `reformed dashboard`. It binds loopback only, so use the host network:
+The read-only [web dashboard](./features/web-dashboard.md) binds to loopback, so use the host network. To see the status of the running `reformed-agent` container above, share its PID namespace too. This lets the dashboard see processes in that container.
 
 ```sh
 docker run -it --rm \
   --network host \
+  --pid=container:reformed-agent \
   -v ~/.reformed-agent:/data \
   -e HERMES_UID="$(id -u)" \
   -e HERMES_GID="$(id -g)" \
   reformed-agent reformed dashboard --host 127.0.0.1 --no-open
 ```
 
-With `--no-open` the dashboard prints a one-use sign-in link. Open it in a browser on the same machine within 60 seconds.
+With `--no-open` the dashboard prints a one-use sign-in link. Open it in a browser on the same machine within 60 seconds. If the gateway is stopped, omit `--pid=container:reformed-agent` to run the dashboard alone.
 
 The dashboard refuses any host other than `127.0.0.1`, `::1` or `localhost`, with or without `--insecure`. It does not start the gateway or turn on the API server: this repository's `docker-compose.yml` runs `reformed gateway run`, and the API server is on only when `config.yaml` or `API_SERVER_ENABLED=true` turns it on. The Rust API server still refuses network-accessible binds without `API_SERVER_KEY`.
 
@@ -209,7 +210,7 @@ Direct `-e` flags override values from `.env`. This is useful for CI/CD or secre
 
 ## Docker Compose example
 
-For persistent deployment with both the gateway and dashboard, this repository's `docker-compose.yml` uses two services over the same image and data volume:
+The repository's `docker-compose.yml` runs the gateway alone. To run both services, use this example. The dashboard shares the gateway's data volume and PID namespace so it can check the recorded gateway PID.
 
 ```yaml
 services:
@@ -235,6 +236,7 @@ services:
     container_name: reformed-agent-dashboard
     restart: unless-stopped
     network_mode: host
+    pid: "service:gateway"
     depends_on:
       - gateway
     volumes: *profile-volume

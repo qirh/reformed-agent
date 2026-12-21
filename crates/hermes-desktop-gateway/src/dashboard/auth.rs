@@ -10,10 +10,6 @@ use subtle::ConstantTimeEq;
 
 use crate::webapp::handoff::random_token;
 
-/// The session cookie's name.
-pub const COOKIE: &str = "ra_dashboard";
-/// The `Set-Cookie` value that signs a browser out.
-pub const CLEARED: &str = "ra_dashboard=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 /// A session ends after this long without a request.
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
 /// A session ends this long after sign-in, however often it is used.
@@ -25,18 +21,22 @@ pub const MAX_FAILURES: usize = 10;
 pub const WINDOW: Duration = Duration::from_secs(60);
 
 /// The `Set-Cookie` value for session `id`: no `Max-Age`, so the browser drops it on exit.
-pub fn cookie(id: &str) -> String {
-    format!("{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/")
+pub fn cookie(name: &str, id: &str) -> String {
+    format!("{name}={id}; HttpOnly; SameSite=Strict; Path=/")
+}
+
+pub fn cleared(name: &str) -> String {
+    format!("{}; Max-Age=0", cookie(name, ""))
 }
 
 /// The session id the request's `Cookie` headers carry.
-pub fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+pub fn session_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 fn same(a: &str, b: &str) -> bool {

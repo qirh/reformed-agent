@@ -46,7 +46,7 @@ reformed dashboard --no-open
 - Whether the gateway is running, and its PID
 - The model and the enabled platforms, as `config.yaml` sets them
 
-Pages for sessions, scheduled jobs, logs and configuration (with secrets hidden) are planned. Every page is read-only: the dashboard changes nothing. To chat in a browser, use the Webapp (`reformed webapp`) or the desktop app.
+Pages for sessions, scheduled jobs, logs and configuration (with secrets hidden) are planned. Every page is read-only. Use the desktop app for chat.
 
 The themes, plugin tabs and REST API in [Extending the Dashboard](./extending-the-dashboard) describe upstream's dashboard. This dashboard has none of them.
 

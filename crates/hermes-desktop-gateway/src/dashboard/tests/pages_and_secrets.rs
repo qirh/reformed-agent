@@ -36,6 +36,18 @@ async fn the_launch_page_holds_no_credential_and_allows_only_its_script() {
     served.stop().await;
 }
 
+#[test]
+fn a_config_removed_after_the_size_check_is_unavailable() {
+    let dir = tempfile::tempdir().expect("empty profile");
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, "model: example\n").expect("fixture");
+    assert!(path.metadata().expect("metadata").is_file());
+    assert!(hermes_config::load_user_config_file(&path).is_ok());
+    std::fs::remove_file(&path).expect("remove fixture");
+    assert!(hermes_config::loader::load_existing_user_config_file(&path).is_err());
+    assert!(hermes_config::load_user_config_file(&path).is_ok());
+}
+
 /// Signs in to a dashboard serving `config` and returns its status page; the listener is stopped.
 async fn status_page(config: &str, gateway: GatewayProbe) -> Reply {
     let served = Served::start(config, gateway).await;
@@ -209,7 +221,10 @@ async fn no_page_shows_a_secret_from_config_or_env() {
     .unwrap();
     let ticket = served.ticket(false);
     let cookie = served.sign_in().await;
-    let id = cookie.strip_prefix("ra_dashboard=").unwrap().to_string();
+    let id = cookie
+        .strip_prefix(&format!("ra_dashboard_{}=", served.addr.port()))
+        .unwrap()
+        .to_string();
     let signed_in = served
         .call("GET", "/", &[("Cookie", cookie.as_str())])
         .await;
