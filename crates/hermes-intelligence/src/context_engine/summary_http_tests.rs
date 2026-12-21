@@ -112,9 +112,11 @@ fn validate_summary_endpoint_accepts_https_and_canonical_loopback() {
     assert!(local_v4.loopback);
     assert_eq!(local_v4.localhost_port, None);
 
-    let local_v6 = summary_http::validate_summary_endpoint("http://[::1]:8787/sum")
-        .expect("canonical ipv6 loopback");
-    assert!(local_v6.loopback);
+    for url in ["http://[::1]/sum", "http://[::1]:8787/sum"] {
+        let local_v6 =
+            summary_http::validate_summary_endpoint(url).expect("canonical ipv6 loopback");
+        assert!(local_v6.loopback);
+    }
 
     let localhost = summary_http::validate_summary_endpoint("http://localhost:8787/sum")
         .expect("canonical localhost loopback");
@@ -136,6 +138,7 @@ fn validate_summary_endpoint_rejects_malformed_userinfo_and_non_canonical_urls()
         with_creds.as_str(),
         "http://[::1/unclosed",
         "http://[::1]junk:8080",
+        "http://192.0.2.1/sum",
         "http://bad]host:8080",
         "http://:8080/sum",
         "https://summary.example:99999/v1",
@@ -180,6 +183,29 @@ fn summary_client_builders_handle_remote_loopback_and_invalid_config() {
         summary_http::finalize_summary_client(reqwest::Client::builder().user_agent("\n"))
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn summary_endpoint_accepts_the_exact_limit_for_fixed_and_chunked_json() {
+    assert_eq!(summary_http::MAX_SUMMARY_JSON_BYTES, 4_194_304);
+    let body = br#"{"summary":"ok"}"#;
+    let (addr, server) = start_summary_stub(vec![
+        StubReply::Fixed("200 OK", String::new(), body.to_vec()),
+        StubReply::Chunked(vec![body[..8].to_vec(), body[8..].to_vec()]),
+    ])
+    .await;
+    let url = format!("http://{addr}/sum");
+    for _ in 0..2 {
+        let summary = summary_http::request_summary_with_limits(
+            &url,
+            &json!({}),
+            Duration::from_secs(2),
+            body.len(),
+        )
+        .await;
+        assert_eq!(summary.as_deref(), Some("ok"));
+    }
+    assert_eq!(server.await.expect("stub join"), 2);
 }
 
 #[tokio::test]

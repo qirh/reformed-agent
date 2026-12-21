@@ -311,6 +311,13 @@ async fn image_source_loader_handles_remote_and_invalid_inputs() {
     assert_eq!(unnamed.filename, "image.png");
     assert_eq!(server.await.expect("server join"), 2);
 
+    let jpeg = http_ops::load_image_source_bytes("data:image/jpeg;base64,/9j/")
+        .await
+        .expect("JPEG data URI");
+    assert_eq!(jpeg.filename, "image.jpg");
+    assert_eq!(jpeg.mime, "image/jpeg");
+    assert_eq!(jpeg.bytes, [0xff, 0xd8, 0xff]);
+
     assert!(http_ops::load_image_source_bytes("").await.is_err());
     assert!(http_ops::load_image_source_bytes("data:no-comma")
         .await
