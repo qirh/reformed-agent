@@ -49,7 +49,7 @@ mod ssrf;
 mod store_guard;
 
 use super::store::{blocking, webapp_only, Served, StoreLock};
-use crate::webapp::api::{ApiError, ApiResult, Ctx};
+use crate::webapp::api::{ApiError, Ctx};
 use ssrf::{checked_addresses, normalize_url, own_address, stored_url};
 #[cfg(test)]
 use ssrf::{judge_address, judged};
@@ -688,7 +688,7 @@ fn answer(doc: &Map<String, Value>, extra: Option<(&str, Value)>) -> Value {
     out
 }
 
-async fn list_connections(served: Served, ctx: Ctx) -> ApiResult {
+async fn list_connections(served: Served, ctx: Ctx) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let path = store_path(&served);
     let doc = blocking(move || read_doc(&path).map(|(doc, _)| doc).map_err(ApiError::from)).await?;
@@ -700,7 +700,7 @@ async fn save_connection(
     served: Served,
     ctx: Ctx,
     body: Result<Json<Value>, JsonRejection>,
-) -> ApiResult {
+) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let Ok(Json(Value::Object(payload))) = body else {
         return Err(ApiError(
@@ -716,7 +716,11 @@ async fn save_connection(
     )))
 }
 
-async fn remove_connection(served: Served, ctx: Ctx, UrlPath(id): UrlPath<String>) -> ApiResult {
+async fn remove_connection(
+    served: Served,
+    ctx: Ctx,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let path = store_path(&served);
     let doc = blocking(move || remove(&path, &id).map_err(ApiError::from)).await?;
@@ -727,7 +731,7 @@ async fn set_last_used(
     served: Served,
     ctx: Ctx,
     body: Result<Json<Value>, JsonRejection>,
-) -> ApiResult {
+) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let id = body_str(body, "id");
     let path = store_path(&served);
@@ -739,7 +743,7 @@ async fn set_launch_mode(
     served: Served,
     ctx: Ctx,
     body: Result<Json<Value>, JsonRejection>,
-) -> ApiResult {
+) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let mode = body_str(body, "mode");
     let path = store_path(&served);
@@ -747,7 +751,11 @@ async fn set_launch_mode(
     Ok(Json(answer(&doc, None)))
 }
 
-async fn set_primary(served: Served, ctx: Ctx, UrlPath(id): UrlPath<String>) -> ApiResult {
+async fn set_primary(
+    served: Served,
+    ctx: Ctx,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let path = store_path(&served);
     let doc = blocking(move || name_entry(&path, "primary", &id).map_err(ApiError::from)).await?;
@@ -1270,7 +1278,7 @@ pub(crate) async fn probe(
     id: &str,
     spelled: &str,
     own: Option<SocketAddr>,
-) -> ApiResult {
+) -> Result<Json<Value>, ApiError> {
     // The relay matches `id` against the path as sent, so it refuses an id the request encodes;
     // the probe refuses it alike rather than use a credential the relay would not.
     if relay_target(&format!("{PREFIX}{spelled}/api/status"), None, id).is_none() {
@@ -1346,7 +1354,7 @@ async fn test_connection(
     UrlPath(id): UrlPath<String>,
     uri: Uri,
     headers: HeaderMap,
-) -> ApiResult {
+) -> Result<Json<Value>, ApiError> {
     webapp_only(&ctx)?;
     let spelled = uri
         .path()
