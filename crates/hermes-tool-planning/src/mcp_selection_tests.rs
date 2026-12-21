@@ -415,3 +415,70 @@ async fn measure_direct_selection_and_two_stage_gateway_losslessly() {
     assert!(sg_index_resp.len() < s_base / 15);
     assert!(g_prompt_mcp_only < 1_500);
 }
+
+#[test]
+fn unrelated_pin_exhausting_budget_still_preserves_top_matching_tool() {
+    let cfg = GatewayConfig::default();
+    let reg = Arc::new(ToolRegistry::new());
+    register_builtins(&reg);
+    register_tool(
+        &reg,
+        "mcp_weather_forecast",
+        "mcp-weather",
+        "Get local weather forecast.",
+        JsonSchema::new("object"),
+    );
+    register_tool(
+        &reg,
+        "mcp_journal_write",
+        "mcp-journal",
+        "Append a journal entry verbatim.",
+        JsonSchema::new("object"),
+    );
+    register_tool(
+        &reg,
+        "mcp_journal_read",
+        "mcp-journal",
+        "Read saved journal entries.",
+        JsonSchema::new("object"),
+    );
+
+    let unrelated_pins: HashSet<String> = ["mcp_weather_forecast".to_string()].into();
+    let mut req = McpSelectionRequest::new("journal", &unrelated_pins);
+    req.max_tools = Some(1);
+    req.soft_max_bytes = Some(1);
+    let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+    assert_eq!(report.selected_mcp_count, 2);
+    assert!(report
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_weather_forecast"));
+    assert!(report.schemas.iter().any(|s| s.name == "mcp_journal_read"));
+
+    // Even when `max_tools` allows more, only the floor matching tool exceeds the exhausted budget.
+    req.max_tools = Some(2);
+    let report_cap2 = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+    assert_eq!(report_cap2.selected_mcp_count, 2);
+
+    // When the pinned tool itself already matches the query, the soft budget stops extra tools.
+    let matching_pins: HashSet<String> = ["mcp_journal_write".to_string()].into();
+    let mut matching_pin_req = McpSelectionRequest::new("journal", &matching_pins);
+    matching_pin_req.max_tools = Some(2);
+    matching_pin_req.soft_max_bytes = Some(1);
+    let matching_pin_report = select_platform_tool_schemas(&cfg, "cli", &reg, &matching_pin_req);
+    assert_eq!(matching_pin_report.selected_mcp_count, 1);
+    assert!(matching_pin_report
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_journal_write"));
+
+    // Empty query with a pin already present satisfies the floor without adding over-budget tools.
+    let mut empty_pin_req = McpSelectionRequest::new("   ", &unrelated_pins);
+    empty_pin_req.soft_max_bytes = Some(1);
+    let empty_pin_report = select_platform_tool_schemas(&cfg, "cli", &reg, &empty_pin_req);
+    assert_eq!(empty_pin_report.selected_mcp_count, 1);
+    assert!(empty_pin_report
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_weather_forecast"));
+}

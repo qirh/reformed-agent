@@ -129,6 +129,9 @@ fn pick_lossless_mcp_tools(
         .collect();
     ranked.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
 
+    let pin_satisfies_floor = selected
+        .iter()
+        .any(|schema| tokens.is_empty() || score_candidate(schema, &normalized_query, &tokens) > 0);
     let mut mcp_bytes = serialized_json_bytes(&selected);
     let mut added_unpinned = 0usize;
     for (_, schema) in ranked {
@@ -142,7 +145,7 @@ fn pick_lossless_mcp_tools(
         let exceeds_budget = request
             .soft_max_bytes
             .is_some_and(|budget| next_bytes > budget);
-        if exceeds_budget && !selected.is_empty() {
+        if exceeds_budget && (pin_satisfies_floor || added_unpinned > 0) {
             continue;
         }
         mcp_bytes = next_bytes;
