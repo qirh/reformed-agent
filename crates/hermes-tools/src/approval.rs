@@ -952,6 +952,12 @@ fn hardline_text_reason(
     if HARDLINE_REDIRECT_BLOCK_DEVICE.is_match(&normalized) {
         return Some("shell redirection to a block device");
     }
+    if COLON_DEVICE_REDIRECT
+        .captures_iter(&normalized)
+        .any(|m| !matches!(&m[1], "/dev/null" | "/dev/stderr" | "/dev/stdout"))
+    {
+        return Some("shell redirection to an unrecognised device");
+    }
     if HARDLINE_KILL_ALL.is_match(&normalized) {
         return Some("system-wide kill");
     }

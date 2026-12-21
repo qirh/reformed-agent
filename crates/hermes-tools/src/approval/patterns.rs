@@ -28,7 +28,9 @@ static CONFIRM_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // Process killing
         Regex::new(r"(?i)\bkill\s+-9\b").unwrap(),
         Regex::new(r"(?i)\bkillall\s+(?:-[A-Za-z]*9|-[A-Za-z]*KILL|-[A-Za-z]*SIGKILL|-s\s+(?:9|KILL)|-r\b)").unwrap(),
-        // Disk format checks use decoded command words in pipe_shell::command_lines.
+        // Disk operations. Format targets are checked on decoded command words
+        // in pipe_shell::command_lines.
+        Regex::new(r"(?i)\bformat-volume\b").unwrap(),
         Regex::new(r"(?is)\bdd\s+.*(?:if=/dev/|of=)").unwrap(),
         Regex::new(r"(?i)\bchmod\s+(?:-[A-Za-z]*R[A-Za-z]*\s+|--recursive\s+)?777\s").unwrap(),
         // Cron modifications
@@ -69,6 +71,9 @@ static CONFIRM_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
+static COLON_DEVICE_REDIRECT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i):\s*>\s*(/dev/[^\s;&|<>]*)").unwrap());
+
 static HARDLINE_RM_PROTECTED_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)\brm\s+(?:-[A-Za-z]*r[A-Za-z]*f[A-Za-z]*|-[A-Za-z]*f[A-Za-z]*r[A-Za-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:/|/\*|/(?:home|etc|usr|var|boot|bin)(?:/\*)?|~(?:/|/\*|\*)?|\$HOME)(?:$|[\s)`'"])"#,
@@ -76,7 +81,10 @@ static HARDLINE_RM_PROTECTED_PATH: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static BLOCK_DEVICE_PATH: &str = r"/dev/(?:sd[a-z]\d*|hd[a-z]\d*|nvme\d+n\d+(?:p\d+)?)\b";
+static BLOCK_DEVICE_PATH: &str = concat!(
+    r"/dev/(?:(?:sd|hd|vd|xvd)[a-z]+\d*|",
+    r"(?:nvme\d+n\d+|mmcblk\d+)(?:p\d+)?)\b",
+);
 
 static HARDLINE_MKFS_BLOCK_DEVICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
