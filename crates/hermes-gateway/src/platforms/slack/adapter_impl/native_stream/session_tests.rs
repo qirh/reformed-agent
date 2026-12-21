@@ -2,7 +2,7 @@ use serde_json::json;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::super::native_stream_tests::{mount_json_posts, test_slack_adapter};
+use super::super::native_stream_tests::{mount_json_posts, mount_status_post, test_slack_adapter};
 use super::*;
 use crate::platforms::slack::{BlockElement, BlockKitMessage, TextObject};
 
@@ -87,6 +87,13 @@ async fn native_session_coalesces_deltas_and_finishes_with_blocks() {
     assert_eq!(session.state(), SlackStreamState::Finished);
     assert_eq!(summary.content, "abcdefghijkl");
     assert_eq!(summary.chunks_sent, 3);
+    let summary_debug = format!("{summary:?}");
+    assert!(summary_debug.contains("chunks_sent: 3"));
+    assert!(!summary_debug.contains("abcdefghijkl"));
+    let options_debug = format!("{stop_opts:?}");
+    assert!(options_debug.contains("has_blocks: true"));
+    assert!(!options_debug.contains("kl"));
+    assert!(!options_debug.contains("copy_answer"));
     assert!(session.append("x").await.is_err());
     assert!(session.flush().await.is_err());
     assert!(session
@@ -94,6 +101,45 @@ async fn native_session_coalesces_deltas_and_finishes_with_blocks() {
         .await
         .is_err());
     assert!(session.cancel().await.is_err());
+}
+
+#[tokio::test]
+async fn stream_errors_do_not_echo_response_values() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    let request = SlackStartStreamRequest::new("C1");
+    for (body, expected) in [
+        (
+            json!({"ok":false, "error":"private_message"}),
+            "error: unknown",
+        ),
+        (json!({"ok":"private_message"}), "response: line 1 column"),
+    ] {
+        let response = ResponseTemplate::new(200).set_body_json(body);
+        mount_status_post(&server, "/chat.startStream", response).await;
+        let err = adapter.start_stream(&request).await.unwrap_err();
+        let diagnostic = format!("{err:?}");
+        assert_eq!(diagnostic, err.to_string());
+        assert!(!diagnostic.contains("private_message"));
+        assert!(diagnostic.contains(expected));
+        server.verify().await;
+        server.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn fallback_errors_do_not_echo_messages() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    let body = json!({"ok":false,"error":"private message"});
+    let response = ResponseTemplate::new(200).set_body_json(body);
+    mount_status_post(&server, "/chat.postMessage", response).await;
+    let err = adapter
+        .post_message("C1", "private message", None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("chat.postMessage error: unknown"));
+    assert!(!err.to_string().contains("private message"));
 }
 
 async fn native_test_server(
@@ -362,8 +408,8 @@ async fn native_session_restores_pending_buffer_when_stop_fails() {
         .await;
 
     let req = SlackStartStreamRequest::new("C2")
-        .with_max_chunk_bytes(4)
-        .with_buffer_threshold_bytes(4);
+        .with_max_chunk_bytes(3)
+        .with_buffer_threshold_bytes(3);
     let mut session = adapter.start_or_fallback_stream(&req).await.expect("start");
     session.append("12").await.expect("buffer pending");
     let stop_opts = SlackStopStreamOptions::new().with_final_text("3");

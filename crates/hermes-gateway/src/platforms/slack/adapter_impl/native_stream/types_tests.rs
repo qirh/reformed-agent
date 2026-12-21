@@ -146,14 +146,18 @@ async fn resume_oversized_fallback_start_sends_only_the_unacknowledged_suffix() 
     let end = "c".repeat(4000);
     let text = format!("{prefix}{next}{end}界");
     mount_partial_fallback(&server, &prefix, &next).await;
-    let req = SlackStartStreamRequest::new("C1").with_initial_text(&text);
+    let req = SlackStartStreamRequest::new("C1")
+        .with_max_total_bytes(text.len())
+        .with_initial_text(&text);
     let err = adapter.start_or_fallback_stream(&req).await.unwrap_err();
     assert!(std::error::Error::source(&err)
         .unwrap()
         .to_string()
         .contains("temporary_failure"));
-    assert!(err.to_string().contains("Partial fallback delivery"));
-    assert!(!format!("{err:?}").contains(&prefix));
+    let diagnostic = format!("{err:?}");
+    assert_eq!(diagnostic, err.to_string());
+    assert!(diagnostic.contains("Partial fallback delivery"));
+    assert!(!diagnostic.contains(&prefix));
     let SlackStreamStartError::PartialFallback { mut session, .. } = err else {
         panic!("expected the partial session");
     };
@@ -200,8 +204,10 @@ async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_star
             adapter.start_stream(&req).await.unwrap_err()
         };
         assert!(err.source().unwrap().to_string().contains("retry after 7s"));
-        assert!(err.to_string().contains("stop_failed"));
-        assert!(!format!("{err:?}").contains("secret"));
+        let diagnostic = format!("{err:?}");
+        assert_eq!(diagnostic, err.to_string());
+        assert!(diagnostic.contains("stop_failed"));
+        assert!(!diagnostic.contains("secret"));
         let SlackStreamStartError::Unclosed {
             append, mut handle, ..
         } = err
@@ -216,6 +222,12 @@ async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_star
         ));
         assert_eq!(handle.ts(), "7.02");
         assert_eq!(handle.streamed_content(), "secret");
+        let request_debug = format!("{req:?}");
+        assert!(request_debug.contains("max_chunk_bytes: 6"));
+        assert!(!request_debug.contains("secret"));
+        let handle_debug = format!("{handle:?}");
+        assert!(handle_debug.contains("stopped: false"));
+        assert!(!handle_debug.contains("secret"));
         server.verify().await;
         server.reset().await;
         mount_json_posts(&server, &[("/chat.stopStream", stop, json!({"ok":true}))]).await;
@@ -319,7 +331,25 @@ fn request_bounds_clamp_safely() {
     assert_eq!(low.effective_max_total_bytes(), 1);
 
     let high = SlackStartStreamRequest::new("C1").with_max_chunk_bytes(99_999);
-    assert_eq!(high.effective_chunk_bytes(), SLACK_STREAM_MAX_CHUNK_BYTES);
+    assert_eq!(high.effective_chunk_bytes(), 12_000);
+    assert_eq!(high.effective_max_total_bytes(), 262_144);
+}
+
+#[test]
+fn stop_block_limit_counts_the_json_array_and_string_delimiters() {
+    let exact = json!(["x".repeat(65_532)]);
+    assert_eq!(validate_stop_blocks(Some(&exact)).unwrap(), Some(&exact));
+    let too_long = json!(["x".repeat(65_533)]);
+    assert!(validate_stop_blocks(Some(&too_long)).is_err());
+}
+
+#[test]
+fn non_chat_failures_preserve_the_service_error_code() {
+    let err =
+        crate::platforms::slack::adapter_impl::slack_api_error("reactions.add", "already_reacted");
+    assert!(err
+        .to_string()
+        .contains("reactions.add error: already_reacted"));
 }
 
 #[test]
@@ -353,9 +383,9 @@ async fn bounded_capability_cache_evicts_lowest_channel_without_poisoning_adapte
     cache
         .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C1", 2)
         .await;
-    // Duplicate channel insert at cap must not evict sibling entries.
+    // Repeating C2 at capacity must not evict the lowest ID, C1.
     cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C1", 2)
+        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C2", 2)
         .await;
     assert!(cache.is_unsupported("C1").await);
     assert!(cache.is_unsupported("C2").await);
@@ -459,7 +489,7 @@ async fn transport_refused_and_truncated_body_return_send_failed() {
 #[tokio::test]
 async fn oversized_stream_response_body_is_rejected_before_json_parse() {
     let server = MockServer::start().await;
-    let oversized = "x".repeat(MAX_STREAM_RESPONSE_BYTES + 1);
+    let oversized = "x".repeat(65_537);
     mount_status_post(
         &server,
         "/chat.startStream",
@@ -473,4 +503,23 @@ async fn oversized_stream_response_body_is_rejected_before_json_parse() {
         .await
         .expect_err("oversized response body must fail");
     assert!(err.to_string().contains("response exceeded"));
+}
+
+#[tokio::test]
+async fn stream_response_accepts_exactly_sixty_four_kib() {
+    let server = MockServer::start().await;
+    let mut body = br#"{"ok":true,"ts":"1.0"}"#.to_vec();
+    body.resize(65_536, b' ');
+    mount_status_post(
+        &server,
+        "/chat.startStream",
+        ResponseTemplate::new(200).set_body_bytes(body),
+    )
+    .await;
+    let adapter = test_slack_adapter(server.uri());
+    let handle = adapter
+        .start_stream(&SlackStartStreamRequest::new("C1"))
+        .await
+        .unwrap();
+    assert_eq!(handle.ts(), "1.0");
 }

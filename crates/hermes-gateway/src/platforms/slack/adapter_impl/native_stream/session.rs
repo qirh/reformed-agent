@@ -34,7 +34,7 @@ pub enum SlackStreamState {
 }
 
 /// Summary returned when a `SlackStreamSession` finishes cleanly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlackStreamSummary {
     /// Delivery transport used for this stream.
     pub mode: SlackStreamMode,
@@ -50,7 +50,15 @@ pub struct SlackStreamSummary {
     pub chunks_sent: usize,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for SlackStreamSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlackStreamSummary")
+            .field("mode", &self.mode)
+            .field("chunks_sent", &self.chunks_sent)
+            .finish_non_exhaustive()
+    }
+}
+
 struct FallbackStreamState {
     channel: String,
     thread_ts: Option<String>,
@@ -141,7 +149,6 @@ impl FallbackStreamState {
     }
 }
 
-#[derive(Debug)]
 enum SessionBackend {
     Native(SlackNativeStreamHandle),
     Fallback(FallbackStreamState),
@@ -164,14 +171,11 @@ impl fmt::Debug for SlackStreamSession<'_> {
         f.debug_struct("SlackStreamSession")
             .field("mode", &self.mode())
             .field("state", &self.state)
-            .field("channel", &self.channel())
-            .field("ts", &self.ts())
-            .field("thread_ts", &self.thread_ts())
             .field("pending_bytes", &self.pending_buffer.len())
             .field("chunk_limit_bytes", &self.chunk_limit_bytes)
             .field("buffer_threshold_bytes", &self.buffer_threshold_bytes)
             .field("max_total_bytes", &self.max_total_bytes)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

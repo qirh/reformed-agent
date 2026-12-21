@@ -2,6 +2,7 @@
 //! for Slack native AI streaming.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use hermes_core::errors::GatewayError;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -124,7 +125,7 @@ impl StreamApiError {
 
 /// Parameters for starting a Slack native AI stream (`chat.startStream`)
 /// or a unified `SlackStreamSession` with automatic capability fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlackStartStreamRequest {
     /// Target Slack channel ID.
     pub channel: String,
@@ -142,6 +143,15 @@ pub struct SlackStartStreamRequest {
     pub buffer_threshold_bytes: usize,
     /// Maximum total UTF-8 bytes accepted by a single stream session.
     pub max_total_bytes: usize,
+}
+
+impl fmt::Debug for SlackStartStreamRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlackStartStreamRequest")
+            .field("max_chunk_bytes", &self.max_chunk_bytes)
+            .field("max_total_bytes", &self.max_total_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SlackStartStreamRequest {
@@ -227,12 +237,21 @@ impl SlackStartStreamRequest {
 }
 
 /// Finalisation options for `chat.stopStream` and `SlackStreamSession::finish`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct SlackStopStreamOptions {
     /// Optional final text/markdown delta appended before stopping the stream.
     pub final_text: Option<String>,
     /// Optional Block Kit blocks (feedback buttons, actions, context) attached on stop.
     pub blocks: Option<Value>,
+}
+
+impl fmt::Debug for SlackStopStreamOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlackStopStreamOptions")
+            .field("has_text", &self.final_text.is_some())
+            .field("has_blocks", &self.blocks.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SlackStopStreamOptions {
@@ -266,7 +285,7 @@ impl SlackStopStreamOptions {
 
 /// Active handle returned by `SlackAdapter::start_stream` (`chat.startStream`).
 /// Keep one owner for the stream identity, delivered text and stop state.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct SlackNativeStreamHandle {
     /// Channel ID returned by Slack (or the requested channel ID).
     pub(super) channel: String,
@@ -280,6 +299,15 @@ pub struct SlackNativeStreamHandle {
     pub(super) max_chunk_bytes: usize,
     pub(super) max_total_bytes: usize,
     pub(super) stopped: bool,
+}
+
+impl fmt::Debug for SlackNativeStreamHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlackNativeStreamHandle")
+            .field("chunks_sent", &self.chunks_sent)
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SlackNativeStreamHandle {
@@ -449,9 +477,7 @@ fn classify_slack_error_payload(
             reason: reason.to_string(),
         };
     }
-    StreamApiError::Fatal(GatewayError::SendFailed(format!(
-        "Slack {method} error: {error_code}"
-    )))
+    StreamApiError::Fatal(super::super::slack_api_error(method, error_code))
 }
 
 fn decode_parsed_stream_response(
@@ -489,7 +515,9 @@ pub(super) fn decode_stream_response(
         Ok(result) => decode_parsed_stream_response(method, status, retry_after, result),
         Err(parse_err) if status.is_success() => {
             Err(StreamApiError::Fatal(GatewayError::SendFailed(format!(
-                "Failed to parse Slack {method} response: {parse_err}"
+                "Failed to parse Slack {method} response: line {} column {}",
+                parse_err.line(),
+                parse_err.column()
             ))))
         }
         Err(_) => Err(classify_http_status_error(method, status)),

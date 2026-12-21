@@ -507,15 +507,40 @@ impl SlackAdapter {
         })?;
 
         if !result.ok {
-            return Err(GatewayError::SendFailed(format!(
-                "Slack {} error: {}",
+            return Err(slack_api_error(
                 method,
-                result.error.unwrap_or_else(|| "unknown".into())
-            )));
+                result.error.as_deref().unwrap_or("unknown"),
+            ));
         }
 
         Ok(result)
     }
+}
+
+fn slack_api_error(method: &str, code: &str) -> GatewayError {
+    // Chat responses may echo message text in the error field.
+    let reason = match code {
+        "channel_not_found"
+        | "invalid_auth"
+        | "invalid_thread_ts"
+        | "invalid_blocks"
+        | "not_in_channel"
+        | "missing_scope"
+        | "not_authed"
+        | "token_revoked"
+        | "message_not_found"
+        | "cant_update_message"
+        | "msg_too_long"
+        | "ratelimited"
+        | "internal"
+        | "internal_error"
+        | "stop_failed"
+        | "temporary_failure"
+        | "service_unavailable" => code,
+        _ if method.starts_with("chat.") => "unknown",
+        _ => code,
+    };
+    GatewayError::SendFailed(format!("Slack {method} error: {reason}"))
 }
 
 fn parse_slack_message_event(event: &serde_json::Value) -> Option<IncomingSlackMessage> {
