@@ -229,6 +229,13 @@ impl SlackAdapter {
     }
 
     /// Open a Slack native AI stream via `chat.startStream`.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Await startup to completion. Dropping this future after Slack accepts
+    /// a chunk can leave the stream open without returning its handle. Retrying
+    /// the request can repeat accepted text. To cancel, await the result and
+    /// close any live handle with [`Self::stop_stream`].
     pub async fn start_stream(
         &self,
         request: &SlackStartStreamRequest,
@@ -301,6 +308,12 @@ impl SlackAdapter {
 
     /// Use posted messages and edits if the initial text cannot fit one native
     /// stream or Slack does not support native streaming for this channel.
+    ///
+    /// # Cancellation safety
+    ///
+    /// As with [`Self::start_stream`], dropping this future can leave a native
+    /// stream open. It can also lose track of fallback posts and duplicate them
+    /// on retry. Await startup before calling [`SlackStreamSession::cancel`].
     pub async fn start_or_fallback_stream<'a>(
         &'a self,
         request: &SlackStartStreamRequest,
