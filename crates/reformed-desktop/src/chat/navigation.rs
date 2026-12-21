@@ -126,7 +126,7 @@ impl ChatState {
                 Speaker::User => Role::User,
                 Speaker::Assistant => Role::Assistant,
             };
-            self.restore_message(role, &message.content, message.partial);
+            self.restore_history_row(role, &message.content, message.partial);
         }
         // Catch events between the server's snapshot and our switch, then load defaults.
         self.last_error = None;
