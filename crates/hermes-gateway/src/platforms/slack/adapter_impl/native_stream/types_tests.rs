@@ -38,6 +38,82 @@ async fn mount_failed_start(server: &MockServer, stop: &serde_json::Value) {
 }
 
 #[tokio::test]
+async fn first_fallback_post_failure_has_no_progress_to_resume() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    mount_status_post(&server, "/chat.postMessage", ResponseTemplate::new(503)).await;
+    let req = SlackStartStreamRequest::new("C1").with_initial_text("a".repeat(12_001));
+    let err = adapter.start_or_fallback_stream(&req).await.unwrap_err();
+    assert!(matches!(err, SlackStreamStartError::Request(_)));
+}
+
+fn fallback_reply(text: &str) -> serde_json::Value {
+    json!({"channel":"C1", "thread_ts":"1.0", "text":text})
+}
+
+async fn mount_partial_fallback(server: &MockServer, prefix: &str, next: &str) {
+    let post = "/chat.postMessage";
+    let first = json!({"channel":"C1", "text":prefix});
+    mount_json_posts(
+        server,
+        &[
+            (post, first, json!({"ok":true,"ts":"1.0"})),
+            (
+                post,
+                fallback_reply(next),
+                json!({"ok":false,"error":"temporary_failure"}),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn resume_oversized_fallback_start_sends_only_the_unacknowledged_suffix() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    let prefix = "a".repeat(4000);
+    let next = "b".repeat(4000);
+    let end = "c".repeat(4000);
+    let text = format!("{prefix}{next}{end}界");
+    mount_partial_fallback(&server, &prefix, &next).await;
+    let req = SlackStartStreamRequest::new("C1").with_initial_text(&text);
+    let err = adapter.start_or_fallback_stream(&req).await.unwrap_err();
+    assert!(std::error::Error::source(&err)
+        .unwrap()
+        .to_string()
+        .contains("temporary_failure"));
+    assert!(err.to_string().contains("Partial fallback delivery"));
+    assert!(!format!("{err:?}").contains(&prefix));
+    let SlackStreamStartError::PartialFallback { mut session, .. } = err else {
+        panic!("expected the partial session");
+    };
+    assert_eq!(session.ts(), Some("1.0"));
+    assert_eq!(session.delivered_content(), prefix);
+    assert_eq!(session.pending_bytes(), text.len() - prefix.len());
+    server.verify().await;
+    server.reset().await;
+    let post = "/chat.postMessage";
+    mount_json_posts(
+        &server,
+        &[
+            (post, fallback_reply(&next), json!({"ok":true,"ts":"2.0"})),
+            (post, fallback_reply(&end), json!({"ok":true,"ts":"3.0"})),
+            (post, fallback_reply("界"), json!({"ok":true,"ts":"4.0"})),
+        ],
+    )
+    .await;
+    let summary = session
+        .finish(&SlackStopStreamOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(summary.content, text);
+    assert_eq!(summary.chunks_sent, 4);
+    assert_eq!(summary.thread_ts.as_deref(), Some("1.0"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_start() {
     use std::error::Error;
 

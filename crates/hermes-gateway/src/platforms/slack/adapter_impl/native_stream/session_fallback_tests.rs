@@ -9,7 +9,6 @@ use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::super::native_stream_tests::{mount_json_posts, mount_status_post, test_slack_adapter};
-use super::super::SlackStreamStartError;
 use super::*;
 use crate::platforms::slack::BlockKitMessage;
 
@@ -41,7 +40,7 @@ async fn start_with_warn_capture<'a>(
     adapter: &'a SlackAdapter,
     req: &SlackStartStreamRequest,
     warn_hits: &Arc<AtomicUsize>,
-) -> Result<SlackStreamSession<'a>, SlackStreamStartError> {
+) -> Result<SlackStreamSession<'a>, SlackStreamStartError<'a>> {
     async {
         tracing::callsite::rebuild_interest_cache();
         adapter.start_or_fallback_stream(req).await
@@ -61,33 +60,20 @@ fn counting_warn_subscriber_exercises_span_hooks() {
     });
 }
 
-const FALLBACK_CASES: &[(u16, &str, bool)] = &[
-    (200, r#"{"ok":false,"error":"unknown_method"}"#, true),
-    (
-        200,
-        r#"{"ok":false,"error":"not_allowed_token_type"}"#,
-        true,
-    ),
-    (200, r#"{"ok":false,"error":"missing_scope"}"#, true),
-    (
-        200,
-        r#"{"ok":false,"error":"channel_type_not_supported"}"#,
-        false,
-    ),
-    (
-        200,
-        r#"{"ok":false,"error":"method_not_supported_for_channel_type"}"#,
-        false,
-    ),
-    (404, "Not Found", true),
-    (501, "Not Implemented", true),
-];
-
 #[tokio::test]
 async fn unsupported_errors_auto_fallback_and_cache_by_scope() {
-    for &(status, body, expect_other_channel_cached) in FALLBACK_CASES {
-        assert_fallback_case(status, body, expect_other_channel_cached).await;
+    for (code, adapter_wide) in [
+        ("unknown_method", true),
+        ("not_allowed_token_type", true),
+        ("missing_scope", true),
+        ("channel_type_not_supported", false),
+        ("method_not_supported_for_channel_type", false),
+    ] {
+        let body = json!({"ok": false, "error": code}).to_string();
+        assert_fallback_case(200, &body, adapter_wide).await;
     }
+    assert_fallback_case(404, "Not Found", true).await;
+    assert_fallback_case(501, "Not Implemented", true).await;
 }
 
 async fn assert_fallback_case(status: u16, body: &str, expect_other_channel_cached: bool) {

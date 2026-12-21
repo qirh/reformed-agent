@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::types::{normalize_optional_field, validate_stop_blocks};
 use super::{
     SlackAdapter, SlackNativeStreamHandle, SlackStartStreamRequest, SlackStopStreamOptions,
+    SlackStreamStartError,
 };
 use crate::platforms::slack::{split_message, MAX_MESSAGE_LENGTH};
 
@@ -196,16 +197,11 @@ impl<'adapter> SlackStreamSession<'adapter> {
         adapter: &'adapter SlackAdapter,
         request: &SlackStartStreamRequest,
         channel: &str,
-    ) -> Result<Self, GatewayError> {
+    ) -> Result<Self, SlackStreamStartError<'adapter>> {
         let chunk_limit_bytes = request.effective_chunk_bytes().min(MAX_MESSAGE_LENGTH);
         let thread_ts = normalize_optional_field(request.thread_ts.as_deref()).map(str::to_string);
-        let mut fallback = FallbackStreamState::new(channel, thread_ts, chunk_limit_bytes);
-        if let Some(initial) = request.initial_text.as_deref().filter(|s| !s.is_empty()) {
-            for chunk in split_message(initial, chunk_limit_bytes) {
-                fallback.deliver_chunk(adapter, &chunk).await?;
-            }
-        }
-        Ok(Self {
+        let fallback = FallbackStreamState::new(channel, thread_ts, chunk_limit_bytes);
+        let mut session = Self {
             adapter,
             backend: SessionBackend::Fallback(fallback),
             state: SlackStreamState::Active,
@@ -213,7 +209,23 @@ impl<'adapter> SlackStreamSession<'adapter> {
             chunk_limit_bytes,
             buffer_threshold_bytes: request.effective_buffer_threshold().min(chunk_limit_bytes),
             max_total_bytes: request.effective_max_total_bytes(),
-        })
+        };
+        if let Some(initial) = request.initial_text.as_deref().filter(|s| !s.is_empty()) {
+            for chunk in split_message(initial, chunk_limit_bytes) {
+                if let Err(error) = session.deliver_single_chunk(&chunk).await {
+                    let sent = session.delivered_content().len();
+                    if sent == 0 {
+                        return Err(error.into());
+                    }
+                    session.pending_buffer.push_str(&initial[sent..]);
+                    return Err(SlackStreamStartError::PartialFallback {
+                        error,
+                        session: Box::new(session),
+                    });
+                }
+            }
+        }
+        Ok(session)
     }
 
     /// Delivery transport mode of this session.
