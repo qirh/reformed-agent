@@ -16,8 +16,8 @@ exclude_globs = [
 # Equivalent mutant: no input can tell it apart from the original.
 # - positive_duration_until: at target == now the duration is zero, which
 #   clamp_positive rejects.
-# Hanging mutants: the mutated code loops without yielding, so the test run
-# never ends and cargo-mutants reports a timeout whatever the tests assert.
+# Hanging mutants: the mutated code never finishes, so cargo-mutants times out.
+# - retry_sqlite_busy: an unconditional guard retries permanent errors forever.
 # - SseEvents::next returning a constant event keeps every
 #   `while let Some(..) = events.next().await` reader spinning. The `None`
 #   mutant stays in the gate.
@@ -27,6 +27,7 @@ exclude_re = [
     "error_body_reset\\.rs:.*replace > with >= in positive_duration_until",
     # Hangs: `+` to `-` in the token start can leave `cursor` unchanged, so the `while let` scan finds the same match for ever.
     "http_guard\\.rs:\\d+:43: replace \\+ with - in redact_bearer_tokens$",
+    "webhook_replay\\.rs:.*replace match guard .* with true in retry_sqlite_busy",
     "sse_buffer\\.rs:.*replace SseEvents::next -> .* with Some\\(Ok\\(",
     "sse_buffer\\.rs:.*replace \\+ with \\* in SseBuffer::push$",
 ]
