@@ -46,6 +46,9 @@ mod admissions_restart_tests;
 mod admissions_tests;
 mod branch;
 mod canonical;
+mod catalog_mcp_rpc;
+#[cfg(test)]
+mod catalog_mcp_rpc_tests;
 mod catalogue;
 #[cfg(test)]
 mod code_index_tests;
@@ -330,6 +333,7 @@ pub(crate) fn ready(result: Result<Value, RpcError>) -> Reply {
 const AREAS: &[&[(&str, Handler)]] = &[
     METHODS,
     branch::METHODS,
+    catalog_mcp_rpc::METHODS,
     catalogue::METHODS,
     defaults::METHODS,
     hello_catalog::METHODS,
