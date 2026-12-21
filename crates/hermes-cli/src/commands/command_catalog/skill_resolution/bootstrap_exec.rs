@@ -284,21 +284,20 @@ where
 
 /// Runs `cmd` with stdin closed and each output stream capped at
 /// `max_output_bytes`. The environment is left as the caller set it. Wrap the
-/// call in a timeout: dropping the future kills the child (`kill_on_drop`).
+/// call in a timeout to stop the process tree on cancellation.
 pub(super) async fn run_bounded_command(
     cmd: &mut tokio::process::Command,
     max_output_bytes: usize,
     mode: StreamCaptureMode,
 ) -> std::io::Result<GuardedCommandOutput> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .suppress_windows_console()
-        .kill_on_drop(true);
-    let mut child = cmd.spawn()?;
-    let stdout_fut = read_optional_bounded_stream(child.stdout.take(), max_output_bytes, mode);
-    let stderr_fut = read_optional_bounded_stream(child.stderr.take(), max_output_bytes, mode);
-    let (status, stdout, stderr) = tokio::try_join!(child.wait(), stdout_fut, stderr_fut)?;
+    cmd.stdin(Stdio::null()).suppress_windows_console();
+    let mut child = hermes_environments::local::piped::PipedChild::spawn(cmd)?;
+    let (stdout, stderr) = child.take_pipes();
+    let (stdout, stderr) = tokio::try_join!(
+        read_optional_bounded_stream(stdout, max_output_bytes, mode),
+        read_optional_bounded_stream(stderr, max_output_bytes, mode),
+    )?;
+    let status = child.wait().await?;
     Ok(GuardedCommandOutput {
         status,
         stdout,

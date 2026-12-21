@@ -1,5 +1,25 @@
 use super::*;
 
+#[tokio::test]
+async fn timing_out_after_the_shell_exits_stops_its_background_writer() {
+    let dir = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .expect("join")
+        .expect("tempdir");
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.current_dir(dir.path())
+        .env_clear()
+        .arg("-c")
+        .arg("(/bin/sleep 1; echo late > marker) & echo ready > started");
+    let capture = run_bounded_command(&mut cmd, 128, StreamCaptureMode::Head);
+    assert!(tokio::time::timeout(Duration::from_millis(500), capture)
+        .await
+        .is_err());
+    assert!(tokio::fs::try_exists(dir.path().join("started")).await.expect("startup marker"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!tokio::fs::try_exists(dir.path().join("marker")).await.expect("late marker"));
+}
+
 /// A backslash still marks the executable as a path inside the skill
 /// directory, and a 4 KiB failure output, far under the cap, is kept whole.
 #[tokio::test]

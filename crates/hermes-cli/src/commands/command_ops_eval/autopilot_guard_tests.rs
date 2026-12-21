@@ -91,9 +91,13 @@ async fn assert_preflight_warnings(base: &str, health_needle: &str, search_needl
 
 #[tokio::test]
 async fn contextlattice_preflight_blocks_redirects_and_rejected_urls() {
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("redirect listener");
     let redir_body = br#"{"ok":true}"#;
     let headers = format!(
-        "Location: http://169.254.169.254/meta\r\nContent-Length: {}\r\n",
+        "Location: http://{}/other\r\nContent-Length: {}\r\n",
+        target.local_addr().expect("redirect address"),
         redir_body.len()
     );
     let redir = raw_http_header_response("302 Found", &headers, redir_body);
@@ -105,6 +109,9 @@ async fn contextlattice_preflight_blocks_redirects_and_rejected_urls() {
     )
     .await;
     task.await.expect("redir task");
+    assert!(tokio::time::timeout(Duration::from_millis(50), target.accept())
+        .await
+        .is_err());
 
     let cred_url = ["http://", "alice", ":", "demo-token", "@127.0.0.1:8075"].concat();
     let rejected = run_contextlattice_preflight_for_url(&cred_url).await;
@@ -115,14 +122,25 @@ async fn contextlattice_preflight_blocks_redirects_and_rejected_urls() {
 
 #[tokio::test]
 async fn contextlattice_preflight_probes_a_self_hosted_plain_http_url() {
-    // A user-configured plain-HTTP server off this machine is probed like any
-    // other: the `.invalid` name never resolves, so both requests fail.
-    assert_preflight_warnings(
-        "http://contextlattice.invalid:8075",
-        "health_request_failed",
-        "search_request_failed",
-    )
-    .await;
+    let _lock = crate::test_env_lock::lock_async().await;
+    let _guard = crate::test_env_lock::EnvGuard::capture(&["CONTEXTLATTICE_ORCHESTRATOR_URL"]);
+    let health = raw_http_body("200 OK", br#"{"ok":true}"#);
+    let search = raw_http_body("200 OK", br#"{"result_state":"hit"}"#);
+    let (base, task) = spawn_raw_http_responses(vec![health, search]).await;
+    let address = base.trim_start_matches("http://").parse().expect("mock address");
+    std::env::set_var(
+        "CONTEXTLATTICE_ORCHESTRATOR_URL",
+        base.replace("127.0.0.1", "contextlattice.invalid"),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve_to_addrs("contextlattice.invalid", &[address])
+        .timeout(Duration::from_secs(5))
+        .build();
+    let section = contextlattice_preflight_section_with_client(client).await;
+    let payload = parse_contextlattice_payload(&section).expect("preflight payload");
+    assert_eq!(payload["context_pack"]["result_state"], "hit");
+    task.await.expect("self-hosted mock");
 }
 
 #[tokio::test]
@@ -167,6 +185,8 @@ async fn contextlattice_preflight_covers_healthy_invalid_json_and_client_err() {
             (ok_sec["ok"].as_bool(), ok_sec["exit_code"].as_i64()),
             (Some(true), Some(0))
         );
+        let payload = parse_contextlattice_payload(&ok_sec).expect("preflight payload");
+        assert_eq!(payload["context_pack"]["result_state"], "hit");
         assert_eq!(contextlattice_preflight_section().await["ok"], false);
         let err = contextlattice_preflight_section_with_client::<&str>(Err("sim err")).await;
         assert!(err["stderr_tail"]

@@ -11,7 +11,10 @@ pub(super) async fn closed_loopback_base_url() -> String {
 
 pub(super) async fn spawn_raw_http_responses(
     responses: Vec<Vec<u8>>,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    impl std::future::Future<Output = Result<(), tokio::task::JoinError>>,
+) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -26,7 +29,13 @@ pub(super) async fn spawn_raw_http_responses(
             let _ = stream.shutdown().await;
         }
     });
-    (base, task)
+    // Start the deadline at join. The caller may first need the test environment lock.
+    let join = async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("mock server did not receive all expected requests")
+    };
+    (base, join)
 }
 
 pub(super) fn raw_http_header_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
