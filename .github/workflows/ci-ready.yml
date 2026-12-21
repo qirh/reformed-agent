@@ -512,7 +512,8 @@ jobs:
                 'memory_plugins::honcho::coverage_gen::persist_oauth_replaces_non_object_hosts',
                 'memory_plugins::honcho::coverage_gen::config_refresh_lock_acquires_and_fails_gracefully',
                 'memory_plugins::honcho::config_refresh_lock_handles_parentless_invalid_path',
-                'memory_plugins::tests::'
+                'memory_plugins::tests::',
+                'sub_agent_orchestrator::recovery::attempts::tests::'
               )
             }
           )) {
