@@ -1,0 +1,166 @@
+use super::*;
+
+fn paths(media: &[MediaMarkerRef]) -> Vec<&str> {
+    media.iter().map(|m| m.path.as_str()).collect()
+}
+
+#[test]
+fn strips_markdown_emphasis_and_quote_wrappers() {
+    let text = "Intro\n***MEDIA:/tmp/triple.pdf***\n****MEDIA:/tmp/four.pdf****\n*MEDIA:/tmp/chart.png*\n_MEDIA:/tmp/notes.txt_\n`MEDIA:/tmp/code.rs`\n'MEDIA:/tmp/single.png'\n**MEDIA:_/tmp/inner.png_**\n*MEDIA:*star.png*\nOutro";
+    let (cleaned, media) = extract_media_markers(text);
+    assert_eq!(cleaned, "Intro\n\n**\n\nOutro");
+    assert_eq!(
+        paths(&media),
+        [
+            "/tmp/triple.pdf",
+            "/tmp/four.pdf",
+            "/tmp/chart.png",
+            "/tmp/notes.txt",
+            "/tmp/code.rs",
+            "/tmp/single.png",
+            "_/tmp/inner.png_",
+            "*star.png",
+        ]
+    );
+    assert!(media.iter().all(|m| !m.as_voice));
+}
+
+#[test]
+fn supports_inner_emphasis_and_protects_leading_underscore_paths() {
+    let text = "Before\nMEDIA:**/tmp/bold.pdf** see above\nMEDIA:_/tmp/ital.pdf_ (draft)\nMEDIA:\t/tmp/tab.png\nMEDIA:_output/chart.png.\nMEDIA:__init__.py,\nMEDIA:**   **\nAfter";
+    let (cleaned, media) = extract_media_markers(text);
+    assert_eq!(
+        cleaned,
+        "Before\n see above\n (draft)\n\nMEDIA:**   **\nAfter"
+    );
+    assert_eq!(
+        paths(&media),
+        [
+            "/tmp/bold.pdf",
+            "/tmp/ital.pdf",
+            "/tmp/tab.png",
+            "_output/chart.png",
+            "__init__.py",
+        ]
+    );
+}
+
+#[test]
+fn preserves_spaced_unicode_paths_and_underscore_backup_suffixes() {
+    let text = "Here.\nMEDIA:/tmp/My Documents/report.pdf_backup\n_MEDIA:/tmp/report_日本語.pdf_\n_MEDIA:/tmp/dir_/a__b.png_\nMEDIA:/tmp/keep_trailing_";
+    let (cleaned, media) = extract_media_markers(text);
+    assert_eq!(cleaned, "Here.");
+    assert_eq!(
+        paths(&media),
+        [
+            "/tmp/My Documents/report.pdf_backup",
+            "/tmp/report_日本語.pdf",
+            "/tmp/dir_/a__b.png",
+            "/tmp/keep_trailing_",
+        ]
+    );
+}
+
+#[test]
+fn separates_multiple_media_markers_on_the_same_line() {
+    let text = "Here.\nMEDIA:/tmp/My Documents/report.pdf_backup MEDIA:/tmp/other.pdf **MEDIA:/tmp/third.png**\nMEDIA:\"/tmp/a.png\"**MEDIA:/tmp/b.png**\nDone";
+    let (cleaned, media) = extract_media_markers(text);
+    assert_eq!(cleaned, "Here.\n\nDone");
+    assert_eq!(
+        paths(&media),
+        [
+            "/tmp/My Documents/report.pdf_backup",
+            "/tmp/other.pdf",
+            "/tmp/third.png",
+            "/tmp/a.png",
+            "/tmp/b.png",
+        ]
+    );
+}
+
+#[test]
+fn preserves_balanced_brackets_whilst_stripping_unbalanced_containers() {
+    let text = "(see MEDIA:/tmp/archive[1].pdf) and {\"file\": MEDIA:/tmp/photo (2).png} and [MEDIA:/tmp/set{a}.txt]";
+    let (cleaned, media) = extract_media_markers(text);
+    assert_eq!(cleaned, "(see ) and {\"file\": } and []");
+    assert_eq!(
+        paths(&media),
+        [
+            "/tmp/archive[1].pdf",
+            "/tmp/photo (2).png",
+            "/tmp/set{a}.txt",
+        ]
+    );
+}
+
+#[test]
+fn handles_json_quoted_markers_and_inline_quoted_paths() {
+    let json_wrapped = "{\"out\": \"MEDIA:/tmp/a.png\", \"ok\": true}";
+    let (cleaned, media) = extract_media_markers(json_wrapped);
+    assert_eq!(cleaned, "{\"out\": , \"ok\": true}");
+    assert_eq!(paths(&media), ["/tmp/a.png"]);
+
+    let quoted = "MEDIA:\"/tmp/My, File (1).png\", next\n**MEDIA:\"/tmp/wrapped.png\"**\n**MEDIA:\"/tmp/unclosed_wrap.png\"\nMEDIA:'/tmp/two.ogg'\nMEDIA:`/tmp/three.mp3`";
+    let (cleaned2, media2) = extract_media_markers(quoted);
+    assert_eq!(cleaned2, "next");
+    assert_eq!(
+        paths(&media2),
+        [
+            "/tmp/My, File (1).png",
+            "/tmp/wrapped.png",
+            "/tmp/unclosed_wrap.png",
+            "/tmp/two.ogg",
+            "/tmp/three.mp3",
+        ]
+    );
+}
+
+#[test]
+fn stops_at_statement_semicolon_and_handles_edge_cases() {
+    let shell = "echo hi MEDIA:/tmp/x; rm -rf ~/y\nMEDIA:/tmp/eol.png;\nMEDIA:/tmp/tab.png;\trest";
+    let (cleaned, media) = extract_media_markers(shell);
+    assert_eq!(cleaned, "echo hi ; rm -rf ~/y\n;\n;\trest");
+    assert_eq!(paths(&media), ["/tmp/x", "/tmp/eol.png", "/tmp/tab.png"]);
+
+    // Identifiers (ASCII and Unicode) before `_MEDIA:` keep their prefix intact.
+    let ident = "foo_MEDIA:/tmp/bar.png.\ncafé_MEDIA:/tmp/cafe.png'\n__MEDIA:/tmp/mismatch.png_\nMEDIA:/tmp/bt.png`";
+    let (cleaned_ident, media_ident) = extract_media_markers(ident);
+    assert_eq!(cleaned_ident, "foo_\ncafé_");
+    assert_eq!(
+        paths(&media_ident),
+        [
+            "/tmp/bar.png",
+            "/tmp/cafe.png",
+            "/tmp/mismatch.png",
+            "/tmp/bt.png",
+        ]
+    );
+
+    // Empty markers, empty quotes followed by prose and EOF markers do not swallow prose.
+    let empty = "Use MEDIA:\nMEDIA:   \nMEDIA:;\nMEDIA:\"\" hello world\n**MEDIA:**\n_MEDIA:_\n_MEDIA:/tmp/enddot.pdf_.\nMEDIA:...\nMEDIA:\"/tmp/unclosed.png\nMEDIA:/tmp/end;semicolon\nMEDIA:";
+    let (cleaned_empty, media_empty) = extract_media_markers(empty);
+    assert_eq!(
+        cleaned_empty,
+        "Use MEDIA:\nMEDIA:   \nMEDIA:;\nMEDIA:\"\" hello world\n**MEDIA:**\n_MEDIA:_\n.\nMEDIA:...\n\nMEDIA:"
+    );
+    assert_eq!(
+        paths(&media_empty),
+        ["/tmp/enddot.pdf", "/tmp/unclosed.png", "/tmp/end;semicolon",]
+    );
+}
+
+#[test]
+fn collapses_crlf_blank_lines_and_handles_windows_paths() {
+    let crlf = "A\r\n**MEDIA:/tmp/a.png**\r\n_MEDIA:/tmp/b.png_\r\nMEDIA:\"/tmp/c.png\",tail\r\nMEDIA:C:\\Users\\Demo\\out.pdf\r\n";
+    let (cleaned, media) = extract_media_markers(crlf);
+    assert_eq!(cleaned, "A\n\n,tail");
+    assert_eq!(
+        paths(&media),
+        [
+            "/tmp/a.png",
+            "/tmp/b.png",
+            "/tmp/c.png",
+            "C:\\Users\\Demo\\out.pdf",
+        ]
+    );
+}
