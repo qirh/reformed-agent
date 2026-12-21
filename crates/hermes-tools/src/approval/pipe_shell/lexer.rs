@@ -5,7 +5,8 @@
 //!
 //! A frame's inner tokens come before the word that holds it. Constructs
 //! whose reading differs between bash versions, or that the lexer does not
-//! model, emit [`Token::Opaque`]; nesting past [`MAX_DEPTH`] stops the scan.
+//! model, emit [`Token::Opaque`]; nesting past [`MAX_DEPTH`] stops the scan,
+//! as does a step that does not move forward.
 
 mod quotes;
 
@@ -214,6 +215,15 @@ impl Lexer<'_> {
         self.tokens.push(Token::Opaque);
     }
 
+    /// Stops the scan when a step that began at `at` did not move forward,
+    /// so a reading fault refuses the command instead of looping.
+    fn stalled(&mut self, at: usize) {
+        if self.pos <= at {
+            self.opaque();
+            self.stop = true;
+        }
+    }
+
     fn op(&mut self, op: Op, at: usize, len: usize) {
         self.pos = at + len;
         self.after_pipe = op == Op::Pipe;
@@ -223,6 +233,7 @@ impl Lexer<'_> {
     /// A command list up to `end`: the input, a `)` or a backtick.
     fn list(&mut self, end: End, arith: bool) {
         while !self.stop {
+            let start = self.pos;
             self.skip_spaces();
             let at = self.pos;
             let Some(b) = self.peek() else { return };
@@ -231,11 +242,13 @@ impl Lexer<'_> {
                 return;
             }
             self.list_item(b, at, end, arith);
+            self.stalled(start);
         }
     }
 
     fn skip_spaces(&mut self) {
-        loop {
+        // Each pass reads at least one byte, so the input length bounds it.
+        for _ in self.pos..self.end {
             if matches!(self.peek(), Some(b' ' | b'\t')) {
                 self.pos += 1;
             } else if self.starts_with("\\\n") {
@@ -387,7 +400,11 @@ impl Lexer<'_> {
     fn word(&mut self, end: End, arith: bool) {
         let start = self.pos;
         let mut word = Builder::default();
-        while !self.stop && self.word_step(&mut word, end, arith) {}
+        let mut at = start;
+        while !self.stop && self.word_step(&mut word, end, arith) {
+            self.stalled(at);
+            at = self.pos;
+        }
         let value = String::from_utf8_lossy(&word.value).into_owned();
         if let Some((strip_tabs, operator)) = self.delimiter.take() {
             self.record_delimiter(start, &value, word.quoted, strip_tabs, operator);
@@ -459,5 +476,17 @@ impl Lexer<'_> {
             operator,
             depth: self.depth,
         });
+    }
+}
+
+#[test]
+fn a_step_that_does_not_move_forward_stops_the_scan() {
+    // After "x" the scan is at 1: a step from 0 moved, from 1 or 2 did not.
+    for (at, stops) in [(0, false), (1, true), (2, true)] {
+        let mut lexer = lex("x", false, false);
+        lexer.stalled(at);
+        assert_eq!(lexer.stop, stops, "{at}");
+        let opaque = matches!(lexer.tokens.last(), Some(Token::Opaque));
+        assert_eq!(opaque, stops, "{at}");
     }
 }

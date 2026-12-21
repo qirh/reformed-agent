@@ -69,6 +69,7 @@ impl Lexer<'_> {
         word.quoted = true;
         self.pos += 1;
         while !self.stop {
+            let at = self.pos;
             match self.peek() {
                 None => return,
                 Some(b'"') => {
@@ -84,6 +85,7 @@ impl Lexer<'_> {
                     self.pos += len;
                 }
             }
+            self.stalled(at);
         }
     }
 
@@ -105,9 +107,11 @@ impl Lexer<'_> {
     pub(super) fn dollar(&mut self, word: &mut Builder, in_double: bool) {
         let at = self.pos;
         // A continued line can split the opening of a command substitution.
-        while self.bytes[self.pos + 1..self.end].starts_with(b"\\\n") {
-            self.pos += 2;
-        }
+        let continued = self.bytes[self.pos + 1..self.end]
+            .chunks_exact(2)
+            .take_while(|pair| *pair == b"\\\n")
+            .count();
+        self.pos += 2 * continued;
         match self.peek_at(1) {
             Some(b'(') => {
                 word.computed = true;
@@ -189,6 +193,7 @@ impl Lexer<'_> {
         self.depth += 1;
         word.muted += 1;
         while !self.stop {
+            let at = self.pos;
             match self.peek() {
                 None => break,
                 Some(b'}') => {
@@ -215,6 +220,7 @@ impl Lexer<'_> {
                 Some(b'`') => self.backtick(word, in_double),
                 Some(_) => self.pos += self.char_len(),
             }
+            self.stalled(at);
         }
         word.muted -= 1;
         self.depth -= 1;
@@ -281,6 +287,7 @@ impl Lexer<'_> {
     fn here_document_body(&mut self) -> bool {
         let mut word = Builder::default();
         while !self.stop {
+            let at = self.pos;
             match self.peek() {
                 None => break,
                 Some(b'\\') => self.escape(&mut word, true),
@@ -288,6 +295,7 @@ impl Lexer<'_> {
                 Some(b'`') => self.backtick(&mut word, false),
                 Some(_) => self.pos += 1,
             }
+            self.stalled(at);
         }
         word.computed || word.quoted
     }

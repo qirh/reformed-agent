@@ -4,7 +4,14 @@ fn is_fork_bomb(command: &str) -> bool {
 
 #[test]
 fn launcher_options_keep_the_program_and_its_operands() {
-    for launcher in ["nice", "nice -n 4", "timeout 2", "timeout -s TERM 2"] {
+    for launcher in [
+        "nice",
+        "nice -n 4",
+        "nice --adjustment 4",
+        "timeout 2",
+        "timeout -s TERM 2",
+        "timeout --signal TERM 2",
+    ] {
         let ask = |args: &str| {
             pipe_shell::command_lines::command_lines(&format!("{launcher} {args}"))
                 .unwrap()
@@ -130,6 +137,13 @@ fn fork_bomb_tokeniser_handles_escapes_nesting_process_sub_and_boundaries() {
     assert!(!is_fork_bomb("echo \"\\\"; :(){ :|:& };:\""));
     // Line continuation before $(...) inside double quotes must not consume '$'.
     assert!(is_fork_bomb("echo \"\\\n$(:(){ :|:& };:)\""));
+    // A continuation after '$' still opens the substitution.
+    assert!(is_fork_bomb("echo \"$\\\n(:(){ :|:& };:)\""));
+    // Unquoted here-document bodies run substitutions; `${...}` text and
+    // `#` inside arithmetic are not commands or comments.
+    assert!(is_fork_bomb("cat <<E\n$(:(){ :|:& };:)\nE"));
+    assert!(!is_fork_bomb("echo ${x:-;:(){ :|:& };:}"));
+    assert!(is_fork_bomb("(( #x )); :(){ :|:& };:"));
     // Nested parentheses inside $(...) both before and around a fork bomb, plus top-level parens.
     assert!(is_fork_bomb("echo \"$( (true) ; :(){ :|:& };: )\""));
     assert!(is_fork_bomb("echo \"$( (true) )\" ; :(){ :|:& };:"));
