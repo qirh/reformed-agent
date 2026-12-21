@@ -115,8 +115,10 @@ async fn audit_skill_scans_nested_text_and_reports_oversized_files_as_critical()
     write(&root.join("blob.bin"), &[0xff, 0xfe]);
 
     let nested = Path::new("nested").join("run.sh");
+    let audit = audit_skill(root).await;
+    assert_eq!(audit.non_utf8_files, 1);
     assert_eq!(
-        findings(&audit_skill(root).await),
+        findings(&audit.findings),
         vec![
             (
                 "big.txt".to_string(),
@@ -149,7 +151,7 @@ async fn audit_skill_reports_what_it_cannot_read_as_critical() {
     set_mode(&root.join("locked.txt"), 0o000);
     set_mode(&root.join("shut"), 0o000);
 
-    let found = findings(&audit_skill(root).await);
+    let found = findings(&audit_skill(root).await.findings);
     set_mode(&root.join("shut"), 0o700);
     set_mode(&root.join("locked.txt"), 0o600);
 
@@ -217,7 +219,7 @@ async fn audit_skills_reads_linked_skill_folders_and_flags_unresolved_ones() {
     let names: Vec<&str> = audits.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["dangling", "linked", "real"]);
     assert_eq!(
-        findings(&audits[0].1),
+        findings(&audits[0].1.findings),
         vec![(
             String::new(),
             "Not scanned: unreadable skill folder".to_string(),
@@ -226,14 +228,14 @@ async fn audit_skills_reads_linked_skill_folders_and_flags_unresolved_ones() {
         "no error text may leak into the finding"
     );
     assert_eq!(
-        findings(&audits[1].1),
+        findings(&audits[1].1.findings),
         vec![(
             "SKILL.md".to_string(),
             "Privilege escalation attempt".to_string(),
             "critical"
         )]
     );
-    assert!(audits[2].1.is_empty());
+    assert!(audits[2].1.findings.is_empty());
 }
 
 #[cfg(unix)]
@@ -253,7 +255,7 @@ async fn a_skills_folder_that_cannot_be_listed_is_reported() {
 
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].0, "skills");
-    let found = findings(&audits[0].1);
+    let found = findings(&audits[0].1.findings);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, "");
     assert!(found[0]

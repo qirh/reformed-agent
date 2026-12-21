@@ -11,9 +11,14 @@
             let mut total_warnings = 0u32;
             let mut total_critical = 0u32;
 
-            for (dir_name, findings) in &audits {
+            for (dir_name, audit) in &audits {
+                let findings = &audit.findings;
                 if findings.is_empty() {
-                    println!("  ✓ {} — clean", dir_name);
+                    if audit.non_utf8_files == 0 {
+                        println!("  ✓ {} — clean", dir_name);
+                    } else {
+                        println!("  {dir_name} — no findings in scanned text");
+                    }
                 } else {
                     let crit_count =
                         findings.iter().filter(|f| f.severity == "critical").count();
@@ -36,6 +41,9 @@
                         println!("    [{}] {} — {}", sev_icon, f.file, f.pattern);
                     }
                 }
+                if audit.non_utf8_files != 0 {
+                    println!("    [INFO] Skipped {} non-UTF-8 file(s)", audit.non_utf8_files);
+                }
             }
 
             println!("\n{}", "=".repeat(50));
@@ -43,7 +51,11 @@
             println!("  Critical: {}", total_critical);
             println!("  Warnings: {}", total_warnings);
             if total_critical == 0 && total_warnings == 0 {
-                println!("  Status:   All clear ✓");
+                if audits.iter().any(|(_, audit)| audit.non_utf8_files != 0) {
+                    println!("  Status:   All clear for scanned text");
+                } else {
+                    println!("  Status:   All clear ✓");
+                }
             } else if total_critical > 0 {
                 println!("  Status:   Action required — review critical findings");
             } else {

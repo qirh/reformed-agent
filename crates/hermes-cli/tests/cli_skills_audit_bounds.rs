@@ -267,21 +267,29 @@ fn skills_audit_covers_missing_dir_clean_non_matches_and_invalid_utf8() {
         )
         .as_bytes(),
     );
+    let text_only = run_skills_subcommand(home, "audit");
+    assert!(text_only.contains("benign-skill — clean"));
+    assert!(!text_only.contains("non-UTF-8"));
+
     write_file(
         &skills.join("benign-skill/assets/blob.bin"),
         &[0xff, 0xfe, 0x00, 0x80],
     );
+    write_file(&skills.join("binary-only/first"), &[0xff]);
+    write_file(&skills.join("binary-only/nested/second"), &[0xfe]);
 
     let out = run_skills_subcommand(home, "audit");
     assert_contains_all(
         &out,
         &[
-            "benign-skill",
-            "clean",
-            "Audited 1 skill(s)",
+            "benign-skill — no findings in scanned text",
+            "[INFO] Skipped 1 non-UTF-8 file(s)",
+            "binary-only — no findings in scanned text",
+            "[INFO] Skipped 2 non-UTF-8 file(s)",
+            "Audited 2 skill(s)",
             "Critical: 0",
             "Warnings: 0",
-            "All clear",
+            "All clear for scanned text",
         ],
     );
 }

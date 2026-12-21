@@ -150,6 +150,12 @@ pub(super) struct AuditFinding {
     pub(super) severity: &'static str, // "warning" or "critical"
 }
 
+#[derive(Default)]
+pub(super) struct SkillAudit {
+    pub(super) findings: Vec<AuditFinding>,
+    pub(super) non_utf8_files: usize,
+}
+
 pub(super) struct QualityRow {
     pub(super) name: String,
     pub(super) score: i32,
@@ -302,52 +308,63 @@ fn scan_text(file: &str, text: &str, findings: &mut Vec<AuditFinding>) {
 }
 
 /// Audits every file under the skill folder `root`.
-async fn audit_skill(root: &Path) -> Vec<AuditFinding> {
+async fn audit_skill(root: &Path) -> SkillAudit {
     let (files, unlisted) = collect_scan_files(root).await;
-    let mut findings = Vec::new();
+    let mut audit = SkillAudit::default();
     for (dir, err) in unlisted {
         let reason = format!("folder could not be listed ({err})");
-        findings.push(not_scanned(relative_name(root, &dir), reason));
+        audit
+            .findings
+            .push(not_scanned(relative_name(root, &dir), reason));
     }
     for file in files {
         let name = relative_name(root, &file);
         let reason = match read_scan_file(&file).await {
             Ok(ScanRead::Text(text)) => {
-                scan_text(&name, &text, &mut findings);
+                scan_text(&name, &text, &mut audit.findings);
                 continue;
             }
-            Ok(ScanRead::Binary) => continue,
+            Ok(ScanRead::Binary) => {
+                audit.non_utf8_files += 1;
+                continue;
+            }
             Ok(ScanRead::Oversized) => {
                 format!("oversized file (> {} MiB limit)", MAX_SCAN_BYTES >> 20)
             }
             Ok(ScanRead::Link) => "symlink (not followed)".to_string(),
             Err(err) => format!("unreadable file ({err})"),
         };
-        findings.push(not_scanned(name, reason));
+        audit.findings.push(not_scanned(name, reason));
     }
-    findings
+    audit
 }
 
 /// The name and findings of every skill folder under `skills_dir`. A skill
 /// folder that cannot be resolved, or a listing that stops early, is a
 /// critical finding of its own. An unresolved folder's finding, like its
 /// quality fallback row, names no error text.
-pub(super) async fn audit_skills(skills_dir: &Path) -> Vec<(String, Vec<AuditFinding>)> {
+pub(super) async fn audit_skills(skills_dir: &Path) -> Vec<(String, SkillAudit)> {
     let (entries, unlisted) = list_skill_entries(skills_dir).await;
     let mut audits = Vec::new();
     for path in entries {
-        let findings = match skill_root(&path).await {
+        let audit = match skill_root(&path).await {
             Ok(Some(root)) => audit_skill(&root).await,
             Ok(None) => continue,
-            Err(_) => vec![not_scanned(String::new(), "unreadable skill folder".into())],
+            Err(_) => SkillAudit {
+                findings: vec![not_scanned(String::new(), "unreadable skill folder".into())],
+                non_utf8_files: 0,
+            },
         };
-        audits.push((entry_name(&path), findings));
+        audits.push((entry_name(&path), audit));
     }
     if let Some(err) = unlisted {
         let reason = format!("skills folder could not be listed in full ({err})");
         audits.push((
             entry_name(skills_dir),
-            vec![not_scanned(String::new(), reason)],
+            SkillAudit {
+                findings: vec![not_scanned(String::new(), reason)],
+                non_utf8_files: 0,
+            },
         ));
     }
     audits
