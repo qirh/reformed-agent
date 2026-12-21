@@ -16,15 +16,15 @@ pub use diagnostic_header::summarize_diagnostic_header;
 pub const HIDDEN_TEST_FAILURE_BANNER: &str =
     "[warning: command exited 0 but test output reported failures]";
 
-const RUNNER_CARGO: u8 = 1 << 0;
+const RUNNER_CARGO: u8 = 1;
 const RUNNER_PYTEST: u8 = 1 << 1;
 const RUNNER_JS: u8 = 1 << 2;
 const RUNNER_GO: u8 = 1 << 3;
 const RUNNER_UNITTEST: u8 = 1 << 4;
 
 const SIMPLE_WRAPPERS: &[&str] = &[
-    "env", "timeout", "sudo", "nice", "time", "nohup", "exec", "rtk", "stdbuf", "setsid", "npx",
-    "pnpx", "bunx",
+    "command", "env", "timeout", "sudo", "nice", "time", "nohup", "exec", "rtk", "stdbuf",
+    "setsid", "npx", "pnpx", "bunx",
 ];
 const RUN_WRAPPERS: &[&str] = &["uv", "poetry", "pipenv", "pdm"];
 const JS_PKG_RUNNERS: &[&str] = &["npm", "pnpm", "yarn"];
@@ -203,98 +203,63 @@ fn normalize_exe_name(word: &str) -> String {
     base
 }
 
-fn wrapper_flag_step(exe: &str, tok: &str) -> usize {
-    if exe == "env" && is_env_assignment(tok) {
-        return 1;
-    }
-    if !tok.starts_with('-') {
-        return 0;
-    }
-    let takes_arg = WRAPPER_VALUE_OPTS
+fn skip_flags<'a>(exe: &str, mut words: &'a [String]) -> &'a [String] {
+    let value_opts = WRAPPER_VALUE_OPTS
         .iter()
-        .any(|(name, opts)| *name == exe && opts.contains(&tok));
-    if takes_arg {
-        2
-    } else {
-        1
-    }
-}
-
-fn advance_wrapper_flags(exe: &str, words: &[String], idx: &mut usize) {
-    *idx += 1;
-    skip_flags(exe, words, idx);
-    if exe == "timeout" && *idx < words.len() {
-        *idx += 1;
-    }
-}
-
-fn skip_flags(exe: &str, words: &[String], idx: &mut usize) {
-    while *idx < words.len() {
-        let tok = words[*idx].as_str();
+        .find_map(|&(name, opts)| (name == exe).then_some(opts))
+        .unwrap_or_default();
+    while let [word, rest @ ..] = words {
+        let tok = word.as_str();
         if tok == "--" {
-            *idx += 1;
+            return rest;
+        }
+        if exe == "command" && matches!(tok, "-v" | "-V") {
+            return &[];
+        }
+        if !(tok.starts_with('-') || (exe == "env" && is_env_assignment(tok))) {
             break;
         }
-        let step = wrapper_flag_step(exe, tok);
-        if step == 0 {
-            break;
-        }
-        *idx += step;
+        words = if value_opts.contains(&tok) {
+            rest.get(1..).unwrap_or_default()
+        } else {
+            rest
+        };
     }
-}
-
-fn try_advance_command_builtin(words: &[String], idx: &mut usize) -> Option<bool> {
-    let mut scan = *idx + 1;
-    while scan < words.len() && words[scan].starts_with('-') && words[scan] != "--" {
-        if matches!(words[scan].as_str(), "-v" | "-V") {
-            return None;
-        }
-        scan += 1;
-    }
-    advance_wrapper_flags("command", words, idx);
-    Some(true)
-}
-
-fn try_advance_run_wrapper(words: &[String], idx: &mut usize) -> bool {
-    let mut scan = *idx + 1;
-    skip_flags("run", words, &mut scan);
-    if words.get(scan).map(String::as_str) != Some("run") {
-        return false;
-    }
-    *idx = scan;
-    advance_wrapper_flags("run", words, idx);
-    true
-}
-
-fn try_advance_wrapper(exe: &str, words: &[String], idx: &mut usize) -> Option<bool> {
-    if exe == "command" {
-        return try_advance_command_builtin(words, idx);
-    }
-    if SIMPLE_WRAPPERS.contains(&exe) {
-        advance_wrapper_flags(exe, words, idx);
-        return Some(true);
-    }
-    Some(RUN_WRAPPERS.contains(&exe) && try_advance_run_wrapper(words, idx))
+    words
 }
 
 fn classify_stage(stage: &str) -> u8 {
     let words = split_stage_words(stage);
-    let mut idx = 0usize;
-    while idx < words.len() {
-        if is_env_assignment(&words[idx]) {
-            idx += 1;
+    let mut remaining = words.as_slice();
+    while let [word, args @ ..] = remaining {
+        remaining = args;
+        if is_env_assignment(word) {
             continue;
         }
-        let skip = redir_skip_count(&words[idx]);
-        if skip > 0 {
-            idx = (idx + skip).min(words.len());
-            continue;
+        match redir_skip_count(word) {
+            1 => continue,
+            2 => {
+                remaining = args.get(1..).unwrap_or_default();
+                continue;
+            }
+            _ => {}
         }
-        let exe = normalize_exe_name(&words[idx]);
-        match try_advance_wrapper(&exe, &words, &mut idx) {
-            None => return 0,
-            Some(true) => continue,
-            Some(false) => return classify_command_head(&exe, &words[idx + 1..]),
+        let exe = normalize_exe_name(word);
+        if SIMPLE_WRAPPERS.contains(&exe.as_str()) {
+            remaining = skip_flags(&exe, args);
+            if exe == "timeout" {
+                remaining = remaining.get(1..).unwrap_or_default();
+            }
+        } else if RUN_WRAPPERS.contains(&exe.as_str()) {
+            let [command, rest @ ..] = skip_flags("run", args) else {
+                return 0;
+            };
+            if command != "run" {
+                return 0;
+            }
+            remaining = skip_flags("run", rest);
+        } else {
+            return classify_command_head(&exe, args);
         }
     }
     0
@@ -319,19 +284,19 @@ fn classify_command_head(exe: &str, args: &[String]) -> u8 {
 }
 
 fn classify_cargo(args: &[String]) -> u8 {
-    let mut i = 0usize;
-    while i < args.len() {
-        let tok = args[i].as_str();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(tok) = args.next() {
         if tok.starts_with('+') {
-            i += 1;
-        } else if tok.starts_with('-') {
-            i += if CARGO_VALUE_OPTS.contains(&tok) {
-                2
-            } else {
-                1
+            continue;
+        }
+        if !tok.starts_with('-') {
+            return match tok {
+                "test" | "t" | "nextest" => RUNNER_CARGO,
+                _ => 0,
             };
-        } else {
-            return u8::from(matches!(tok, "test" | "t" | "nextest")) * RUNNER_CARGO;
+        }
+        if CARGO_VALUE_OPTS.contains(&tok) {
+            args.next();
         }
     }
     0
@@ -345,11 +310,10 @@ fn is_python_exe(exe: &str) -> bool {
 }
 
 fn classify_python(args: &[String]) -> u8 {
-    let mut i = 0usize;
-    while i < args.len() {
-        let tok = args[i].as_str();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(tok) = args.next() {
         if tok == "-m" {
-            return match args.get(i + 1).map(String::as_str) {
+            return match args.next() {
                 Some("pytest") => RUNNER_PYTEST,
                 Some("unittest") => RUNNER_UNITTEST,
                 _ => 0,
@@ -358,28 +322,24 @@ fn classify_python(args: &[String]) -> u8 {
         if tok == "-c" || !tok.starts_with('-') {
             return 0;
         }
-        i += if PYTHON_VALUE_OPTS.contains(&tok) {
-            2
-        } else {
-            1
-        };
+        if PYTHON_VALUE_OPTS.contains(&tok) {
+            args.next();
+        }
     }
     0
 }
 
 fn classify_js_pkg_runner(exe: &str, args: &[String]) -> u8 {
-    let mut i = 0;
-    skip_flags(exe, args, &mut i);
-    let Some(command) = args.get(i) else {
+    let [command, rest @ ..] = skip_flags(exe, args) else {
         return 0;
     };
     let is_js = match command.as_str() {
         "test" | "jest" | "vitest" => true,
         "t" => exe == "npm",
-        "run" => args
-            .get(i + 1)
+        "run" => rest
+            .first()
             .is_some_and(|s| s == "test" || s.starts_with("test:") || s.starts_with("test-")),
-        "exec" | "dlx" => classify_js_target(&args[i + 1..]),
+        "exec" | "dlx" => classify_js_target(rest),
         _ => false,
     };
     u8::from(is_js) * RUNNER_JS

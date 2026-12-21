@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn stack_frames_survive_a_nonzero_exit_without_error_keywords() {
+    let mut lines: Vec<_> = (0..100).map(|i| format!("processing item {i}")).collect();
+    lines[35] = "at src/main.rs:24".to_owned();
+    let text = lines.join("\n");
+    assert!(normalize_terminal_stream(&text, 1, false).contains("at src/main.rs:24"));
+    assert!(!normalize_terminal_stream(&text, 0, false).contains("at src/main.rs:24"));
+}
+
+#[test]
+fn a_short_progress_rewrite_does_not_need_a_diagnostic_header() {
+    let text = format!("{}\rwarning: unused value\n", "loading ".repeat(20));
+    assert_eq!(
+        normalize_terminal_stream(&text, 0, false),
+        "warning: unused value\n"
+    );
+    let mut at_limit: Vec<_> = (0..HEAD_NORMAL + TAIL_NORMAL)
+        .map(|i| format!("item {i}"))
+        .collect();
+    at_limit[0] = text.trim_end().to_string();
+    let output = normalize_terminal_stream(&at_limit.join("\n"), 0, false);
+    assert!(output.starts_with("warning: unused value\n"));
+}
+
+#[test]
+fn bounded_baseline_respects_the_original_line_ending() {
+    assert_eq!(finalize_stream_output(&["new".into()], false, "old"), "old");
+    let (lines, _, _) = process_stream_lines(&["text"]);
+    assert_eq!(build_bounded_baseline(&lines, false), "text");
+    assert_eq!(build_bounded_baseline(&lines, true), "text\n");
+}
+
+#[test]
 fn detects_rtk_command_invocations_without_false_positives() {
     assert!(is_already_compressed_command("rtk cargo test"));
     assert!(is_already_compressed_command(

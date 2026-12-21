@@ -2,6 +2,16 @@ use super::*;
 
 #[test]
 fn returns_none_for_empty_or_plain_outputs() {
+    for prose in [
+        "Summary [pending] 2 failed",
+        "retrying tests run: 2 failed",
+        "step 1: error: reported by server",
+        "note: status: warning: needs review",
+        "warning[missing closing bracket",
+        "some other [label]: message",
+    ] {
+        assert_eq!(summarize_diagnostic_header(prose), None, "{prose}");
+    }
     assert_eq!(summarize_diagnostic_header(""), None);
     assert_eq!(
         summarize_diagnostic_header("step 1 ok\nstep 2 ok\nfinished cleanly\n"),
@@ -14,6 +24,43 @@ fn returns_none_for_empty_or_plain_outputs() {
     assert_eq!(
         summarize_diagnostic_header("+++ orphan.rs\n@@ -1 +1 @@\n+line\nTest Suites: 0 total\n"),
         None
+    );
+}
+
+#[test]
+fn git_diff_takes_precedence_over_an_unchanged_test_summary() {
+    let diff = "diff --git a/log b/log\n@@ -1 +1 @@\n test result: ok. 1 passed; 0 failed\n";
+    assert_eq!(
+        summarize_diagnostic_header(diff).as_deref(),
+        Some("[diff: 1F +0/-0]")
+    );
+}
+
+#[test]
+fn exhausted_hunk_ranges_stop_counting_even_in_incomplete_patches() {
+    for (range, body, totals) in [
+        ("-1 +1", "+new\n+extra\n-old", "+1/-0"),
+        ("-1 +1", "-old\n-extra\n+new", "+0/-1"),
+        ("-1 +1", "+new\n context\n-old", "+1/-0"),
+        ("-1 +1", "-old\n context\n+new", "+0/-1"),
+        ("-1,2 +1", " context\n+extra\n-old", "+0/-0"),
+        ("-1 +1", "-old\n+new\n+extra", "+1/-1"),
+    ] {
+        let diff = format!("diff --git a/a b/a\n@@ {range} @@\n{body}");
+        assert_eq!(
+            summarize_diagnostic_header(&diff),
+            Some(format!("[diff: 1F {totals}]")),
+            "{diff}"
+        );
+    }
+}
+
+#[test]
+fn a_backtick_in_a_warning_does_not_make_it_a_cargo_footer() {
+    let line = "warning: `value` is unused";
+    assert_eq!(
+        summarize_diagnostic_header(line),
+        Some(format!("[build: 0E 1W | first: {line}]"))
     );
 }
 
