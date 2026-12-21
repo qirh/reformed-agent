@@ -116,6 +116,8 @@ async fn read_dir_entries(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>>
 pub mod mcp_auth;
 mod review_command;
 mod settings_commands;
+#[path = "command_cli_chat_skills/publish_impl.rs"]
+mod skills_publish;
 
 #[path = "command_ops_eval/autopilot_guard.rs"]
 mod autopilot_guard;
