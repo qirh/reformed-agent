@@ -283,7 +283,7 @@ fn count_file_lines_sync(path: &Path) -> Option<u64> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
     let mut count = 0u64;
-    while reader.skip_until(b'\n').ok()? > 0 {
+    while let 1.. = reader.skip_until(b'\n').ok()? {
         count = count.saturating_add(1);
     }
     Some(count)

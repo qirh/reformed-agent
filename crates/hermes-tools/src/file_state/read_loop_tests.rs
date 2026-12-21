@@ -220,6 +220,28 @@ fn read_session(
 }
 
 #[test]
+fn pending_reads_evict_the_oldest_and_ignore_delivery_after_invalidation() {
+    let session = "loop-pending-eviction";
+    super::state().session_mut(session).0.read_loop = ReadLoopTracker::with_capacity_limit(2);
+    let calls = ["old", "kept", "written"].map(|path| {
+        let mut params = json!({"_hermes_session": session});
+        super::prepare_call("read_file", &mut params);
+        let key = loop_key(path, 0, None);
+        block_on(super::check_read_loop(
+            &params, &key.path, false, key.range, "same",
+        ));
+        params
+    });
+    super::read_loop::invalidate_in_state(&mut super::state(), session, Path::new("written"));
+    for params in calls {
+        super::delivered("read_file", &params, true, "same", false);
+    }
+    let tracker = super::state().sessions.remove(session).unwrap().read_loop;
+    assert_eq!(tracker.len(), 1);
+    assert!(tracker.contains(&loop_key("kept", 0, None)));
+}
+
+#[test]
 fn only_intact_deliveries_count_toward_the_read_loop_limit() {
     let (tmp, file, backend) = fixture_file("delivery.txt", "whole");
     let session = "loop-delivery";
@@ -258,6 +280,12 @@ fn unchanged_reads_warn_then_block_and_isolate_sessions() {
     let (tmp, file, backend) = fixture_file("loop.txt", "alpha\nbeta\n");
     let path_str = file.to_str().expect("path");
     let session = "loop-e2e-block";
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
 
     on_local(tmp.path(), || {
         for _ in 0..2 {
@@ -281,6 +309,10 @@ fn unchanged_reads_warn_then_block_and_isolate_sessions() {
                 "{blocked}"
             );
         }
+
+        let events = std::fs::read_to_string(log.path()).unwrap();
+        assert!(events.contains("read_file loop warning"));
+        assert!(events.contains("read_file loop blocked"));
 
         // A different session is isolated while `session` is actively blocked.
         let other = read_session(&backend, path_str, "loop-e2e-other").expect("other session");

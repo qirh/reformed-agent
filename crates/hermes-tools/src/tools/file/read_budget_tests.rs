@@ -98,6 +98,7 @@ fn exact_boundary_windows_emit_no_truncation_or_past_eof_cursor() {
     let paged = evaluate_read_window(&first_half, 1, Some(50), Some(100), None);
     assert!(paged.truncated);
     assert_eq!(paged.truncated_by, Some(ReadTruncationKind::LineLimit));
+    assert_eq!(format_budget_output(&paged), first_half);
     assert!(!paged.truncated_lines);
     assert_eq!(paged.next_offset, Some(51));
     assert!(paged
@@ -140,6 +141,9 @@ fn empty_single_line_and_past_eof_windows_behave_cleanly() {
 
 #[test]
 fn multiline_budget_utf8_clamping_and_unknown_total_lines() {
+    let short = evaluate_read_window("one\ntwo", 3, Some(3), None, None);
+    assert_eq!(short.total_lines, Some(4));
+
     let multi = evaluate_read_window("aaa\nbbb\nccc", 1, None, None, Some(7));
     assert!(multi.truncated);
     assert_eq!(multi.truncated_by, Some(ReadTruncationKind::Budget));
@@ -191,6 +195,7 @@ fn configured_budget_and_local_line_counter_cover_all_sources() {
             Some(120),
         ),
         ("config.yaml", "file_read_max_chars: 80\n", Some(80)),
+        ("cli-config.yaml", "file_read_max_chars: 0\n", Some(80)),
         (
             "cli-config.yaml",
             "tools:\n  file_read_max_chars: \"0\"\n",
@@ -213,6 +218,8 @@ fn configured_budget_and_local_line_counter_cover_all_sources() {
     std::fs::write(&f_three, "a\nb\nc").expect("three");
     assert_eq!(block_on(count_local_file_lines(&f_empty)), Some(0));
     assert_eq!(block_on(count_local_file_lines(&f_three)), Some(3));
+    std::fs::write(&f_three, "a\nb\nc\n").expect("three terminated lines");
+    assert_eq!(block_on(count_local_file_lines(&f_three)), Some(3));
     assert_eq!(
         block_on(count_local_file_lines(&tmp.path().join("missing.txt"))),
         None
@@ -233,6 +240,62 @@ fn setup_budget_fixture(
     let backend: Arc<dyn hermes_core::TerminalBackend> =
         Arc::new(hermes_environments::LocalBackend::new(30, 100_000));
     (tmp, file, backend)
+}
+
+#[test]
+fn read_budget_counts_only_limited_local_files_and_credits_only_whole_lines() {
+    let (_tmp, file, _) = setup_budget_fixture("three.txt", "aaa\nbbb\nccc");
+    let path = file.to_str().unwrap();
+    let mut meta = super::ReadRequestMeta {
+        raw_path: path,
+        effective_path: path,
+        is_local: true,
+        unbounded: false,
+        offset: None,
+        limit: Some(2),
+        tail: None,
+        max_read_chars: Some(3),
+    };
+    for (local, limit, scope) in [
+        (true, Some(2), "showing lines 1-1 of 3)"),
+        (false, Some(2), "showing lines 1-1)"),
+        (true, None, "showing lines 1-1 of 2)"),
+    ] {
+        meta.is_local = local;
+        meta.limit = limit;
+        meta.unbounded = limit.is_none();
+        let read = block_on(ReadFileHandler::prepare_read_output(
+            &meta,
+            None,
+            "aaa\nbbb".into(),
+        ))
+        .expect("whole first line");
+        assert!(read.served.contains(scope), "{}", read.served);
+        assert!(read.credit_allowed);
+    }
+    let clipped = block_on(ReadFileHandler::prepare_read_output(
+        &meta,
+        None,
+        "long".into(),
+    ))
+    .expect("clipped first line");
+    assert!(!clipped.credit_allowed);
+
+    meta.max_read_chars = None;
+    let exact = "é".repeat(super::DEFAULT_MAX_READ_CHARS);
+    let read = block_on(ReadFileHandler::prepare_read_output(
+        &meta,
+        None,
+        exact.clone(),
+    ))
+    .expect("exact safety limit");
+    assert_eq!(read.served, exact);
+    assert!(block_on(ReadFileHandler::prepare_read_output(
+        &meta,
+        None,
+        exact + "x"
+    ))
+    .is_err());
 }
 
 #[test]
