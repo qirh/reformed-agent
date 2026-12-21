@@ -100,12 +100,25 @@ async fn oauth_client_prep_blocks_ssrf_ips_forbidden_domains_and_userinfo() {
     }
     assert_eq!(dns_calls.load(Ordering::SeqCst), 0);
 
-    let (dom_url, _dom_client) =
+    let (dom_url, dom_client) =
         prep_with_counting_dns("https://auth.example.com/token", deadline, &dns_calls)
             .await
             .expect("vetted public domain allowed");
     assert_eq!(dom_url.host_str(), Some("auth.example.com"));
     assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+
+    // A public client must refuse HTTP before connecting, even to a local endpoint.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let error = dom_client
+        .post(format!(
+            "http://{}/register",
+            listener.local_addr().unwrap()
+        ))
+        .timeout(Duration::from_secs(1))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_builder(), "{error}");
 }
 
 #[tokio::test]

@@ -414,6 +414,7 @@ where
         })
         .await?;
     let client = builder
+        .https_only(true)
         .build()
         .expect("HTTP client builds as Client::new() does");
     Ok((url, client))

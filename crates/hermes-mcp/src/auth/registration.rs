@@ -388,13 +388,13 @@ where
         &server,
         "OAuth registration endpoint",
     )?;
-    let mut response = send_registration_post(&endpoint, request, deadline, resolver).await?;
+    let mut response = send_registration_post(endpoint, request, deadline, resolver).await?;
     let body = read_registration_body(&mut response, max_bytes, deadline).await?;
     parse_and_validate_registration(&body, request, now_unix)
 }
 
 async fn send_registration_post<F, Fut>(
-    endpoint: &Url,
+    endpoint: Url,
     request: &DynamicClientRegistrationRequest,
     deadline: Instant,
     resolver: F,
@@ -403,20 +403,17 @@ where
     F: FnOnce(String, u16) -> Fut,
     Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
-    let client = prepare_oauth_client_with(endpoint, deadline, resolver).await?;
+    let client = prepare_oauth_client_with(&endpoint, deadline, resolver).await?;
     let remaining = remaining_timeout(deadline)?;
-    tokio::time::timeout(
-        remaining,
-        client.post(endpoint.clone()).json(request).send(),
-    )
-    .await
-    .map_err(|_| McpError::Auth("Dynamic client registration timed out".to_string()))?
-    .map_err(|err| {
-        McpError::Auth(format!(
-            "Dynamic client registration failed: {}",
-            err.without_url()
-        ))
-    })
+    tokio::time::timeout(remaining, client.post(endpoint).json(request).send())
+        .await
+        .map_err(|_| McpError::Auth("Dynamic client registration timed out".to_string()))?
+        .map_err(|err| {
+            McpError::Auth(format!(
+                "Dynamic client registration failed: {}",
+                err.without_url()
+            ))
+        })
 }
 
 fn parse_and_validate_registration(
