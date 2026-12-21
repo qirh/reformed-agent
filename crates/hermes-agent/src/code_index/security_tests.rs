@@ -38,6 +38,55 @@ fn refresh_paths_refuses_outside_workspace_and_non_regular_files() {
 }
 
 #[test]
+fn refresh_paths_accepts_absolute_files_in_the_canonical_workspace() {
+    let (tmp, root, _, outside) = repo_with_outside_source("lib.rs", "fn outside() {}\n");
+    let alias = tmp.path().join("outside/../repo");
+    let file = fs::canonicalize(&root).unwrap().join("lib.rs");
+    fs::write(&file, "pub fn inside() {}\n").unwrap();
+    let mut index = CodeIndex::new(&alias, CodeIndexConfig::default());
+    index.refresh_paths([file.clone(), alias.join("lib.rs"), outside.clone()]);
+    assert_eq!(index.list_file_symbols(&file, 4).len(), 1);
+    assert_eq!(index.list_file_symbols(Path::new("lib.rs"), 4).len(), 1);
+    assert!(index.list_file_symbols(&outside, 4).is_empty());
+    assert_eq!(index.find_references("inside", 4).len(), 1);
+    let map = index.render_repo_map(None, None);
+    assert_eq!(map.matches("lib.rs (rust)").count(), 1);
+    assert!(!map.contains(&*file.to_string_lossy()));
+    fs::remove_file(&file).unwrap();
+    index.refresh_paths([file]);
+    assert!(index.list_file_symbols(Path::new("lib.rs"), 4).is_empty());
+}
+
+#[test]
+fn refresh_paths_traverses_only_checked_workspace_parents() {
+    let (_tmp, root, _, _) = repo_with_outside_source("lib.rs", "fn outside() {}\n");
+    let src = root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(root.join("lib.rs"), "pub fn inside() {}\n").unwrap();
+    let mut index = CodeIndex::new(&root, CodeIndexConfig::default());
+    let valid = Path::new("src/../lib.rs");
+    let missing = Path::new("missing/../lib.rs");
+    let escape = Path::new("src/../../repo/lib.rs");
+    index.refresh_paths([valid, missing, escape].map(Path::to_path_buf));
+    assert_eq!(index.list_file_symbols(valid, 4).len(), 1);
+    let plain = Path::new("lib.rs");
+    index.refresh_paths([plain.to_path_buf()]);
+    assert_eq!(index.find_references("inside", 4).len(), 1);
+    assert!(index.list_file_symbols(missing, 4).is_empty());
+    assert!(index.list_file_symbols(escape, 4).is_empty());
+    fs::remove_file(root.join(plain)).unwrap();
+    index.refresh_paths([plain.to_path_buf()]);
+    assert!(index.list_file_symbols(valid, 4).is_empty());
+    fs::write(root.join(plain), "pub fn inside() {}\n").unwrap();
+    index.refresh_paths([plain.to_path_buf()]);
+    assert_eq!(index.list_file_symbols(valid, 4).len(), 1);
+    fs::remove_dir(&src).unwrap();
+    index.refresh_paths([valid.to_path_buf()]);
+    assert!(index.list_file_symbols(valid, 4).is_empty());
+    assert_eq!(index.list_file_symbols(plain, 4).len(), 1);
+}
+
+#[test]
 fn refresh_on_missing_workspace_returns_empty() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let missing = tmp.path().join("nonexistent");
@@ -59,6 +108,8 @@ fn refresh_after_workspace_removal_drops_indexed_files() {
     assert_eq!(index.list_file_symbols(Path::new("lib.rs"), 4).len(), 1);
 
     fs::remove_dir_all(&root).expect("remove repo");
+    // Plain symbol lookups use the existing snapshot until a refresh.
+    assert_eq!(index.list_file_symbols(Path::new("lib.rs"), 4).len(), 1);
     assert_eq!(index.refresh_full(), IndexStats::default());
     assert!(index.list_file_symbols(Path::new("lib.rs"), 4).is_empty());
 }
@@ -159,15 +210,20 @@ fn refresh_paths_refuses_symlink_escaping_workspace() {
 
     std::os::unix::fs::symlink(&target, root.join("link.rs")).expect("symlink file");
     std::os::unix::fs::symlink(&outside, root.join("linked_dir")).expect("symlink dir");
+    fs::write(root.join("lib.rs"), "fn inside() {}\n").unwrap();
 
     let mut index = CodeIndex::new(&root, CodeIndexConfig::default());
     index.refresh_full();
     index.refresh_paths([
         PathBuf::from("link.rs"),
         PathBuf::from("linked_dir/escape.rs"),
+        PathBuf::from("linked_dir/../lib.rs"),
     ]);
 
     assert!(index.find_references("escape_fn", 10).is_empty());
+    assert!(index
+        .list_file_symbols(Path::new("linked_dir/../lib.rs"), 4)
+        .is_empty());
 }
 
 #[cfg(windows)]
@@ -186,6 +242,13 @@ fn refresh_paths_refuses_junction_escaping_workspace_on_windows() {
     assert!(status.success(), "mklink /J failed");
 
     let mut index = CodeIndex::new(&root, CodeIndexConfig::default());
-    index.refresh_paths([PathBuf::from("linked_dir/escape.rs")]);
+    fs::write(root.join("lib.rs"), "fn inside() {}\n").unwrap();
+    index.refresh_paths([
+        PathBuf::from("linked_dir/escape.rs"),
+        PathBuf::from("linked_dir/../lib.rs"),
+    ]);
     assert!(index.find_references("escape_fn", 10).is_empty());
+    assert!(index
+        .list_file_symbols(Path::new("linked_dir/../lib.rs"), 4)
+        .is_empty());
 }

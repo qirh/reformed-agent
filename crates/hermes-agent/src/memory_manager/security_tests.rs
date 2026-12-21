@@ -61,8 +61,28 @@ fn a_trace_row_must_fit_in_full_including_its_newline() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("trace");
     super::fusion::append_trace_row(&path, 3, "{}\n");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
     super::fusion::append_trace_row(&path, 5, "{}\n");
     assert_eq!(std::fs::read(path).unwrap(), b"{}\n");
+}
+
+#[test]
+fn a_partial_trace_write_cannot_corrupt_the_next_row() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("trace");
+    super::fusion::append_trace_row(&path, 64, "[]\n");
+    let mut attempted = false;
+    super::fusion::append_trace_row_with(&path, 64, "[1]\n", |file, bytes| {
+        attempted = true;
+        file.write_all(&bytes[..2]).unwrap();
+        assert!(std::fs::File::open(&path).unwrap().try_lock().is_err());
+        Err(std::io::Error::other("partial write"))
+    });
+    assert!(attempted);
+    super::fusion::append_trace_row(&path, 64, "{}\n");
+    assert_eq!(std::fs::read(path).unwrap(), b"[]\n{}\n");
 }
 
 #[test]

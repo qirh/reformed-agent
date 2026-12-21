@@ -4,7 +4,9 @@
 //! top-level symbols across common languages (Rust, Python, JS/TS, Go).
 //! It is intentionally deterministic and bounded for prompt safety.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -232,7 +234,7 @@ impl CodeIndex {
         let mut previous = std::mem::take(&mut self.files);
         let mut next_files = HashMap::new();
         for (path, stamp) in candidates {
-            let abs = absolutize(&self.workspace_root, &path);
+            let abs = self.workspace_root.join(&path);
             let kept = previous
                 .remove(&abs)
                 .filter(|file| stamp.is_some() && file.stamp == stamp);
@@ -271,15 +273,14 @@ impl CodeIndex {
             return;
         };
         for path in paths {
-            let abs = absolutize(&self.workspace_root, &path);
-            if !is_indexable_source_path(&abs) {
+            if !is_indexable_source_path(&path) {
                 continue;
             }
-            let indexed = abs
-                .strip_prefix(&self.workspace_root)
-                .ok()
-                .and_then(|relative| index_file(relative, &root, self.config.max_file_bytes));
-            if let Some(indexed) = indexed {
+            let Some(relative) = self.workspace_relative(&path) else {
+                continue;
+            };
+            let abs = self.workspace_root.join(&relative);
+            if let Some(indexed) = index_file(&relative, &root, self.config.max_file_bytes) {
                 self.files.insert(abs, indexed);
             } else {
                 self.files.remove(&abs);
@@ -288,10 +289,28 @@ impl CodeIndex {
         self.last_refresh = Some(Instant::now());
     }
 
+    fn workspace_relative<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.workspace_root)
+                .or_else(|_| path.strip_prefix(&self.canonical_root))
+                .ok()?
+        } else {
+            path
+        };
+        if !relative.components().any(|c| c == Component::ParentDir) {
+            return Some(Cow::Borrowed(relative));
+        }
+        // A parent step can undo only a directory we successfully opened.
+        let root = open_workspace(&self.canonical_root)?;
+        let dirs = checked_directories(&root, relative.parent()?)?;
+        let mut key: PathBuf = dirs.into_iter().map(|(name, _)| name).collect();
+        key.push(relative.file_name()?);
+        Some(Cow::Owned(key))
+    }
+
     pub fn list_file_symbols(&self, file_path: &Path, limit: usize) -> Vec<SymbolInfo> {
-        let abs = absolutize(&self.workspace_root, file_path);
-        self.files
-            .get(&abs)
+        self.workspace_relative(file_path)
+            .and_then(|path| self.files.get(&self.workspace_root.join(path)))
             .map(|f| f.symbols.iter().take(limit).cloned().collect())
             .unwrap_or_default()
     }
@@ -393,21 +412,32 @@ fn in_directory<T>(
     relative: &Path,
     read: impl FnOnce(&PinnedDir) -> std::io::Result<T>,
 ) -> Option<T> {
-    let mut current = None;
+    let dirs = checked_directories(root, relative)?;
+    read(dirs.last().map_or(root, |(_, dir)| dir)).ok()
+}
+
+fn checked_directories<'a>(
+    root: &PinnedDir,
+    relative: &'a Path,
+) -> Option<Vec<(&'a OsStr, PinnedDir)>> {
+    let mut dirs = Vec::new();
     for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return None;
-        };
-        let PinnedDirOpen::Opened(dir) = current
-            .as_ref()
-            .unwrap_or(root)
-            .open_child_dir_checked(name)
-        else {
-            return None;
-        };
-        current = Some(dir);
+        match component {
+            Component::Normal(name) => {
+                let parent = dirs.last().map_or(root, |(_, dir)| dir);
+                let PinnedDirOpen::Opened(dir) = parent.open_child_dir_checked(name) else {
+                    return None;
+                };
+                dirs.push((name, dir));
+            }
+            Component::ParentDir => {
+                dirs.pop()?;
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
     }
-    read(current.as_ref().unwrap_or(root)).ok()
+    Some(dirs)
 }
 
 /// Up to `max_files` source files under `root`, each with its stamp from the directory listing
@@ -501,14 +531,6 @@ fn truncate(input: &str, max_chars: usize) -> String {
     let mut out = input.chars().take(max_chars).collect::<String>();
     out.push_str("...");
     out
-}
-
-fn absolutize(root: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    }
 }
 
 #[cfg(test)]

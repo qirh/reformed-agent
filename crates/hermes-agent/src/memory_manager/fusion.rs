@@ -109,9 +109,11 @@ fn open_trace_file(path: &Path) -> Option<std::fs::File> {
         return None;
     }
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create(true);
+    #[cfg(not(windows))]
+    opts.append(true);
     #[cfg(windows)]
-    opts.read(true); // Windows cannot lock an append-only handle.
+    opts.read(true).write(true); // Append-only handles cannot truncate a partial row.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -120,16 +122,33 @@ fn open_trace_file(path: &Path) -> Option<std::fs::File> {
     }
     let file = opts.open(path).ok()?;
     file.try_lock().ok()?;
+    #[cfg(windows)]
+    {
+        use std::io::{Seek as _, SeekFrom};
+        (&file).seek(SeekFrom::End(0)).ok()?;
+    }
     Some(file)
 }
 
 pub(super) fn append_trace_row(path: &Path, max_bytes: u64, row: &str) {
+    append_trace_row_with(path, max_bytes, row, std::fs::File::write_all);
+}
+
+pub(super) fn append_trace_row_with(
+    path: &Path,
+    max_bytes: u64,
+    row: &str,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) {
     let Some(mut file) = open_trace_file(path) else {
         return;
     };
     let Ok(meta) = file.metadata() else { return };
-    if meta.is_file() && row.len() as u64 <= max_bytes.saturating_sub(meta.len()) {
-        let _ = file.write_all(row.as_bytes());
+    if !meta.is_file() || row.len() as u64 > max_bytes.saturating_sub(meta.len()) {
+        return;
+    }
+    if write(&mut file, row.as_bytes()).is_err() {
+        let _ = file.set_len(meta.len());
     }
 }
 
