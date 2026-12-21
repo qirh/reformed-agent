@@ -513,6 +513,7 @@ mod tests {
     use super::*;
     use crate::platforms::webhook::routing::*;
     use crate::platforms::webhook_auth::{verify_pinned_auth, ParsedHeaders};
+    use crate::platforms::webhook_replay::replay_tempdir;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     use std::time::Duration;
@@ -539,7 +540,7 @@ mod tests {
     }
 
     pub(super) fn make_adapter(mut config: WebhookConfig) -> (tempfile::TempDir, WebhookAdapter) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = replay_tempdir();
         config.replay_store_path = Some(dir.path().join("replay.sqlite3"));
         (dir, WebhookAdapter::new(config).with_clock(test_clock()))
     }
@@ -918,7 +919,7 @@ mod tests {
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let (_read, mut writer) = server.into_split();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = replay_tempdir();
         let ctx = RoutePayloadContext {
             config,
             outbound_queue: Arc::new(RwLock::new(VecDeque::new())),
