@@ -16,6 +16,7 @@ use tempfile::TempDir;
 
 mod elicitation_contract;
 mod manager_contract;
+mod mcp_tool_filter_tests;
 mod resource_prompt_tools_tests;
 mod security_w2_tests;
 
