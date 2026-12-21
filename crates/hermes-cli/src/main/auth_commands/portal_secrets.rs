@@ -15,6 +15,32 @@ fn portal_action_kind(action: Option<&str>) -> Result<PortalActionKind, AgentErr
     }
 }
 
+fn append_pool_entry(
+    pool_store: &mut AuthPoolStore,
+    pool_path: &Path,
+    provider: &str,
+    label: Option<String>,
+    auth_type: String,
+    source: String,
+    access_token: String,
+) -> Result<AuthPoolEntry, AgentError> {
+    let entries = pool_store.providers.entry(provider.to_string()).or_default();
+    let default_label = format!("{provider}-{}", entries.len() + 1);
+    let entry = AuthPoolEntry {
+        id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
+        label: label.unwrap_or(default_label),
+        auth_type,
+        source,
+        access_token,
+        last_status: None,
+        last_status_at: None,
+        last_error_code: None,
+    };
+    entries.push(entry.clone());
+    save_auth_pool_store(pool_path, pool_store)?;
+    Ok(entry)
+}
+
 fn portal_setup_auth_action() -> &'static str {
     "login"
 }
@@ -182,24 +208,20 @@ where
                     "nous" => {
                         let (resolved, auth_path, _imported_existing, state) =
                             resolve_or_fresh_login_nous(&manager, true).await?;
-                        let entries = pool_store.providers.entry(provider.clone()).or_default();
-                        let default_label = format!("{provider}-{}", entries.len() + 1);
-                        let entry = AuthPoolEntry {
-                            id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                            label: label.unwrap_or(default_label),
-                            auth_type: "oauth".to_string(),
-                            source: state
-                                .agent_key_obtained_at
-                                .as_deref()
-                                .map(|_| "device_code".to_string())
-                                .unwrap_or_else(|| "discovered_session".to_string()),
-                            access_token: resolved.api_key,
-                            last_status: None,
-                            last_status_at: None,
-                            last_error_code: None,
-                        };
-                        entries.push(entry.clone());
-                        save_auth_pool_store(&pool_path, &pool_store)?;
+                        let source = state
+                            .agent_key_obtained_at
+                            .as_deref()
+                            .map(|_| "device_code".to_string())
+                            .unwrap_or_else(|| "discovered_session".to_string());
+                        let entry = append_pool_entry(
+                            &mut pool_store,
+                            &pool_path,
+                            &provider,
+                            label,
+                            "oauth".to_string(),
+                            source,
+                            resolved.api_key,
+                        )?;
                         println!(
                             "Added Nous OAuth credential (label='{}', id={}).",
                             entry.label, entry.id
@@ -234,23 +256,18 @@ where
                                 expires_at,
                             })
                             .await?;
-                        let entries = pool_store.providers.entry(provider.clone()).or_default();
-                        let default_label = format!("{provider}-{}", entries.len() + 1);
-                        let entry = AuthPoolEntry {
-                            id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                            label: label.unwrap_or(default_label),
-                            auth_type: "oauth".to_string(),
-                            source: state
+                        let entry = append_pool_entry(
+                            &mut pool_store,
+                            &pool_path,
+                            &provider,
+                            label,
+                            "oauth".to_string(),
+                            state
                                 .source
                                 .clone()
                                 .unwrap_or_else(|| "device_code".to_string()),
-                            access_token: state.tokens.access_token.clone(),
-                            last_status: None,
-                            last_status_at: None,
-                            last_error_code: None,
-                        };
-                        entries.push(entry.clone());
-                        save_auth_pool_store(&pool_path, &pool_store)?;
+                            state.tokens.access_token.clone(),
+                        )?;
                         println!(
                             "Added OpenAI Codex OAuth credential (label='{}', id={}).",
                             entry.label, entry.id
@@ -285,23 +302,18 @@ where
                                 expires_at,
                             })
                             .await?;
-                        let entries = pool_store.providers.entry(provider.clone()).or_default();
-                        let default_label = format!("{provider}-{}", entries.len() + 1);
-                        let entry = AuthPoolEntry {
-                            id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                            label: label.unwrap_or(default_label),
-                            auth_type: "oauth".to_string(),
-                            source: state
+                        let entry = append_pool_entry(
+                            &mut pool_store,
+                            &pool_path,
+                            &provider,
+                            label,
+                            "oauth".to_string(),
+                            state
                                 .source
                                 .clone()
                                 .unwrap_or_else(|| "device_code".to_string()),
-                            access_token: state.tokens.access_token.clone(),
-                            last_status: None,
-                            last_status_at: None,
-                            last_error_code: None,
-                        };
-                        entries.push(entry.clone());
-                        save_auth_pool_store(&pool_path, &pool_store)?;
+                            state.tokens.access_token.clone(),
+                        )?;
                         println!(
                             "Added OpenAI OAuth credential (label='{}', id={}).",
                             entry.label, entry.id
@@ -344,20 +356,15 @@ where
                                 expires_at: parse_unix_millis_utc(expires_at_ms),
                             })
                             .await?;
-                        let entries = pool_store.providers.entry(provider.clone()).or_default();
-                        let default_label = format!("{provider}-{}", entries.len() + 1);
-                        let entry = AuthPoolEntry {
-                            id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                            label: label.unwrap_or(default_label),
-                            auth_type: "oauth".to_string(),
-                            source: source_label,
-                            access_token: access_token.clone(),
-                            last_status: None,
-                            last_status_at: None,
-                            last_error_code: None,
-                        };
-                        entries.push(entry.clone());
-                        save_auth_pool_store(&pool_path, &pool_store)?;
+                        let entry = append_pool_entry(
+                            &mut pool_store,
+                            &pool_path,
+                            &provider,
+                            label,
+                            "oauth".to_string(),
+                            source_label,
+                            access_token.clone(),
+                        )?;
                         println!(
                             "Added Anthropic OAuth credential (label='{}', id={}).",
                             entry.label, entry.id
@@ -385,20 +392,15 @@ where
                                 expires_at: parse_unix_millis_utc(creds.expires_at_ms),
                             })
                             .await?;
-                        let entries = pool_store.providers.entry(provider.clone()).or_default();
-                        let default_label = format!("{provider}-{}", entries.len() + 1);
-                        let entry = AuthPoolEntry {
-                            id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                            label: label.unwrap_or(default_label),
-                            auth_type: "oauth".to_string(),
-                            source: creds.source.clone(),
-                            access_token: creds.api_key.clone(),
-                            last_status: None,
-                            last_status_at: None,
-                            last_error_code: None,
-                        };
-                        entries.push(entry.clone());
-                        save_auth_pool_store(&pool_path, &pool_store)?;
+                        let entry = append_pool_entry(
+                            &mut pool_store,
+                            &pool_path,
+                            &provider,
+                            label,
+                            "oauth".to_string(),
+                            creds.source.clone(),
+                            creds.api_key.clone(),
+                        )?;
                         println!(
                             "Added Qwen OAuth credential (label='{}', id={}).",
                             entry.label, entry.id
@@ -434,20 +436,15 @@ where
                                 expires_at: parse_unix_millis_utc(expires_at_ms),
                             })
                             .await?;
-                        let entries = pool_store.providers.entry(provider.clone()).or_default();
-                        let default_label = format!("{provider}-{}", entries.len() + 1);
-                        let entry = AuthPoolEntry {
-                            id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                            label: label.unwrap_or_else(|| email.clone().unwrap_or(default_label)),
-                            auth_type: "oauth".to_string(),
+                        let entry = append_pool_entry(
+                            &mut pool_store,
+                            &pool_path,
+                            &provider,
+                            label.or(email),
+                            "oauth".to_string(),
                             source,
-                            access_token: access_token.clone(),
-                            last_status: None,
-                            last_status_at: None,
-                            last_error_code: None,
-                        };
-                        entries.push(entry.clone());
-                        save_auth_pool_store(&pool_path, &pool_store)?;
+                            access_token.clone(),
+                        )?;
                         println!("{}", google_gemini_pool_add_message(&entry));
                         println!("Google auth file: {}", creds.auth_file.display());
                         println!("Saved OAuth state: {}", auth_path.display());
@@ -471,20 +468,15 @@ where
             if token.is_empty() {
                 return Err(AgentError::Config("auth add: empty credential".into()));
             }
-            let entries = pool_store.providers.entry(provider.clone()).or_default();
-            let default_label = format!("{provider}-{}", entries.len() + 1);
-            let entry = AuthPoolEntry {
-                id: uuid::Uuid::new_v4().simple().to_string()[..6].to_string(),
-                label: label.unwrap_or(default_label),
+            let entry = append_pool_entry(
+                &mut pool_store,
+                &pool_path,
+                &provider,
+                label,
                 auth_type,
-                source: "manual".to_string(),
-                access_token: token.clone(),
-                last_status: None,
-                last_status_at: None,
-                last_error_code: None,
-            };
-            entries.push(entry.clone());
-            save_auth_pool_store(&pool_path, &pool_store)?;
+                "manual".to_string(),
+                token.clone(),
+            )?;
             manager
                 .save_credential(OAuthCredential {
                     provider: provider.clone(),
