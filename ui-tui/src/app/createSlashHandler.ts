@@ -18,6 +18,14 @@ export function createSlashHandler(ctx: SlashHandlerContext): (cmd: string) => b
     const ui = getUiState()
     const sid = ui.sid
     const parsed = parseSlashCommand(cmd)
+    const legacy = parsed.name.replaceAll('_', '-')
+
+    if (legacy === 'reload-mcp' || legacy === 'mcp-reload' || legacy === 'reload-skills') {
+      sys(`\`/${legacy}\` is now \`/reload ${legacy === 'reload-skills' ? 'skills' : 'mcp'}\`.`)
+
+      return true
+    }
+
     const argTail = parsed.arg ? ` ${parsed.arg}` : ''
 
     const stale = () => flight !== ctx.slashFlightRef.current || getUiState().sid !== sid
@@ -123,6 +131,7 @@ export function createSlashHandler(ctx: SlashHandlerContext): (cmd: string) => b
               if (d.notice?.trim()) {
                 sys(d.notice)
               }
+
               return d.message?.trim() ? send(d.message) : sys(`/${parsed.name}: empty message`)
             }
           })
