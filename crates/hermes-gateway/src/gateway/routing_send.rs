@@ -645,6 +645,8 @@ impl Gateway {
         browser: Option<BrowserLease>,
         generation: &SessionGeneration,
     ) -> Result<bool, GatewayError> {
+        self.background_tasks
+            .cleanup(crate::background::DEFAULT_TASK_RETENTION);
         let trimmed = prompt.trim();
         if trimmed.eq_ignore_ascii_case("list") {
             let tasks = self.background_tasks.list_tasks();

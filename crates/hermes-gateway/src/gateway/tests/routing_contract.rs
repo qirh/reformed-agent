@@ -638,3 +638,56 @@ async fn process_watcher_delivers_lines_and_surfaces_absent_or_invalid_stdout() 
     }
     assert_eq!(*lines.lock().unwrap(), ["first", "second"]);
 }
+
+#[tokio::test]
+async fn background_command_retains_fresh_tasks_and_stop_all_reaps_finished_tasks() {
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let mut dm = DmManager::with_pair_behavior();
+    dm.authorize_user("user1");
+    let gateway = Gateway::new(sessions, dm, GatewayConfig::default());
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    gateway
+        .register_adapter(
+            "test",
+            Arc::new(TestAdapter {
+                messages: messages.clone(),
+            }),
+        )
+        .await;
+
+    gateway
+        .background_tasks
+        .submit_with_id("bg-done".into(), "Finished work".into())
+        .unwrap();
+    gateway
+        .background_tasks
+        .complete("bg-done", "all good".into());
+    gateway
+        .background_tasks
+        .submit_with_id("bg-live".into(), "Still running".into())
+        .unwrap();
+
+    // Freshly finished task stays readable through /background status and /background list.
+    gateway
+        .route_message(&test_incoming("/background status bg-done"))
+        .await
+        .unwrap();
+    gateway
+        .route_message(&test_incoming("/background list"))
+        .await
+        .unwrap();
+    {
+        let sent = messages.lock().unwrap();
+        assert!(sent[0].1.contains("Task bg-done completed.\nall good"));
+        assert!(sent[1].1.contains("bg-done"));
+        assert!(sent[1].1.contains("bg-live"));
+    }
+
+    // Shutdown reaps finished tasks whilst leaving running tasks untouched.
+    gateway.stop_all().await.unwrap();
+    assert_eq!(gateway.background_tasks.get_status("bg-done"), None);
+    assert_eq!(
+        gateway.background_tasks.get_status("bg-live"),
+        Some(TaskStatus::Running)
+    );
+}
