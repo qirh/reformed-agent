@@ -508,3 +508,7 @@ fn parse_unittest_counts(inner: &str) -> (u64, u64) {
 #[cfg(test)]
 #[path = "test_summary_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "nextest_tests.rs"]
+mod nextest_tests;
