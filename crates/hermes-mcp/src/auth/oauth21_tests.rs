@@ -2,7 +2,6 @@ use reqwest::Url;
 
 use super::origin::validate_oauth_endpoint_for_server;
 use super::origin::validate_oauth_issuer_for_server;
-use super::pkce::decode_sha256_hex;
 use super::*;
 
 #[test]
@@ -40,7 +39,7 @@ fn pkce_matches_rfc7636_appendix_b_and_enforces_boundaries() {
 }
 
 #[test]
-fn pkce_generation_and_hex_decoding_produce_valid_entropy_and_reject_bad_hex() {
+fn pkce_generation_produces_distinct_verifiers_and_state() {
     let gen1 = PkcePair::generate();
     let gen2 = PkcePair::generate();
     assert_ne!(gen1.verifier(), gen2.verifier());
@@ -53,16 +52,6 @@ fn pkce_generation_and_hex_decoding_produce_valid_entropy_and_reject_bad_hex() {
     let s2 = generate_oauth_state();
     assert_ne!(s1, s2);
     assert_eq!(s1.len(), 43);
-
-    let valid = "0123456789abcdefABCDEF0123456789abcdef0123456789abcdef0123456789";
-    let bytes = decode_sha256_hex(valid).expect("decode valid sha256 hex");
-    assert_eq!(bytes[0], 0x01);
-    assert_eq!(bytes[7], 0xef);
-    assert_eq!(bytes[8], 0xab);
-
-    assert!(decode_sha256_hex("abcd").is_err());
-    assert!(decode_sha256_hex(&format!("g{}", "0".repeat(63))).is_err());
-    assert!(decode_sha256_hex(&format!("0g{}", "0".repeat(62))).is_err());
 }
 
 #[test]

@@ -31,11 +31,13 @@ async fn read_one_http_request(stream: &mut tokio::net::TcpStream) {
 async fn token_deadline_includes_waiting_for_an_inflight_request() {
     let cfg = OAuthConfig::new("fixture", "fixture", "about:blank", "invalid");
     let _held = cfg.token_cache.lock().await;
+    let start = Instant::now();
     let result = tokio::time::timeout(OAUTH_TOTAL_TIMEOUT + Duration::from_secs(1), async {
         tokio::join!(cfg.get_token(), cfg.get_token())
     })
     .await
     .expect("both callers must time out even if the previous fetch holds the lock");
+    assert_eq!(start.elapsed(), OAUTH_TOTAL_TIMEOUT);
     for error in [result.0, result.1] {
         assert!(matches!(error, Err(McpError::Auth(m)) if m.contains("timed out")));
     }
@@ -54,7 +56,10 @@ async fn token_endpoint_queries_stay_out_of_debug_and_transport_errors() {
         read_one_http_request(&mut stream).await;
     });
     let error = cfg.get_token().await.expect_err("closed connection");
-    task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("token request reached the server")
+        .unwrap();
     assert!(!error.to_string().contains("fixture-query"));
     assert!(!format!("{cfg:?}").contains("fixture-query"));
 }
@@ -196,12 +201,32 @@ async fn oauth_cache_handles_default_and_clamped_ttls() {
         "tok-huge"
     );
     assert_eq!(fetches.load(Ordering::SeqCst), 2);
-    let t340 = t1 + Duration::from_secs(340);
+    let refresh = t240 + Duration::from_secs(2_592_000 - 60);
     assert_eq!(
-        run_cached_fetch(&cfg, &fetches, t340, "unused", Some(120)).await,
+        run_cached_fetch(
+            &cfg,
+            &fetches,
+            refresh - Duration::from_secs(1),
+            "unused",
+            None
+        )
+        .await,
         "tok-huge"
     );
-    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        run_cached_fetch(&cfg, &fetches, refresh, "renewed", None).await,
+        "renewed"
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn an_expired_token_request_stops_before_transport() {
+    let url = reqwest::Url::parse("about:blank").unwrap();
+    let error = send_token_request(&reqwest::Client::new(), url, &[], Instant::now())
+        .await
+        .expect_err("the expired deadline takes precedence over the invalid transport");
+    assert!(matches!(error, McpError::Auth(m) if m == "Token request timed out"));
 }
 
 #[tokio::test]
@@ -238,15 +263,34 @@ async fn oauth_cache_redacts_debug_and_compares_config_fields() {
     .with_scope("read")
     .with_audience("aud-1");
     assert_eq!(base, fresh_same);
-    assert_ne!(
-        base,
-        OAuthConfig::new(
-            "cid2",
-            "very-secret-pw",
-            "https://a.example/auth",
-            "https://a.example/tok"
-        )
-    );
+    for changed in [
+        OAuthConfig {
+            client_id: "other".into(),
+            ..base.clone()
+        },
+        OAuthConfig {
+            client_secret: "other".into(),
+            ..base.clone()
+        },
+        OAuthConfig {
+            auth_url: "https://b.example/auth".into(),
+            ..base.clone()
+        },
+        OAuthConfig {
+            token_url: "https://b.example/tok".into(),
+            ..base.clone()
+        },
+        OAuthConfig {
+            scopes: vec![],
+            ..base.clone()
+        },
+        OAuthConfig {
+            audience: None,
+            ..base.clone()
+        },
+    ] {
+        assert_ne!(base, changed);
+    }
 }
 
 #[tokio::test]

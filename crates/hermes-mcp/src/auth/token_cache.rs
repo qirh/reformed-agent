@@ -68,10 +68,6 @@ impl CachedToken {
 
 pub(crate) type SharedTokenCache = Arc<Mutex<Option<CachedToken>>>;
 
-pub(crate) fn default_token_cache() -> SharedTokenCache {
-    Arc::new(Mutex::new(None))
-}
-
 pub(crate) async fn get_or_refresh_token<C, F, Fut>(
     cache_lock: &SharedTokenCache,
     key: TokenCacheKey,

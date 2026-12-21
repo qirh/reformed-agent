@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::auth::origin::validate_oauth_endpoint_for_server;
-use crate::auth::{map_token_body_err, prepare_oauth_token_client_with};
+use crate::auth::{map_token_body_err, prepare_oauth_client_with};
 use crate::http_security::{
     authority_has_userinfo, is_loopback_host, read_bounded_body, remaining_timeout,
     system_lookup_host, validate_configured_http_url, ERROR_BODY_MAX_BYTES, OAUTH_TOKEN_MAX_BYTES,
@@ -398,18 +398,20 @@ where
     F: FnOnce(String, u16) -> Fut,
     Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
-    let (url, client) =
-        prepare_oauth_token_client_with(endpoint.as_str(), deadline, resolver).await?;
+    let client = prepare_oauth_client_with(endpoint, deadline, resolver).await?;
     let remaining = remaining_timeout(deadline)?;
-    tokio::time::timeout(remaining, client.post(url).json(request).send())
-        .await
-        .map_err(|_| McpError::Auth("Dynamic client registration timed out".to_string()))?
-        .map_err(|err| {
-            McpError::Auth(format!(
-                "Dynamic client registration failed: {}",
-                err.without_url()
-            ))
-        })
+    tokio::time::timeout(
+        remaining,
+        client.post(endpoint.clone()).json(request).send(),
+    )
+    .await
+    .map_err(|_| McpError::Auth("Dynamic client registration timed out".to_string()))?
+    .map_err(|err| {
+        McpError::Auth(format!(
+            "Dynamic client registration failed: {}",
+            err.without_url()
+        ))
+    })
 }
 
 fn parse_and_validate_registration(

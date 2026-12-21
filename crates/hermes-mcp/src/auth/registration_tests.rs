@@ -116,7 +116,9 @@ fn registration_debug_omits_redirect_queries() {
     req.redirect_uris
         .push("https://example.com/?key=fixture-query".into());
     resp.redirect_uris.clone_from(&req.redirect_uris);
-    assert!(!format!("{req:?} {resp:?}").contains("fixture-query"));
+    let text = format!("{req:?} {resp:?}");
+    assert!(text.contains("DynamicClientRegistrationRequest"));
+    assert!(!text.contains("fixture-query"));
 }
 
 #[test]

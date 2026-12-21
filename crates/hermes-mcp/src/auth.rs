@@ -37,7 +37,6 @@ use crate::http_security::OAUTH_TOKEN_MAX_BYTES;
 use crate::http_security::OAUTH_TOTAL_TIMEOUT;
 use crate::McpError;
 
-use token_cache::default_token_cache;
 use token_cache::get_or_refresh_token;
 pub(crate) use token_cache::map_token_body_err;
 use token_cache::parse_token_response;
@@ -157,7 +156,7 @@ pub struct OAuthConfig {
     /// Optional audience parameter for the token request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
-    #[serde(skip, default = "default_token_cache")]
+    #[serde(skip)]
     token_cache: SharedTokenCache,
 }
 
@@ -198,7 +197,7 @@ impl OAuthConfig {
             token_url: token_url.into(),
             scopes: Vec::new(),
             audience: None,
-            token_cache: default_token_cache(),
+            token_cache: SharedTokenCache::default(),
         }
     }
 
@@ -258,21 +257,26 @@ impl OAuthConfig {
         total_timeout: Duration,
         max_bytes: usize,
     ) -> Result<String, McpError> {
+        let url = validate_configured_http_url(&self.token_url, "OAuth token endpoint")?;
         let response = self
-            .fetch_token_response_with_limits(client, total_timeout, max_bytes)
+            .fetch_token_response_with_limits(
+                client,
+                url,
+                Instant::now() + total_timeout,
+                max_bytes,
+            )
             .await?;
         Ok(response.access_token)
     }
 
-    pub(crate) async fn fetch_token_response_with_limits(
+    async fn fetch_token_response_with_limits(
         &self,
         client: &reqwest::Client,
-        total_timeout: Duration,
+        url: reqwest::Url,
+        deadline: Instant,
         max_bytes: usize,
     ) -> Result<OAuthTokenResponse, McpError> {
-        let url = validate_configured_http_url(&self.token_url, "OAuth token endpoint")?;
         let params = self.build_token_form_params();
-        let deadline = Instant::now() + total_timeout;
         let mut response = send_token_request(client, url, &params, deadline).await?;
         let body = read_token_response_body(&mut response, max_bytes, deadline).await?;
         parse_token_response(&body)
@@ -293,17 +297,17 @@ impl OAuthConfig {
     }
 }
 
-pub(crate) async fn prepare_oauth_token_client_with<F, Fut>(
-    raw_token_url: &str,
+async fn prepare_oauth_client_with<F, Fut>(
+    endpoint: &reqwest::Url,
     deadline: Instant,
     resolver: F,
-) -> Result<(reqwest::Url, reqwest::Client), McpError>
+) -> Result<reqwest::Client, McpError>
 where
     F: FnOnce(String, u16) -> Fut,
     Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
-    let url = validate_configured_http_url(raw_token_url, "OAuth token endpoint")?;
-    if url.host_str().is_some_and(is_loopback_host) {
+    if endpoint.host_str().is_some_and(is_loopback_host) {
+        validate_configured_http_url(endpoint.as_str(), "OAuth endpoint")?;
         let loopback_addrs = [
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
@@ -314,9 +318,12 @@ where
         )
         .build()
         .expect("HTTP client builds as Client::new() does");
-        return Ok((url, client));
+        return Ok(client);
     }
-    prepare_public_resource_client(raw_token_url, OAUTH_FETCH_CONFIG, deadline, resolver).await
+    let (_, client) =
+        prepare_public_resource_client(endpoint.as_str(), OAUTH_FETCH_CONFIG, deadline, resolver)
+            .await?;
+    Ok(client)
 }
 
 #[async_trait::async_trait]
@@ -325,11 +332,9 @@ impl McpAuthProvider for OAuthConfig {
         debug!("Getting OAuth token via client credentials flow");
         let deadline = Instant::now() + OAUTH_TOTAL_TIMEOUT;
         let token = self.get_token_with(Instant::now, DEFAULT_TOKEN_EXPIRY_SKEW, || async {
-            let (_url, client) =
-                prepare_oauth_token_client_with(&self.token_url, deadline, system_lookup_host)
-                    .await?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            self.fetch_token_response_with_limits(&client, remaining, OAUTH_TOKEN_MAX_BYTES)
+            let url = validate_configured_http_url(&self.token_url, "OAuth token endpoint")?;
+            let client = prepare_oauth_client_with(&url, deadline, system_lookup_host).await?;
+            self.fetch_token_response_with_limits(&client, url, deadline, OAUTH_TOKEN_MAX_BYTES)
                 .await
         });
         tokio::time::timeout_at(deadline, token)

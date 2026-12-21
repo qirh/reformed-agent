@@ -4,9 +4,9 @@ use std::fmt;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use hermes_core::audit_ledger::sha256_hex;
 use hermes_core::authority::RequestId;
 use hermes_core::authority::RequestScope;
+use sha2::{Digest, Sha256};
 
 use crate::McpError;
 
@@ -117,35 +117,5 @@ fn random_base64url_256bit(domain: &str) -> String {
 }
 
 fn sha256_base64url(bytes: &[u8]) -> String {
-    let hex = sha256_hex(bytes);
-    let digest = decode_sha256_hex(&hex).unwrap_or([0u8; 32]);
-    URL_SAFE_NO_PAD.encode(digest)
-}
-
-/// Decodes a 64-character hexadecimal SHA-256 string into raw 32-byte digest form.
-pub(crate) fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], McpError> {
-    let raw = hex.as_bytes();
-    if raw.len() != 64 {
-        return Err(McpError::Auth(
-            "Invalid SHA-256 digest hex length".to_string(),
-        ));
-    }
-    let mut out = [0u8; 32];
-    for (idx, pair) in raw.as_chunks::<2>().0.iter().enumerate() {
-        let hi = decode_hex_nibble(pair[0])?;
-        let lo = decode_hex_nibble(pair[1])?;
-        out[idx] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn decode_hex_nibble(byte: u8) -> Result<u8, McpError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(McpError::Auth(
-            "Invalid hexadecimal character in SHA-256 digest".to_string(),
-        )),
-    }
+    URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }

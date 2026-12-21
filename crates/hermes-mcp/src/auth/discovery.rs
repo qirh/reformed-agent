@@ -13,7 +13,7 @@ use crate::auth::origin::{
 };
 use crate::auth::pkce::{PkcePair, PKCE_CHALLENGE_METHOD};
 use crate::auth::registration::validate_oauth_redirect_uri;
-use crate::auth::{map_token_body_err, prepare_oauth_token_client_with};
+use crate::auth::{map_token_body_err, prepare_oauth_client_with};
 use crate::http_security::{
     read_bounded_body, remaining_timeout, system_lookup_host, validate_configured_http_url,
     OAUTH_TOKEN_MAX_BYTES, OAUTH_TOTAL_TIMEOUT,
@@ -412,10 +412,9 @@ where
     F: FnOnce(String, u16) -> Fut,
     Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
-    let (url, client) =
-        prepare_oauth_token_client_with(candidate.as_str(), deadline, resolver).await?;
+    let client = prepare_oauth_client_with(candidate, deadline, resolver).await?;
     let remaining = remaining_timeout(deadline)?;
-    tokio::time::timeout(remaining, client.get(url).send())
+    tokio::time::timeout(remaining, client.get(candidate.clone()).send())
         .await
         .map_err(|_| McpError::Auth("OAuth metadata request timed out".to_string()))?
         .map_err(|err| {

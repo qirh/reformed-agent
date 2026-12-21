@@ -199,6 +199,14 @@ fn discovery_debug_omits_endpoint_queries_and_state() {
         scopes: &[],
     };
     let text = format!("{meta:?} {validated:?} {resource:?} {params:?}");
+    for label in [
+        "AuthorizationServerMetadata",
+        "ValidatedAuthorizationServer",
+        "ProtectedResourceMetadata",
+        "AuthorizationUrlParams",
+    ] {
+        assert!(text.contains(label), "missing {label}");
+    }
     assert!(!text.contains("fixture-query"));
     assert!(!text.contains("fixture-state"));
 }
@@ -286,6 +294,20 @@ async fn serve_sequence(listener: TcpListener, replies: Vec<(String, u64)>) {
         }
         let _ = s.write_all(reply.as_bytes()).await;
     }
+}
+
+#[tokio::test]
+async fn public_discovery_uses_a_live_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let body = json!({"resource": base, "authorization_servers": [base]}).to_string();
+    let server = tokio::spawn(serve_sequence(
+        listener,
+        vec![(http_reply("200 OK", &body), 0)],
+    ));
+    let metadata = discover_protected_resource_metadata(&base).await.unwrap();
+    assert_eq!(metadata.resource, base);
+    server.await.unwrap();
 }
 
 #[tokio::test]

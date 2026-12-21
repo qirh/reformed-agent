@@ -28,11 +28,13 @@ async fn prep_with_counting_dns(
     calls: &Arc<AtomicUsize>,
 ) -> Result<(reqwest::Url, reqwest::Client), McpError> {
     let c = Arc::clone(calls);
-    prepare_oauth_token_client_with(url, deadline, move |_h, _p| async move {
+    let url = validate_configured_http_url(url, "OAuth token endpoint")?;
+    let client = prepare_oauth_client_with(&url, deadline, move |_h, _p| async move {
         c.fetch_add(1, Ordering::SeqCst);
         Ok(vec![public_addr()])
     })
-    .await
+    .await?;
+    Ok((url, client))
 }
 
 async fn run_loopback_exchange(
@@ -114,8 +116,8 @@ async fn oauth_client_prep_blocks_dns_rebinding_and_lookup_errors() {
         vec![public_addr(), private_addr()],
         vec![],
     ] {
-        let err = prepare_oauth_token_client_with(
-            "https://rebind.example.com/token",
+        let err = prepare_oauth_client_with(
+            &reqwest::Url::parse("https://rebind.example.com/token").unwrap(),
             deadline,
             move |_h, _p| async move { Ok(addrs) },
         )
@@ -124,8 +126,8 @@ async fn oauth_client_prep_blocks_dns_rebinding_and_lookup_errors() {
         assert!(matches!(err, McpError::Forbidden(_)), "{err}");
     }
 
-    let err = prepare_oauth_token_client_with(
-        "https://fail.example.com/token",
+    let err = prepare_oauth_client_with(
+        &reqwest::Url::parse("https://fail.example.com/token").unwrap(),
         deadline,
         |_h, _p| async { Err(io::Error::other("dns failure")) },
     )
