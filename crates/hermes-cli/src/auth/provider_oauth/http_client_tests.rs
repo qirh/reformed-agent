@@ -186,8 +186,6 @@ fn oauth_timeout_clamping_and_config_errors() {
         wrap_oauth_error("OAuth setup failed", AgentError::Config("bad setting".into())),
         AgentError::Config(detail) if detail == "bad setting"
     ));
-    let g = build_gemini_authorize_url("not-a-url", "c", "http://127.0.0.1/cb", "s", "ch");
-    assert!(matches!(g, Err(AgentError::Config(_))));
     assert!(build_anthropic_authorize_url("not-a-url", "c", "ch", "v").is_err());
     assert!(parse_anthropic_auth_code(" ").is_err() && parse_anthropic_auth_code("#s").is_err());
     for bad in ["{", "[]", "{}"] {

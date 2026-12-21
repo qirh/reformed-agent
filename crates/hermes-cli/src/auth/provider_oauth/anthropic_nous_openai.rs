@@ -286,7 +286,9 @@ async fn request_nous_device_grant(
         .form(&[("client_id", client_id), ("scope", scope)])
         .send()
         .await
-        .map_err(|e| AgentError::AuthFailed(format!("device code request failed: {e}")))?;
+        .map_err(|e| {
+            AgentError::AuthFailed(format!("device code request failed: {}", e.without_url()))
+        })?;
     let device_body = read_oauth_checked_body(
         device_resp,
         "device code",
@@ -369,7 +371,9 @@ async fn poll_nous_device_token(
             .form(&form)
             .send()
             .await
-            .map_err(|e| AgentError::AuthFailed(format!("token poll request failed: {e}")))?;
+            .map_err(|e| {
+                AgentError::AuthFailed(format!("token poll request failed: {}", e.without_url()))
+            })?;
         let status = token_resp.status();
         let body = read_oauth_response_text(token_resp, "token poll").await?;
         if status.is_success() {
@@ -426,18 +430,18 @@ pub async fn login_nous_device_code(
     options: NousDeviceCodeOptions,
 ) -> Result<NousAuthState, AgentError> {
     let cfg = resolve_nous_device_options(options);
-    let (device_url, client) = prepare_oauth_http_client_for(
-        &format!("{}/api/oauth/device/code", cfg.portal_base_url),
+    let (mut device_url, client) = prepare_oauth_http_client_for(
+        &cfg.portal_base_url,
         cfg.timeout_secs,
         "Nous device code request failed",
     )?;
-    let token_url = validate_oauth_endpoint_url_for(
-        &format!("{}/api/oauth/token", cfg.portal_base_url),
-        "Nous token exchange failed",
-    )?;
+    let mut token_url = device_url.clone();
+    let prefix = device_url.path().trim_end_matches('/');
+    token_url.set_path(&format!("{prefix}/api/oauth/token"));
+    device_url.set_path(&format!("{prefix}/api/oauth/device/code"));
 
     println!("Starting Hermes login via Nous Portal...");
-    println!("Portal: {}", cfg.portal_base_url);
+    println!("Portal: {}", device_url.origin().ascii_serialization());
     let grant = request_nous_device_grant(&client, device_url, &cfg.client_id, &cfg.scope).await?;
     println!();
     println!("To continue:");

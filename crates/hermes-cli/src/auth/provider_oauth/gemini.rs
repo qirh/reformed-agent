@@ -685,14 +685,12 @@ where
 }
 
 fn build_gemini_authorize_url(
-    auth_endpoint: &str,
+    mut auth_url: reqwest::Url,
     client_id: &str,
     redirect_uri: &str,
     state_token: &str,
     code_challenge: &str,
-) -> Result<String, AgentError> {
-    let mut auth_url = reqwest::Url::parse(auth_endpoint)
-        .map_err(|e| AgentError::Config(format!("invalid Google OAuth authorize URL: {e}")))?;
+) -> String {
     {
         let mut pairs = auth_url.query_pairs_mut();
         pairs.append_pair("client_id", client_id);
@@ -705,7 +703,7 @@ fn build_gemini_authorize_url(
         pairs.append_pair("access_type", "offline");
         pairs.append_pair("prompt", "consent");
     }
-    Ok(auth_url.to_string())
+    auth_url.to_string()
 }
 
 async fn exchange_gemini_login_code(
@@ -770,6 +768,15 @@ async fn finalize_gemini_login_credentials(
 pub async fn login_google_gemini_cli_oauth(
     options: GeminiOAuthLoginOptions,
 ) -> Result<GeminiRuntimeCredentials, AgentError> {
+    login_gemini_for_url(GEMINI_AUTH_ENDPOINT, options).await
+}
+
+async fn login_gemini_for_url(
+    auth_endpoint: &str,
+    options: GeminiOAuthLoginOptions,
+) -> Result<GeminiRuntimeCredentials, AgentError> {
+    let endpoint = reqwest::Url::parse(auth_endpoint)
+        .map_err(|e| AgentError::Config(format!("invalid Google OAuth authorize URL: {e}")))?;
     let timeout = default_http_timeout_seconds(options.timeout_seconds, 20.0);
     let cfg = resolve_gemini_oauth_client_config();
 
@@ -788,12 +795,12 @@ pub async fn login_google_gemini_cli_oauth(
     );
 
     let auth_url = build_gemini_authorize_url(
-        GEMINI_AUTH_ENDPOINT,
+        endpoint,
         &cfg.client_id,
         &redirect_uri,
         &state_token,
         &code_challenge,
-    )?;
+    );
 
     println!();
     println!("Authorize Hermes with Google (Gemini CLI OAuth).");

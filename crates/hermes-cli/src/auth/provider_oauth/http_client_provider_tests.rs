@@ -64,10 +64,41 @@ async fn oauth_invalid_endpoint_urls_preserve_provider_error_prefixes() {
         client_id: "c".into(),
         client_secret: "s".into(),
     };
+    let options = GeminiOAuthLoginOptions {
+        open_browser: false,
+        ..Default::default()
+    };
+    let err = login_gemini_for_url("not-a-url", options).await;
+    assert!(
+        matches!(err, Err(AgentError::Config(detail)) if detail.starts_with("invalid Google OAuth authorize URL:"))
+    );
     err_has(
         exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await,
         "Google OAuth token exchange failed: invalid OAuth endpoint URL",
     );
+}
+
+#[tokio::test]
+async fn nous_portal_paths_precede_the_tenant_query_on_both_requests() {
+    let _lock = crate::test_env_lock::lock_async().await;
+    let portal = MockServer::start().await;
+    let grant =
+        r#"{"device_code":"d","user_code":"u","verification_uri":"https://a.test","interval":1}"#;
+    post_mock(&portal, "/tenant/api/oauth/device/code", 200, grant).await;
+    post_mock(
+        &portal,
+        "/tenant/api/oauth/token",
+        400,
+        r#"{"error":"access_denied"}"#,
+    )
+    .await;
+    let base = format!("{}/tenant/?org=a%2Fb", portal.uri());
+    err_has(login_nous_device_code(n_opts(&base)).await, "access_denied");
+    let requests = portal.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.url.query(), Some("org=a%2Fb"));
+    }
 }
 
 #[tokio::test]
