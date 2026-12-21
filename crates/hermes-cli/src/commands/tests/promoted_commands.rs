@@ -33,12 +33,27 @@
         for (cmd, notice) in [
             ("/reload-mcp", "`/reload-mcp` is now `/reload mcp`."),
             ("/reload_mcp", "`/reload-mcp` is now `/reload mcp`."),
+            ("/mcp-reload", "`/mcp-reload` is now `/reload mcp`."),
+            ("/mcp_reload", "`/mcp-reload` is now `/reload mcp`."),
             ("/reload-skills", "`/reload-skills` is now `/reload skills`."),
             ("/reload_skills", "`/reload-skills` is now `/reload skills`."),
         ] {
-            let result = handle_slash_command(&mut app, cmd, &[]).await.expect(cmd);
-            assert_eq!(result, CommandResult::Handled, "{cmd}");
-            assert_eq!(latest_ui_assistant_text(&app), notice, "{cmd}");
+            insert_quick_command(
+                &mut app,
+                "rs",
+                hermes_config::QuickCommandConfig {
+                    kind: "alias".to_string(),
+                    target: Some(cmd.to_string()),
+                    ..Default::default()
+                },
+            );
+            for typed in [cmd, "/rs"] {
+                let before = app.ui_messages.len();
+                let result = handle_slash_command(&mut app, typed, &[]).await.expect(cmd);
+                assert_eq!(result, CommandResult::Handled, "{typed} -> {cmd}");
+                assert_eq!(app.ui_messages.len(), before + 1, "{typed} -> {cmd}");
+                assert_eq!(latest_ui_assistant_text(&app), notice, "{typed} -> {cmd}");
+            }
         }
         assert_eq!(app.pending_system_note_count(), 0);
 
