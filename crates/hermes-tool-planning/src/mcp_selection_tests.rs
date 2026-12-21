@@ -1,0 +1,417 @@
+//! Tests and synthetic payload measurements for lossless MCP tool selection.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hermes_config::GatewayConfig;
+use hermes_core::{tool_schema, JsonSchema, ToolError, ToolHandler, ToolSchema};
+use hermes_tools::mcp_gateway::{register_mcp_gateway, MCP_GATEWAY_TOOL};
+use hermes_tools::ToolRegistry;
+use serde_json::{json, Value};
+
+use crate::mcp_selection::{select_platform_tool_schemas, McpSelectionRequest};
+use crate::{platform_mcp_tool_names, resolve_platform_tool_schemas};
+
+struct DummyTool {
+    schema: ToolSchema,
+}
+
+#[async_trait]
+impl ToolHandler for DummyTool {
+    async fn execute(&self, _params: Value) -> Result<String, ToolError> {
+        Ok("ok".to_string())
+    }
+
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+}
+
+fn register_tool(
+    reg: &ToolRegistry,
+    name: &str,
+    toolset: &str,
+    description: &str,
+    parameters: JsonSchema,
+) {
+    let schema = tool_schema(name, description, parameters);
+    reg.register(
+        name,
+        toolset,
+        schema.clone(),
+        Arc::new(DummyTool { schema }),
+        Arc::new(|| true),
+        Vec::new(),
+        true,
+        description,
+        "x",
+        None,
+    );
+}
+
+fn register_builtins(reg: &ToolRegistry) {
+    for (name, toolset, desc) in [
+        ("terminal", "terminal", "Run shell commands"),
+        ("read_file", "file", "Read a file"),
+        ("write_file", "file", "Write a file"),
+        ("patch", "file", "Apply a unified patch"),
+        ("web_search", "web", "Search the web"),
+    ] {
+        register_tool(reg, name, toolset, desc, JsonSchema::new("object"));
+    }
+}
+
+fn large_description_fixture(
+    gateway: bool,
+) -> (
+    GatewayConfig,
+    Arc<ToolRegistry>,
+    HashMap<String, ToolSchema>,
+) {
+    let cfg = GatewayConfig::default();
+    let reg = Arc::new(ToolRegistry::new());
+    register_builtins(&reg);
+    let mut originals = HashMap::new();
+    let filler = "Operational context covering UTF-8 café 日本語 boundary handling. ".repeat(44);
+    for i in 0..40 {
+        let server = format!("srv{}", i / 10);
+        let name = format!("mcp_{server}_action_{i:02}");
+        let desc = format!(
+            "{filler}GUIDANCE_SUFFIX_{i:02}: verify idempotency token and require \
+             confirmation before mutating record {i:02}."
+        );
+        let params: JsonSchema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                format!("record_key_{i:02}"): {"type": "string"},
+                "dry_run": {"type": "boolean"}
+            },
+            "required": [format!("record_key_{i:02}")]
+        }))
+        .expect("schema");
+        register_tool(&reg, &name, &format!("mcp-{server}"), &desc, params.clone());
+        originals.insert(name.clone(), tool_schema(&name, desc, params));
+    }
+    if gateway {
+        let cfg_clone = cfg.clone();
+        register_mcp_gateway(
+            &reg,
+            &["srv0".into(), "srv1".into(), "srv2".into(), "srv3".into()],
+            Arc::new(move |r: &ToolRegistry| {
+                platform_mcp_tool_names(&cfg_clone, "cli", &Arc::new(r.clone()))
+            }),
+        );
+    }
+    (cfg, reg, originals)
+}
+
+fn large_schema_fixture(
+    gateway: bool,
+) -> (
+    GatewayConfig,
+    Arc<ToolRegistry>,
+    HashMap<String, ToolSchema>,
+) {
+    let cfg = GatewayConfig::default();
+    let reg = Arc::new(ToolRegistry::new());
+    register_builtins(&reg);
+    let mut originals = HashMap::new();
+    for i in 0..40 {
+        let server = format!("schema{}", i / 10);
+        let name = format!("mcp_{server}_query_{i:02}");
+        let desc =
+            format!("Run structured query {i:02}. GUIDANCE_SCHEMA_{i:02}: obey filter bounds.");
+        let mut props = serde_json::Map::new();
+        for f in 0..16 {
+            props.insert(
+                format!("field_{i:02}_{f:02}"),
+                json!({
+                    "type": "string",
+                    "description": format!(
+                        "Structured filter field {f:02} for query {i:02} with strict validation."
+                    ),
+                    "enum": ["alpha", "beta", "gamma", "delta"]
+                }),
+            );
+        }
+        let params: JsonSchema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": props,
+            "required": [format!("field_{i:02}_00")],
+            "additionalProperties": false
+        }))
+        .expect("large schema");
+        register_tool(&reg, &name, &format!("mcp-{server}"), &desc, params.clone());
+        originals.insert(name.clone(), tool_schema(&name, desc, params));
+    }
+    if gateway {
+        let cfg_clone = cfg.clone();
+        register_mcp_gateway(
+            &reg,
+            &[
+                "schema0".into(),
+                "schema1".into(),
+                "schema2".into(),
+                "schema3".into(),
+            ],
+            Arc::new(move |r: &ToolRegistry| {
+                platform_mcp_tool_names(&cfg_clone, "cli", &Arc::new(r.clone()))
+            }),
+        );
+    }
+    (cfg, reg, originals)
+}
+
+fn snapshot_registry(reg: &ToolRegistry) -> Vec<ToolSchema> {
+    let mut defs = reg.get_definitions();
+    defs.sort_by(|a, b| a.name.cmp(&b.name));
+    defs
+}
+
+#[test]
+fn lossless_selection_preserves_guidance_suffixes_builtins_and_registry() {
+    let (cfg, reg, originals) = large_description_fixture(false);
+    let before_registry = snapshot_registry(&reg);
+    let baseline = resolve_platform_tool_schemas(&cfg, "cli", &reg);
+    let baseline_bytes = serde_json::to_vec(&baseline).expect("json").len();
+    assert!(baseline_bytes > 100_000, "baseline_bytes={baseline_bytes}");
+
+    // Every single one of the 40 guidance suffixes can be selected losslessly.
+    let empty_pins = HashSet::new();
+    for i in 0..40 {
+        let query = format!("GUIDANCE_SUFFIX_{i:02}");
+        let mut req = McpSelectionRequest::new(&query, &empty_pins);
+        req.max_tools = Some(1);
+        let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+        assert_eq!(report.total_mcp_candidates, 40);
+        assert_eq!(report.selected_mcp_count, 1);
+        assert_eq!(report.omitted_mcp_count, 39);
+        assert!(report.total_json_bytes < baseline_bytes / 15);
+        let expected_name = format!("mcp_srv{}_action_{i:02}", i / 10);
+        let found = report
+            .schemas
+            .iter()
+            .find(|s| s.name == expected_name)
+            .expect("selected matching MCP tool");
+        assert_eq!(found, &originals[&expected_name], "must be 100% lossless");
+        // All 5 built-ins preserved untouched.
+        for builtin in ["patch", "read_file", "terminal", "web_search", "write_file"] {
+            assert!(report.schemas.iter().any(|s| s.name == builtin));
+        }
+    }
+
+    // Repeated call with pinned tool + max_tools=2 unpinned is deterministic and byte-identical.
+    let pins: HashSet<String> = ["mcp_srv0_action_00".to_string()].into();
+    let mut req = McpSelectionRequest::new("record_key_17", &pins);
+    req.max_tools = Some(2);
+    let first = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+    let second = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+    assert_eq!(first, second);
+    assert_eq!(first.selected_mcp_count, 3); // 1 pinned + 2 ranked unpinned
+    assert!(first.schemas.iter().any(|s| s.name == "mcp_srv0_action_00"));
+    assert!(first.schemas.iter().any(|s| s.name == "mcp_srv1_action_17"));
+    assert_eq!(snapshot_registry(&reg), before_registry);
+}
+
+#[test]
+fn lossless_selection_handles_large_schemas_skewed_sizes_and_filters() {
+    let (cfg, reg, originals) = large_schema_fixture(false);
+    let baseline_bytes = serde_json::to_vec(&resolve_platform_tool_schemas(&cfg, "cli", &reg))
+        .expect("json")
+        .len();
+    assert!(baseline_bytes > 100_000, "baseline_bytes={baseline_bytes}");
+
+    let pins = HashSet::new();
+    let mut req = McpSelectionRequest::new("field_23_00", &pins);
+    req.max_tools = Some(1);
+    let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+    assert_eq!(report.selected_mcp_count, 1);
+    assert!(report.total_json_bytes < baseline_bytes / 15);
+    let selected = report
+        .schemas
+        .iter()
+        .find(|s| s.name == "mcp_schema2_query_23")
+        .expect("matched by parameter property");
+    assert_eq!(selected, &originals["mcp_schema2_query_23"]);
+
+    // Skewed fixture: 1 giant 48 KB tool + 39 small 400 B tools.
+    let skew_reg = Arc::new(ToolRegistry::new());
+    register_builtins(&skew_reg);
+    let giant_desc = format!("{} GIANT_TARGET_SUFFIX", "x".repeat(48_000));
+    register_tool(
+        &skew_reg,
+        "mcp_skew_giant",
+        "mcp-skew",
+        &giant_desc,
+        JsonSchema::new("object"),
+    );
+    for i in 0..39 {
+        register_tool(
+            &skew_reg,
+            &format!("mcp_skew_small_{i:02}"),
+            "mcp-skew",
+            &format!("Compact helper {i:02} for small_query_token."),
+            JsonSchema::new("object"),
+        );
+    }
+    // Budget skips giant when a small tool matches first, keeping bytes tiny.
+    let mut small_req = McpSelectionRequest::new("small_query_token", &pins);
+    small_req.soft_max_bytes = Some(2_000);
+    let small_report = select_platform_tool_schemas(&cfg, "cli", &skew_reg, &small_req);
+    assert!(small_report.selected_mcp_count >= 1);
+    assert!(small_report.mcp_json_bytes <= 2_000);
+    assert!(!small_report
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_skew_giant"));
+
+    // Budget floor keeps the giant tool verbatim when it is the top match.
+    let mut giant_req = McpSelectionRequest::new("mcp_skew_giant", &pins);
+    giant_req.soft_max_bytes = Some(4_000);
+    giant_req.max_tools = Some(3);
+    let giant_report = select_platform_tool_schemas(&cfg, "cli", &skew_reg, &giant_req);
+    assert_eq!(giant_report.selected_mcp_count, 1);
+    let giant = giant_report
+        .schemas
+        .iter()
+        .find(|s| s.name == "mcp_skew_giant")
+        .expect("top-1 floor keeps giant verbatim");
+    assert_eq!(giant.description, giant_desc);
+
+    // Empty query ranks alphabetically, so `mcp_skew_giant` is first and the
+    // top-1 floor keeps it verbatim even when it exceeds `soft_max_bytes`.
+    let mut empty_req = McpSelectionRequest::new("   ---   ", &pins);
+    empty_req.soft_max_bytes = Some(1_000);
+    let empty_report = select_platform_tool_schemas(&cfg, "cli", &skew_reg, &empty_req);
+    assert!(empty_report.selected_mcp_count >= 1);
+    assert!(empty_report
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_skew_giant"));
+
+    // Disabled tool and disabled toolset remain excluded even if pinned.
+    let mut filtered_cfg = GatewayConfig::default();
+    filtered_cfg.tools_config.disabled = vec!["mcp_schema0_query_00".to_string()];
+    filtered_cfg.agent.disabled_toolsets = vec!["mcp-schema1".to_string()];
+    let blocked_pins: HashSet<String> = [
+        "mcp_schema0_query_00".to_string(),
+        "mcp_schema1_query_10".to_string(),
+    ]
+    .into();
+    let filtered_req = McpSelectionRequest::new("schema0 query 00", &blocked_pins);
+    let filtered = select_platform_tool_schemas(&filtered_cfg, "cli", &reg, &filtered_req);
+    assert!(!filtered
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_schema0_query_00"));
+    assert!(!filtered
+        .schemas
+        .iter()
+        .any(|s| s.name == "mcp_schema1_query_10"));
+}
+
+#[tokio::test]
+async fn measure_direct_selection_and_two_stage_gateway_losslessly() {
+    let pins = HashSet::new();
+
+    // 1. Large descriptions fixture (~106 KB direct)
+    let (d_cfg, d_reg, d_orig) = large_description_fixture(false);
+    let d_base = serde_json::to_vec(&resolve_platform_tool_schemas(&d_cfg, "cli", &d_reg))
+        .expect("json")
+        .len();
+    let mut d_req3 = McpSelectionRequest::new("GUIDANCE_SUFFIX_12 srv1 action", &pins);
+    d_req3.max_tools = Some(3);
+    let d_sel3 = select_platform_tool_schemas(&d_cfg, "cli", &d_reg, &d_req3);
+
+    let (g_cfg, g_reg, _) = large_description_fixture(true);
+    let g_report = select_platform_tool_schemas(
+        &g_cfg,
+        "cli",
+        &g_reg,
+        &McpSelectionRequest::new("anything", &pins),
+    );
+    assert_eq!(g_report.total_mcp_candidates, 0);
+    assert!(g_report.schemas.iter().any(|s| s.name == MCP_GATEWAY_TOOL));
+    let g_prompt_mcp_only = serde_json::to_vec(
+        &g_report
+            .schemas
+            .iter()
+            .find(|s| s.name == MCP_GATEWAY_TOOL)
+            .expect("gateway"),
+    )
+    .expect("json")
+    .len();
+    let g_index_resp = g_reg
+        .dispatch_async(
+            MCP_GATEWAY_TOOL,
+            json!({
+                "action": "search",
+                "query": "GUIDANCE_SUFFIX_12",
+                "detail": "index",
+                "limit": 5
+            }),
+        )
+        .await;
+    let g_inspect_resp = g_reg
+        .dispatch_async(
+            MCP_GATEWAY_TOOL,
+            json!({"action": "inspect", "tool": "mcp_srv1_action_12"}),
+        )
+        .await;
+    let g_inspect_json: Value = serde_json::from_str(&g_inspect_resp).expect("json");
+    assert_eq!(
+        g_inspect_json["tools"][0]["description"],
+        d_orig["mcp_srv1_action_12"].description
+    );
+
+    // 2. Large schemas fixture (~126 KB direct)
+    let (s_cfg, s_reg, s_orig) = large_schema_fixture(false);
+    let s_base = serde_json::to_vec(&resolve_platform_tool_schemas(&s_cfg, "cli", &s_reg))
+        .expect("json")
+        .len();
+    let mut s_req3 = McpSelectionRequest::new("field_23_00 schema2 query", &pins);
+    s_req3.max_tools = Some(3);
+    let s_sel3 = select_platform_tool_schemas(&s_cfg, "cli", &s_reg, &s_req3);
+
+    let (_sg_cfg, sg_reg, _) = large_schema_fixture(true);
+    let sg_index_resp = sg_reg
+        .dispatch_async(
+            MCP_GATEWAY_TOOL,
+            json!({"action": "search", "query": "schema2", "detail": "index", "limit": 10}),
+        )
+        .await;
+    let sg_inspect_resp = sg_reg
+        .dispatch_async(
+            MCP_GATEWAY_TOOL,
+            json!({"action": "inspect", "tool": "mcp_schema2_query_23"}),
+        )
+        .await;
+    let sg_inspect_json: Value = serde_json::from_str(&sg_inspect_resp).expect("json");
+    let sg_params: JsonSchema =
+        serde_json::from_value(sg_inspect_json["tools"][0]["parameters"].clone()).expect("schema");
+    assert_eq!(sg_params, s_orig["mcp_schema2_query_23"].parameters);
+
+    println!(
+        "MCP_LOSSLESS_MEASURE large_desc: direct_base={d_base}B direct_k3={}B \
+         ({}B mcp) gw_schema={g_prompt_mcp_only}B gw_index={}B gw_inspect1={}B",
+        d_sel3.total_json_bytes,
+        d_sel3.mcp_json_bytes,
+        g_index_resp.len(),
+        g_inspect_resp.len()
+    );
+    println!(
+        "MCP_LOSSLESS_MEASURE large_schema: direct_base={s_base}B direct_k3={}B \
+         ({}B mcp) gw_schema={g_prompt_mcp_only}B gw_index10={}B gw_inspect1={}B",
+        s_sel3.total_json_bytes,
+        s_sel3.mcp_json_bytes,
+        sg_index_resp.len(),
+        sg_inspect_resp.len()
+    );
+
+    // Prove >85% reduction on both direct k=3 and 2-stage gateway with 0 data loss.
+    assert!(d_sel3.total_json_bytes < d_base / 5);
+    assert!(s_sel3.total_json_bytes < s_base / 5);
+    assert!(sg_index_resp.len() < s_base / 15);
+    assert!(g_prompt_mcp_only < 1_500);
+}

@@ -397,4 +397,214 @@ async fn stringified_arguments_and_scoped_handler_schema_work() {
     let scoped = scoped_mcp_gateway_handler(&registry, Arc::new(|_: &ToolRegistry| HashSet::new()))
         .expect("scoped handler");
     assert_eq!(scoped.schema().name, MCP_GATEWAY_TOOL);
+    assert!(scoped_mcp_gateway_handler(
+        &ToolRegistry::new(),
+        Arc::new(|_: &ToolRegistry| HashSet::new())
+    )
+    .is_none());
+}
+
+fn register_with_schema(
+    registry: &ToolRegistry,
+    name: &str,
+    toolset: &str,
+    description: &str,
+    parameters: JsonSchema,
+) {
+    let schema = tool_schema(name, description, parameters);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    registry.register(
+        name,
+        toolset,
+        schema.clone(),
+        Arc::new(EchoTool { schema, calls }),
+        Arc::new(|| true),
+        Vec::new(),
+        true,
+        description,
+        "x",
+        None,
+    );
+}
+
+#[tokio::test]
+async fn search_full_preserves_long_guidance_suffix_and_matches_param_names() {
+    let registry = ToolRegistry::new();
+    let long_desc = format!(
+        "{} — café 日本語 — GUIDANCE_SUFFIX_CRITICAL: always pass dry_run=true first.",
+        "Detailed usage note. ".repeat(260)
+    );
+    assert!(long_desc.len() > 5_000);
+    let params: JsonSchema = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "ledger_account_code": {"type": "string"},
+            "dry_run": {"type": "boolean"}
+        },
+        "required": ["ledger_account_code"]
+    }))
+    .expect("schema");
+    register_with_schema(
+        &registry,
+        "mcp_books_post_journal",
+        "mcp-books",
+        &long_desc,
+        params.clone(),
+    );
+    register_mcp_gateway(
+        &registry,
+        &["books".to_string()],
+        Arc::new(|_: &ToolRegistry| ["mcp_books_post_journal".to_string()].into()),
+    );
+
+    // Parameter name search finds the tool even though the name/description omit it.
+    let by_param = gateway(
+        &registry,
+        json!({"action": "search", "query": "ledger_account_code", "detail": "full"}),
+    )
+    .await;
+    assert_eq!(by_param["detail"], "full");
+    assert_eq!(by_param["total"], 1);
+    assert_eq!(by_param["tools"][0]["description"], long_desc);
+    let returned_params: JsonSchema =
+        serde_json::from_value(by_param["tools"][0]["parameters"].clone()).expect("schema");
+    assert_eq!(returned_params, params);
+
+    // Trailing guidance suffix search also matches and returns full verbatim text.
+    let by_suffix = gateway(
+        &registry,
+        json!({"action": "search", "query": "GUIDANCE_SUFFIX_CRITICAL"}),
+    )
+    .await;
+    assert_eq!(by_suffix["total"], 1);
+    assert_eq!(by_suffix["tools"][0]["description"], long_desc);
+}
+
+#[tokio::test]
+async fn search_index_returns_compact_utf8_cards_and_inspect_loads_lossless_schemas() {
+    let registry = ToolRegistry::new();
+    let long_desc = format!(
+        "{}日本語テスト — GUIDANCE_SUFFIX_END",
+        "é".repeat(INDEX_SUMMARY_CHARS - 2)
+    );
+    let short_desc = "Short lookup.";
+    let params: JsonSchema = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "filter_expr": {"type": "string", "description": "Filter syntax"},
+            "page_size": {"type": "integer"}
+        },
+        "required": ["filter_expr"]
+    }))
+    .expect("schema");
+    register_with_schema(
+        &registry,
+        "mcp_ledger_query",
+        "mcp-ledger",
+        &long_desc,
+        params.clone(),
+    );
+    register_with_schema(
+        &registry,
+        "mcp_ledger_ping",
+        "mcp-ledger",
+        short_desc,
+        JsonSchema::new("object"),
+    );
+    register(&registry, "terminal", "terminal", "Built-in shell");
+    register_mcp_gateway(
+        &registry,
+        &["ledger".to_string()],
+        Arc::new(|_: &ToolRegistry| {
+            [
+                "mcp_ledger_query".to_string(),
+                "mcp_ledger_ping".to_string(),
+            ]
+            .into()
+        }),
+    );
+
+    let indexed = gateway(&registry, json!({"action": "search", "detail": "index"})).await;
+    assert_eq!(indexed["detail"], "index");
+    assert_eq!(indexed["total"], 2);
+    let cards = indexed["tools"].as_array().expect("cards array");
+    let ping = &cards[0];
+    assert_eq!(ping["name"], "mcp_ledger_ping");
+    assert_eq!(ping["truncated"], false);
+    assert!(ping.get("parameters").is_none());
+
+    let query_card = &cards[1];
+    assert_eq!(query_card["name"], "mcp_ledger_query");
+    assert_eq!(query_card["truncated"], true);
+    assert_eq!(
+        query_card["summary"]
+            .as_str()
+            .expect("summary")
+            .chars()
+            .count(),
+        INDEX_SUMMARY_CHARS
+    );
+    assert_eq!(query_card["description_bytes"], long_desc.len());
+    assert!(query_card["schema_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(
+        query_card["parameter_names"],
+        json!(["filter_expr", "page_size"])
+    );
+    assert_eq!(query_card["required"], json!(["filter_expr"]));
+    assert!(query_card.get("parameters").is_none());
+
+    // Inspect returns verbatim descriptions and schemas for in-scope tools and hides others.
+    let inspected = gateway(
+        &registry,
+        json!({
+            "action": "inspect",
+            "tool": "mcp_ledger_query",
+            "tools": ["mcp_ledger_query", "terminal", "mcp_unknown"]
+        }),
+    )
+    .await;
+    let tools = inspected["tools"].as_array().expect("inspected tools");
+    assert_eq!(
+        tools.len(),
+        1,
+        "duplicates collapsed and out-of-scope omitted"
+    );
+    assert_eq!(tools[0]["name"], "mcp_ledger_query");
+    assert_eq!(tools[0]["description"], long_desc);
+    let returned_params: JsonSchema =
+        serde_json::from_value(tools[0]["parameters"].clone()).expect("schema");
+    assert_eq!(returned_params, params);
+    assert_eq!(inspected["missing"], json!(["terminal", "mcp_unknown"]));
+}
+
+#[tokio::test]
+async fn search_detail_and_inspect_validate_inputs() {
+    let registry = gateway_registry();
+    let null_tool_ok = gateway(
+        &registry,
+        json!({"action": "inspect", "tool": null, "tools": ["mcp_docs_search"]}),
+    )
+    .await;
+    assert_eq!(null_tool_ok["tools"][0]["name"], "mcp_docs_search");
+    let null_list_ok = gateway(
+        &registry,
+        json!({"action": "inspect", "tool": "mcp_docs_search", "tools": null}),
+    )
+    .await;
+    assert_eq!(null_list_ok["tools"][0]["name"], "mcp_docs_search");
+
+    let too_many: Vec<String> = (0..=MAX_INSPECT).map(|i| format!("mcp_t_{i}")).collect();
+    for bad in [
+        json!({"action": "search", "detail": "brief"}),
+        json!({"action": "search", "detail": 42}),
+        json!({"action": "inspect"}),
+        json!({"action": "inspect", "tool": null, "tools": null}),
+        json!({"action": "inspect", "tool": "   "}),
+        json!({"action": "inspect", "tools": "not-an-array"}),
+        json!({"action": "inspect", "tools": [""]}),
+        json!({"action": "inspect", "tools": too_many}),
+    ] {
+        let out = gateway(&registry, bad.clone()).await;
+        assert!(out["error"].is_string(), "{bad}: {out}");
+    }
 }
