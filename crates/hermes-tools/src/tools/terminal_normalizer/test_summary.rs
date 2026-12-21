@@ -45,6 +45,16 @@ const WRAPPER_VALUE_OPTS: &[(&str, &[&str])] = &[
     ("npm", &["--prefix", "-w", "--workspace", "--userconfig"]),
     ("pnpm", &["-C", "--dir", "-F", "--filter"]),
     ("yarn", &["--cwd"]),
+    (
+        "node",
+        &[
+            "-r",
+            "--require",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+        ],
+    ),
 ];
 const CARGO_VALUE_OPTS: &[&str] = &["--manifest-path", "-C", "--config", "--color", "-Z"];
 const PYTHON_VALUE_OPTS: &[&str] = &["-W", "-X", "--check-hash-based-pycs"];
@@ -278,7 +288,7 @@ fn classify_command_head(exe: &str, args: &[String]) -> u8 {
     match exe {
         "cargo" => classify_cargo(args),
         "go" => u8::from(args.first().map(String::as_str) == Some("test")) * RUNNER_GO,
-        "node" => u8::from(classify_js_target(args)) * RUNNER_JS,
+        "node" => u8::from(classify_js_target(skip_flags(exe, args))) * RUNNER_JS,
         _ => 0,
     }
 }
@@ -382,18 +392,33 @@ fn segment_reports_failure(seg: &str, runners: u8) -> bool {
 
 fn cargo_line_failed(trimmed: &str) -> bool {
     trimmed.starts_with("test result: FAILED.")
-        || (trimmed.starts_with("Summary [") && nextest_failures(trimmed) > 0)
+        || nextest_counts(trimmed).is_some_and(|(_, failed, _)| failed > 0)
 }
 
-fn nextest_failures(line: &str) -> u64 {
-    let counts = line.split_once(" run: ").map_or(line, |(_, counts)| counts);
+fn nextest_counts(line: &str) -> Option<(u64, u64, u64)> {
+    let (_, run) = line.strip_prefix("Summary [")?.split_once("] ")?;
+    let (runs, rest) = run.trim_start().split_once(' ')?;
+    // A fail-fast summary reports completed/total instead of a single count.
+    if let Some((completed, total)) = runs.split_once('/') {
+        parse_ascii_u64(completed)?;
+        parse_ascii_u64(total)?;
+    } else {
+        parse_ascii_u64(runs)?;
+    }
+    let counts = rest
+        .strip_prefix("tests run: ")
+        .or_else(|| rest.strip_prefix("test run: "))?;
     let extra = counts.split(',').filter_map(|item| {
         let (count, status) = item.trim().split_once(' ')?;
         matches!(status, "timed out" | "exec failed")
             .then(|| parse_ascii_u64(count))
             .flatten()
     });
-    extra.fold(count_before_keyword(line, "failed"), u64::saturating_add)
+    Some((
+        count_before_keyword(counts, "passed"),
+        extra.fold(count_before_keyword(counts, "failed"), u64::saturating_add),
+        count_before_keyword(counts, "skipped"),
+    ))
 }
 
 fn pytest_line_failed(trimmed: &str) -> bool {

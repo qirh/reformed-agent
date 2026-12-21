@@ -102,15 +102,23 @@ fn maybe_prepend_diagnostic_header(rendered: &mut Vec<String>, text: &str, was_c
     if !was_compacted {
         return;
     }
+    let index = usize::from(
+        rendered
+            .first()
+            .is_some_and(|line| line == HIDDEN_TEST_FAILURE_BANNER),
+    );
+    // A second pass sees only the surviving lines. Keep the original totals.
+    if rendered.get(index).is_some_and(|line| {
+        line.ends_with(']')
+            && ["[tests: ", "[diff: ", "[build: "].iter().any(|prefix| {
+                line.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+    }) {
+        return;
+    }
     if let Some(header) = summarize_diagnostic_header(text) {
-        let index = usize::from(
-            rendered
-                .first()
-                .is_some_and(|line| line == HIDDEN_TEST_FAILURE_BANNER),
-        );
-        if rendered.get(index) != Some(&header) {
-            rendered.insert(index, header);
-        }
+        rendered.insert(index, header);
     }
 }
 

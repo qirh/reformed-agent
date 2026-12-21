@@ -122,6 +122,39 @@ fn detects_hidden_failures_across_cargo_pytest_and_js_runners() {
 }
 
 #[test]
+fn nextest_requires_a_test_run_before_counting_failures() {
+    for line in [
+        "Summary [requests] 2 succeeded, 1 timed out",
+        "Summary [requests] 1 failed",
+        "Summary [0.1s] no tests run: 1 exec failed",
+        "Summary [0.1s] 3 requests run: 1 failed",
+        "Summary [0.1s] 1/no tests run: 1 failed",
+        "Summary [0.1s] no/2 tests run: 1 failed",
+        "Summary [0.1s] 1/2/3 tests run: 1 failed",
+    ] {
+        assert!(
+            !detect_hidden_test_failure("cargo test -- --nocapture", 0, line),
+            "{line}"
+        );
+        assert_eq!(summarize_diagnostic_header(line), None, "{line}");
+    }
+}
+
+#[test]
+fn nextest_fail_fast_reports_a_partial_run() {
+    let line = "Summary [   0.013s] 1/2 tests run: 0 passed, 1 failed, 0 skipped";
+    assert!(detect_hidden_test_failure(
+        "cargo nextest run | tee log",
+        0,
+        line
+    ));
+    assert_eq!(
+        summarize_diagnostic_header(line).as_deref(),
+        Some("[tests: 0 passed, 1 failed]")
+    );
+}
+
+#[test]
 fn nextest_non_pass_counts_agree_with_the_warning() {
     let command = "cargo nextest run | tee log";
     for status in ["timed out", "exec failed"] {
@@ -222,6 +255,33 @@ fn handles_shell_wrappers_quotes_paths_and_redirections() {
             "wrapper/path command should detect hidden failure: `{cmd}`"
         );
     }
+}
+
+#[test]
+fn node_preload_values_are_not_the_test_script() {
+    for flag in [
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+    ] {
+        let command = format!("node {flag} ./setup.js node_modules/.bin/jest");
+        assert!(
+            detect_hidden_test_failure(&command, 0, "Tests: 1 failed"),
+            "{command}"
+        );
+        let other = format!("node {flag} jest ./app.js");
+        assert!(
+            !detect_hidden_test_failure(&other, 0, "Tests: 1 failed"),
+            "{other}"
+        );
+    }
+    assert!(detect_hidden_test_failure(
+        "node --no-warnings --require=./init.js --import a --loader b ./node_modules/vitest/vitest.mjs",
+        0,
+        "Tests: 1 failed",
+    ));
 }
 
 #[test]

@@ -378,6 +378,35 @@ fn normalize_with_command_prepends_banner_on_exit0_hidden_test_failures() {
 }
 
 #[test]
+fn recompaction_keeps_the_original_total_after_summary_lines_are_omitted() {
+    let raw = (0..100)
+        .map(|i| format!("test result: FAILED. 0 passed; 1 failed; finished in {i}.00s\n"))
+        .collect::<String>();
+    for command in ["cargo test", "cat log"] {
+        let once = normalize_terminal_stream_with_command(command, 0, &raw, false);
+        assert!(once.matches("test result:").count() < 100);
+        let twice = normalize_terminal_stream_with_command(command, 0, &once, false);
+        assert!(twice.contains("[tests: 0 passed, 100 failed]"));
+        assert_eq!(twice.matches("[tests:").count(), 1);
+    }
+}
+
+#[test]
+fn only_a_leading_diagnostic_badge_prevents_a_new_summary() {
+    let text = "test result: ok. 1 passed; 0 failed";
+    for first in ["[tests: starting]", "[tests: 1", "[output]"] {
+        let mut rendered = vec![first.to_string()];
+        maybe_prepend_diagnostic_header(&mut rendered, text, true);
+        assert_eq!(rendered[0], "[tests: 1 passed, 0 failed]");
+    }
+    for badge in ["[diff: 2F +4/-2]", "[build: 1E 0W | first: error: typo]"] {
+        let mut rendered = vec![badge.to_string()];
+        maybe_prepend_diagnostic_header(&mut rendered, text, true);
+        assert_eq!(rendered, [badge]);
+    }
+}
+
+#[test]
 fn repeated_compaction_keeps_one_warning_above_the_badge() {
     let mut stream = (0..100).map(|i| format!("{i:0100}\n")).collect::<String>();
     stream.push_str("test result: FAILED. 0 passed; 1 failed\n");

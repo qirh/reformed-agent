@@ -214,14 +214,8 @@ impl TestTracker {
             );
             return true;
         }
-        if trimmed.starts_with("Summary [")
-            && (trimmed.contains("tests run:") || trimmed.contains("test run:"))
-        {
-            self.record(
-                count_before_keyword(trimmed, "passed"),
-                super::nextest_failures(trimmed),
-                count_before_keyword(trimmed, "skipped"),
-            );
+        if let Some((passed, failed, skipped)) = super::nextest_counts(trimmed) {
+            self.record(passed, failed, skipped);
             return true;
         }
         let Some((passed, failed, skipped)) = pytest_counts(trimmed) else {
