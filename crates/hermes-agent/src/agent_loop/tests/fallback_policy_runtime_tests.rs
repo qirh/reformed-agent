@@ -395,3 +395,39 @@ async fn interrupts_abort_fallback_candidates_and_tool_strip_retry() {
     assert!(matches!(err, AgentError::Interrupted { .. }), "{err}");
     assert_eq!(strip_prov.models(), vec!["primary-model"]);
 }
+
+#[tokio::test]
+async fn provider_interruptions_stop_both_primary_and_fallback_dispatch() {
+    for interrupt_primary in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = AgentConfig {
+            model: "openai:gpt-5.4".into(),
+            provider: Some("openai".into()),
+            hermes_home: Some(home.path().to_string_lossy().into_owned()),
+            isolated: true,
+            code_index_enabled: false,
+            ..AgentConfig::default()
+        };
+        cfg.retry.max_retries = 0;
+        cfg.retry.fallback_models = vec!["openai:gpt-5.4-mini".into()];
+        let mut outcomes = Vec::new();
+        let mut expected = vec!["gpt-5.4"];
+        if !interrupt_primary {
+            outcomes.push(Err(AgentError::LlmApi("503 primary".into())));
+            expected.push("gpt-5.4-mini");
+        }
+        outcomes.push(Err(AgentError::Interrupted {
+            message: Some("caller cancelled".into()),
+        }));
+        let provider = Arc::new(ScriptedProvider::new(outcomes));
+        let agent = AgentLoop::new(cfg, Arc::new(ToolRegistry::new()), provider.clone());
+        let err = agent
+            .call_llm_with_retry_inner(&text_ctx(), &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Interrupted { message: Some(m) } if m == "caller cancelled")
+        );
+        assert_eq!(provider.models(), expected);
+    }
+}
