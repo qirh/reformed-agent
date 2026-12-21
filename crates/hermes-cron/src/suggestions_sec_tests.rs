@@ -36,6 +36,10 @@ fn load_accepts_stores_well_under_and_at_the_limit() {
     }
 }
 
+/// Tightens the permissions of one path.
+#[cfg(unix)]
+type Secure = fn(&std::path::Path) -> std::io::Result<()>;
+
 #[cfg(unix)]
 #[test]
 fn secure_dir_and_secure_file_make_paths_owner_only() {
@@ -45,12 +49,7 @@ fn secure_dir_and_secure_file_make_paths_owner_only() {
     std::fs::create_dir(&folder).expect("mkdir");
     let file = dir.path().join("file.json");
     std::fs::write(&file, "{}").expect("write");
-    let cases: [(
-        &std::path::Path,
-        u32,
-        u32,
-        fn(&std::path::Path) -> std::io::Result<()>,
-    ); 2] = [
+    let cases: [(&std::path::Path, u32, u32, Secure); 2] = [
         (&folder, 0o755, 0o700, io::secure_dir),
         (&file, 0o644, 0o600, io::secure_file),
     ];
