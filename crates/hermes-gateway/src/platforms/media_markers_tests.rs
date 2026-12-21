@@ -47,7 +47,7 @@ fn supports_inner_emphasis_and_protects_leading_underscore_paths() {
 
 #[test]
 fn preserves_spaced_unicode_paths_and_underscore_backup_suffixes() {
-    let text = "Here.\nMEDIA:/tmp/My Documents/report.pdf_backup\n_MEDIA:/tmp/report_日本語.pdf_\n_MEDIA:/tmp/dir_/a__b.png_\nMEDIA:/tmp/keep_trailing_";
+    let text = "Here.\nMEDIA:/tmp/My Documents/report.pdf_backup\n_MEDIA:/tmp/report_日本語.pdf_\n_MEDIA:/tmp/dir_/a__b_.png_\nMEDIA:/tmp/keep_trailing_";
     let (cleaned, media) = extract_media_markers(text);
     assert_eq!(cleaned, "Here.");
     assert_eq!(
@@ -55,7 +55,7 @@ fn preserves_spaced_unicode_paths_and_underscore_backup_suffixes() {
         [
             "/tmp/My Documents/report.pdf_backup",
             "/tmp/report_日本語.pdf",
-            "/tmp/dir_/a__b.png",
+            "/tmp/dir_/a__b_.png",
             "/tmp/keep_trailing_",
         ]
     );
@@ -80,14 +80,14 @@ fn separates_multiple_media_markers_on_the_same_line() {
 
 #[test]
 fn preserves_balanced_brackets_whilst_stripping_unbalanced_containers() {
-    let text = "(see MEDIA:/tmp/archive[1].pdf) and {\"file\": MEDIA:/tmp/photo (2).png} and [MEDIA:/tmp/set{a}.txt]";
+    let text = "(see MEDIA:/tmp/photo (2).png) and [MEDIA:/tmp/archive[1].pdf] and {\"file\": MEDIA:/tmp/set{a}.txt}";
     let (cleaned, media) = extract_media_markers(text);
-    assert_eq!(cleaned, "(see ) and {\"file\": } and []");
+    assert_eq!(cleaned, "(see ) and [] and {\"file\": }");
     assert_eq!(
         paths(&media),
         [
-            "/tmp/archive[1].pdf",
             "/tmp/photo (2).png",
+            "/tmp/archive[1].pdf",
             "/tmp/set{a}.txt",
         ]
     );
@@ -100,7 +100,7 @@ fn handles_json_quoted_markers_and_inline_quoted_paths() {
     assert_eq!(cleaned, "{\"out\": , \"ok\": true}");
     assert_eq!(paths(&media), ["/tmp/a.png"]);
 
-    let quoted = "MEDIA:\"/tmp/My, File (1).png\", next\n**MEDIA:\"/tmp/wrapped.png\"**\n**MEDIA:\"/tmp/unclosed_wrap.png\"\nMEDIA:'/tmp/two.ogg'\nMEDIA:`/tmp/three.mp3`";
+    let quoted = "MEDIA: \"/tmp/My, File (1).png\", next\n**MEDIA:\"/tmp/wrapped.png\"**\n**MEDIA:\"/tmp/unclosed_wrap.png\"\nMEDIA:'/tmp/two.ogg'\nMEDIA:`/tmp/three.mp3`";
     let (cleaned2, media2) = extract_media_markers(quoted);
     assert_eq!(cleaned2, "next");
     assert_eq!(

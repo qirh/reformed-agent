@@ -34,14 +34,6 @@ fn is_quote_byte(b: u8) -> bool {
     matches!(b, b'`' | b'"' | b'\'')
 }
 
-fn skip_hspace(s: &str, mut pos: usize) -> usize {
-    let bytes = s.as_bytes();
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-        pos += 1;
-    }
-    pos
-}
-
 fn find_line_end(s: &str, start: usize) -> usize {
     s[start..]
         .find(['\r', '\n'])
@@ -49,12 +41,13 @@ fn find_line_end(s: &str, start: usize) -> usize {
 }
 
 fn leading_wrapper_start(s: &str, floor: usize, media_pos: usize) -> usize {
-    let bytes = s.as_bytes();
-    let min_pos = media_pos.saturating_sub(MAX_WRAPPER_LEN).max(floor);
-    let mut start = media_pos;
-    while start > min_pos && is_wrapper_byte(bytes[start - 1]) {
-        start -= 1;
-    }
+    let wrap_len = s[floor..media_pos]
+        .bytes()
+        .rev()
+        .take(MAX_WRAPPER_LEN)
+        .take_while(|&b| is_wrapper_byte(b))
+        .count();
+    let start = media_pos - wrap_len;
     if s[floor..start]
         .chars()
         .next_back()
@@ -76,21 +69,23 @@ fn is_underscore_close_boundary(tail: &str) -> bool {
 }
 
 fn find_closing_wrapper(slice: &str, closing: &str) -> Option<usize> {
-    if closing.is_empty() {
+    let target = closing.as_bytes();
+    if target.is_empty() {
         return None;
     }
-    let requires_boundary = closing.bytes().all(|b| b == b'_');
-    let mut search_from = 0;
-    while let Some(rel) = slice[search_from..].find(closing) {
-        let pos = search_from + rel;
-        let after = pos + closing.len();
-        let at_boundary = !requires_boundary || is_underscore_close_boundary(&slice[after..]);
-        if pos > 0 && at_boundary {
-            return Some(pos);
-        }
-        search_from = pos + 1;
-    }
-    None
+    let requires_boundary = target.iter().all(|&b| b == b'_');
+    slice
+        .as_bytes()
+        .get(1..)?
+        .windows(target.len())
+        .enumerate()
+        .find_map(|(idx, window)| {
+            let pos = idx + 1;
+            let after = pos + target.len();
+            (window == target
+                && (!requires_boundary || is_underscore_close_boundary(&slice[after..])))
+            .then_some(pos)
+        })
 }
 
 fn find_unbalanced_closer(slice: &str) -> Option<usize> {
@@ -215,34 +210,17 @@ fn trim_unquoted_path(
     span_end: usize,
     explicit_consumed: Option<usize>,
 ) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let trimmed_end = payload_start
-        + s[payload_start..span_end]
-            .trim_end_matches([' ', '\t'])
-            .len();
-    let mut path_start = payload_start;
-    let mut path_end = trimmed_end;
-    let consumed_end = explicit_consumed.unwrap_or(trimmed_end);
-
-    while path_end > path_start {
-        let last = bytes[path_end - 1];
-        let trim_underscore = last == b'_' && leading.contains('_');
-        if matches!(last, b',' | b'.' | b'`' | b'"' | b'\'' | b'*') || trim_underscore {
-            path_end -= 1;
-        } else {
-            break;
-        }
-    }
-    while path_start < path_end && is_quote_byte(bytes[path_start]) {
-        path_start += 1;
-    }
-
-    let path = s[path_start..path_end].trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some((path, consumed_end))
-    }
+    let without_ws = s[payload_start..span_end].trim_end_matches([' ', '\t']);
+    let consumed_end = explicit_consumed.unwrap_or(payload_start + without_ws.len());
+    let trim_underscores = leading.contains('_');
+    let path = without_ws
+        .trim_end_matches(|c| {
+            matches!(c, ',' | '.' | '`' | '"' | '\'' | '*') || (c == '_' && trim_underscores)
+        })
+        .trim_start_matches(['`', '"', '\''])
+        .trim()
+        .to_string();
+    (!path.is_empty()).then_some((path, consumed_end))
 }
 
 fn parse_marker_payload(
@@ -251,7 +229,7 @@ fn parse_marker_payload(
     payload_start: usize,
     line_end: usize,
 ) -> Option<(String, usize)> {
-    if payload_start >= line_end {
+    if payload_start == line_end {
         return None;
     }
     match parse_quoted_payload(s, leading, payload_start, line_end) {
@@ -287,7 +265,12 @@ pub(super) fn extract_media_markers(text: &str) -> (String, Vec<MediaMarkerRef>)
         let media_pos = cursor + rel_pos;
         let wrap_start = leading_wrapper_start(&without_voice, cursor, media_pos);
         let leading = &without_voice[wrap_start..media_pos];
-        let payload_start = skip_hspace(&without_voice, media_pos + MEDIA_PREFIX.len());
+        let after_prefix = media_pos.saturating_add(MEDIA_PREFIX.len());
+        let hspace = without_voice[after_prefix..]
+            .bytes()
+            .take_while(|&b| matches!(b, b' ' | b'\t'))
+            .count();
+        let payload_start = after_prefix + hspace;
         if media_pos >= line_end {
             line_end = find_line_end(&without_voice, payload_start);
         }
@@ -297,9 +280,8 @@ pub(super) fn extract_media_markers(text: &str) -> (String, Vec<MediaMarkerRef>)
         {
             cleaned.push_str(&without_voice[cursor..wrap_start]);
             media.push(MediaMarkerRef { path, as_voice });
-            cursor = consumed_end;
+            cursor = consumed_end.max(after_prefix);
         } else {
-            let after_prefix = media_pos + MEDIA_PREFIX.len();
             cleaned.push_str(&without_voice[cursor..after_prefix]);
             cursor = after_prefix;
         }
