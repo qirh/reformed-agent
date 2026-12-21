@@ -12,6 +12,27 @@ use super::{
     MEDIA_DELIVERY_TRUST_RECENT_DEFAULT_SECONDS,
 };
 
+#[test]
+fn environment_policy_keeps_profile_caches_and_recent_window() {
+    if crate::test_child::run_isolated_in_module(
+        module_path!(),
+        "environment_policy_keeps_profile_caches_and_recent_window",
+    ) {
+        return;
+    }
+    env::set_var(super::MEDIA_DELIVERY_TRUST_RECENT_ENV, "yes");
+    env::set_var(super::MEDIA_DELIVERY_TRUST_RECENT_SECONDS_ENV, "42.5");
+    env::remove_var(super::MEDIA_DELIVERY_ALLOW_DIRS_ENV);
+    let policy = MediaDeliveryPolicy::from_env();
+    assert_eq!(policy.recent_window, Duration::from_secs_f64(42.5));
+    for cache in ["image_cache", "browser_screenshots", "cache/documents"] {
+        assert!(policy
+            .allowed_roots
+            .contains(&policy.hermes_home.join(cache)));
+    }
+    assert!(!policy.allowed_roots.contains(&policy.hermes_home));
+}
+
 struct PolicyFixture {
     _tmp: tempfile::TempDir,
     home: PathBuf,
