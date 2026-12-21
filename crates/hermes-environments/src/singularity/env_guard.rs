@@ -97,9 +97,7 @@ pub(super) async fn read_bounded_stream<R: AsyncRead + Unpin>(
         }
         let remaining = max_bytes.saturating_sub(captured.len());
         let keep = read.min(remaining);
-        if keep > 0 {
-            captured.extend_from_slice(&scratch[..keep]);
-        }
+        captured.extend_from_slice(&scratch[..keep]);
     }
     Ok(captured)
 }

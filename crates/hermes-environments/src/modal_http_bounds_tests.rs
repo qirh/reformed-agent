@@ -104,6 +104,7 @@ async fn localhost_loopback_client_pins_dns_and_bypasses_proxy() {
 
     let calls = Arc::new(AtomicUsize::new(0));
     let pinned = loopback_client_builder()
+        .timeout(Duration::from_secs(5))
         .dns_resolver(Arc::new(CountingFailDns {
             calls: Arc::clone(&calls),
         }))
@@ -129,6 +130,7 @@ async fn localhost_loopback_client_pins_dns_and_bypasses_proxy() {
     let resp2 = modal_client
         .for_url(&url)
         .get(url)
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .expect("no-proxy localhost send");
@@ -149,6 +151,7 @@ async fn bind_loopback_client(path: &str) -> (TcpListener, String, ModalHttpClie
 
 #[tokio::test]
 async fn read_error_body_enforces_64kib_cap_and_lossy_utf8() {
+    assert_eq!(MAX_ERROR_BODY_BYTES, 65_536);
     let (listener, url, client) = bind_loopback_client("/err").await;
     let exact = "e".repeat(MAX_ERROR_BODY_BYTES);
     let exact_server = exact.clone();
@@ -193,6 +196,7 @@ async fn read_error_body_enforces_64kib_cap_and_lossy_utf8() {
 
 #[tokio::test]
 async fn parse_json_enforces_16mib_header_cap_streaming_cap_and_eof() {
+    assert_eq!(MAX_JSON_BODY_BYTES, 16_777_216);
     let (listener, url, client) = bind_loopback_client("/json").await;
     let over_head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

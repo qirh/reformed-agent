@@ -191,6 +191,14 @@ fn env_allowlist_handles_case_rules_and_filters_pairs() {
     assert_eq!(filtered[1].0, OsString::from("SINGULARITY_CACHEDIR"));
 }
 
+#[test]
+fn stream_and_output_byte_limits_match_the_backend_contract() {
+    assert_eq!(STREAM_CHUNK_BYTES, 8192);
+    assert_eq!(super::OUTPUT_TAIL_MARGIN_BYTES, 4096);
+    assert_eq!(super::MAX_DIAG_OUTPUT_BYTES, 65_536);
+    assert_eq!(super::MAX_READ_FILE_BYTES, 16_777_216);
+}
+
 #[tokio::test]
 async fn bounded_stream_caps_multi_chunk_reads_handles_none_and_errors() {
     let payload = vec![b'a'; STREAM_CHUNK_BYTES * 2 + 123];
