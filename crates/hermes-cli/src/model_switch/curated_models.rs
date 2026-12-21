@@ -1,3 +1,8 @@
+/// Default Gemini model selected by the interactive setup wizard.
+pub const GEMINI_SETUP_DEFAULT_MODEL: &str = "gemini:gemini-4-neon";
+/// Default Vertex AI model selected by the interactive setup wizard.
+pub const VERTEX_SETUP_DEFAULT_MODEL: &str = "vertex:google/gemini-helium";
+
 const CURATED_PROVIDER_MODELS: &[(&str, &[&str])] = &[
     (
         "openrouter",
