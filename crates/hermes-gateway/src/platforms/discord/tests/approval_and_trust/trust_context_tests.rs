@@ -263,6 +263,15 @@ fn context_trust_policy_reflects_live_pairing_revocation() {
 }
 
 #[test]
+fn history_distinguishes_empty_and_populated_attachments() {
+    for (attachments, expected) in [(json!([]), false), (json!([{"id": "photo"}]), true)] {
+        let data = json!({"id": "m1", "author": {"id": "u1"}, "attachments": attachments});
+        let message = DiscordHistoryMessage::from_discord_json(&data, None, None).unwrap();
+        assert_eq!(message.has_attachments, expected);
+    }
+}
+
+#[test]
 fn thread_history_marks_non_allowlisted_entries_in_primary_and_reply_windows() {
     let mut auth = policy_with_users(&["op-1"]);
     auth.allowed_role_ids.insert("role-ops".into());
