@@ -10,12 +10,13 @@ You do not need to migrate it to use the new command.
 
 ## Install the CLI
 
-Choose one method. Start in an empty working folder. Stop if any step fails.
-The first 2 examples check
-the downloaded installer, install the CLI without starting setup and put it on
-the current shell’s path. For later shells, use the installed folder shown by
-the installer. See [Install](./README.md#install) for package managers, manual
-downloads, signature checks and desktop installers.
+The commands below check the installer’s SHA-256 checksum before running it.
+[Verify a release archive](./README.md#verify-downloads) before unpacking it.
+
+Choose one method. Start in an empty working folder and stop if any step fails.
+The first 2 examples skip setup and put the CLI on the current shell’s path.
+For later shells, use the installed folder shown by the installer.
+See [Install](./README.md#install) for package managers and desktop installers.
 
 ### Linux or macOS
 
