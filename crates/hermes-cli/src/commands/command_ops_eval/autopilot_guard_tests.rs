@@ -102,16 +102,15 @@ async fn contextlattice_preflight_blocks_redirects_and_rejected_urls() {
     );
     let redir = raw_http_header_response("302 Found", &headers, redir_body);
     let (base, task) = spawn_raw_http_responses(vec![redir.clone(), redir]).await;
-    assert_preflight_warnings(
-        &base,
-        "health_request_failed: HTTP status 302",
-        "search_request_failed: HTTP status 302",
-    )
-    .await;
+    tokio::select! {
+        () = assert_preflight_warnings(
+            &base,
+            "health_request_failed: HTTP status 302",
+            "search_request_failed: HTTP status 302",
+        ) => {}
+        _ = target.accept() => panic!("preflight followed the redirect"),
+    }
     task.await.expect("redir task");
-    assert!(tokio::time::timeout(Duration::from_millis(50), target.accept())
-        .await
-        .is_err());
 
     let cred_url = ["http://", "alice", ":", "demo-token", "@127.0.0.1:8075"].concat();
     let rejected = run_contextlattice_preflight_for_url(&cred_url).await;
