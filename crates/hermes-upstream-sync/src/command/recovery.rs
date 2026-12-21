@@ -24,42 +24,43 @@ fn directory_id(reports: &Path, record: bool) -> io::Result<[u8; 16]> {
 
     let path = reports.join(MARKER);
     let mut id = [0; 16];
-    let open = || {
-        fs::File::options()
+    let mut locked = None;
+    let mut file = loop {
+        match fs::File::options()
             .read(true)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as _)
+            .custom_flags(OFlags::NOFOLLOW.union(OFlags::NONBLOCK).bits() as _)
             .open(&path)
-    };
-    let mut file = match open() {
-        Ok(file) => file,
-        Err(e) if record && e.kind() == io::ErrorKind::NotFound => {
-            // Serialise first use. A no-clobber publish can leave two
-            // hard links if interrupted on systems without renameat2.
-            let dir = fs::File::open(reports)?;
-            let until = Instant::now() + Duration::from_secs(1);
-            loop {
-                match dir.try_lock() {
-                    Ok(()) => break,
-                    Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
-                        thread::sleep(Duration::from_millis(5));
+        {
+            Ok(file) => break file,
+            Err(e) if record && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if locked.is_some() {
+            fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+            let mut temp = tempfile::NamedTempFile::new_in(reports)?;
+            temp.write_all(&id)?;
+            temp.as_file().sync_all()?;
+            temp.persist(&path).map_err(|e| e.error)?;
+            return Ok(id);
+        }
+        // Serialise first use and check the marker again under the lock.
+        // A no-clobber publish can leave two hard links if interrupted.
+        let dir = fs::File::open(reports)?;
+        let started = Instant::now();
+        loop {
+            match dir.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    let left = Duration::from_secs(1).saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    Err(e) => return Err(e.into()),
+                    thread::sleep(left.min(Duration::from_millis(5)));
                 }
-            }
-            match open() {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
-                    let mut temp = tempfile::NamedTempFile::new_in(reports)?;
-                    temp.write_all(&id)?;
-                    temp.as_file().sync_all()?;
-                    temp.persist(&path).map_err(|e| e.error)?;
-                    return Ok(id);
-                }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(e) => return Err(e),
+        locked = Some(dir);
     };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() != id.len() as u64 {
@@ -94,7 +95,8 @@ fn group(pgid: u32) -> Result<Vec<(u32, String)>, String> {
         .stdin(Stdio::null())
         .output()
         .ok()
-        .filter(|out| out.status.success() && !out.stdout.is_empty())
+        .filter(|out| out.status.success())
+        .filter(|out| !out.stdout.is_empty())
         .ok_or("the process list could not be read with ps")?;
     let mut members = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -185,7 +187,10 @@ fn start_ticks(stat: &[u8]) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn targets(pgid: u32, members: &[(u32, String)]) -> Result<Option<(String, Targets)>, String> {
+use portable_targets as targets;
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn portable_targets(pgid: u32, members: &[(u32, String)]) -> Result<Option<(String, Pid)>, String> {
     let group = pid(pgid)?;
     Ok(members
         .iter()
@@ -286,12 +291,16 @@ fn stop_verified(
             Level::Warning,
             &format!("sent {signal:?} to the sync in process group {pgid}"),
         );
-        let until = Instant::now() + grace;
-        while Instant::now() < until {
+        let started = Instant::now();
+        loop {
+            let left = grace.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
             if list()?.is_empty() {
                 return confirm_gone(pgid);
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(left.min(Duration::from_millis(50)));
         }
     }
     if list()?.is_empty() {
@@ -354,6 +363,26 @@ mod tests {
     }
 
     #[test]
+    fn first_use_cannot_publish_while_another_worker_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = fs::File::open(dir.path()).unwrap();
+        lock.try_lock().unwrap();
+        let error = directory_id(dir.path(), true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!dir.path().join(MARKER).exists());
+    }
+
+    #[test]
+    fn a_portable_group_needs_its_own_leader_and_start_time() {
+        let members = [(43, "other".to_string()), (42, "leader".to_string())];
+        assert_eq!(portable_targets(42, &members[..1]).unwrap(), None);
+        assert_eq!(
+            portable_targets(42, &members).unwrap(),
+            Some(("leader".into(), pid(42).unwrap()))
+        );
+    }
+
+    #[test]
     fn a_damaged_or_linked_marker_cannot_establish_identity() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join(MARKER);
@@ -365,6 +394,8 @@ mod tests {
         fs::write(&file, [1; 16]).unwrap();
         std::os::unix::fs::symlink(&file, &marker).unwrap();
         assert!(scope(dir.path(), false).is_err());
+        assert!(scope(dir.path(), true).is_err());
+        assert!(marker.is_symlink());
         fs::remove_file(&marker).unwrap();
         fs::hard_link(&file, &marker).unwrap();
         assert!(scope(dir.path(), true).is_err());
@@ -424,6 +455,17 @@ mod tests {
             || Ok(before_then_after.next().unwrap()),
             &mut record,
         );
+        let mut during_grace = [members.clone(), members.clone(), vec![]].into_iter();
+        let vanished = stop_verified(
+            id,
+            &stamp,
+            Duration::from_secs(2),
+            || Ok(during_grace.next().unwrap()),
+            |_, signal| {
+                assert_eq!(signal, Signal::TERM);
+                Ok(())
+            },
+        );
         let [still_alive, hidden_after_kill] = [members.clone(), vec![]].map(|last| {
             let mut snapshots = [members.clone(), members.clone(), last].into_iter();
             stop_verified(
@@ -454,6 +496,7 @@ mod tests {
         }
         assert!(stale.unwrap().is_some());
         assert!(orphan.unwrap().is_some());
+        assert!(vanished.unwrap_err().contains("missing from ps"));
         assert!(still_alive.unwrap_err().contains("did not end"));
         assert!(hidden_after_kill.unwrap_err().contains("missing from ps"));
         let (term, kill) = (Signal::TERM, Signal::KILL);

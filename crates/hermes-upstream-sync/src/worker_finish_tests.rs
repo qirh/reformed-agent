@@ -40,7 +40,7 @@ fn one_delivery(after: &str, settings: &str, plans: &str, gh: &str, missing: &st
     if plans.contains(r#""hang""#) || plans.contains(r#""hold""#) {
         config.sync.timeout = Duration::from_secs(2);
     }
-    if config.assist_cmd.as_deref() == Some("hang") {
+    if let Some("hang") = config.assist_cmd.as_deref() {
         config.hook_timeout = Duration::from_secs(2);
     }
     run_worker(&work.tools, &config, &queue, true).unwrap();

@@ -251,13 +251,10 @@ pub fn run_ended(
         error,
     };
     let mut reaped = false;
-    let exited = wait_until(deadline, stop, || {
-        poll_exit(&mut child, deadline, stop, &mut reaped)
-    })
-    .map_err(|error| {
+    let exited = wait_for_exit(&mut child, deadline, stop, &mut reaped).map_err(|error| {
         // A failed wait can mean the leader has already been reaped.
-        if matches!(child.try_wait(), Ok(None)) && kill_tree(&mut child).is_ok() {
-            let _ = child.wait();
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = kill_tree(&mut child).and_then(|()| child.wait());
         }
         wait_error(error)
     })?;
@@ -354,15 +351,18 @@ fn killed(_: ExitStatus) -> bool {
         target_os = "cygwin"
     ))
 ))]
-fn poll_exit(
+fn wait_for_exit(
     child: &mut Child,
-    _deadline: Instant,
-    _stop: &AtomicBool,
+    deadline: Instant,
+    stop: &AtomicBool,
     _reaped: &mut bool,
 ) -> io::Result<bool> {
     use rustix::process::{waitid, Pid, WaitId, WaitIdOptions as W};
-    let flags = W::EXITED | W::NOHANG | W::NOWAIT;
-    Ok(rustix::io::retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), flags))?.is_some())
+    let flags = W::EXITED.union(W::NOHANG).union(W::NOWAIT);
+    let id = Pid::from_child(child);
+    wait_until(deadline, stop, || {
+        Ok(rustix::io::retry_on_intr(|| waitid(WaitId::Pid(id), flags))?.is_some())
+    })
 }
 
 // Only needed on Unix targets without waitid. A missing observer must not
@@ -370,16 +370,15 @@ fn poll_exit(
 #[cfg(all(
     unix,
     any(
+        test,
         target_os = "openbsd",
         target_os = "redox",
         target_os = "horizon",
         target_os = "cygwin"
     )
 ))]
-fn probe_exit(child: &Child, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
-    let mut probe = Command::new("ps")
-        .args(["-o", "stat=", "-p"])
-        .arg(child.id().to_string())
+fn probe_exit(observer: &mut Command, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    let mut probe = observer
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -395,33 +394,51 @@ fn probe_exit(child: &Child, deadline: Instant, stop: &AtomicBool) -> io::Result
         return Ok(false);
     };
     let state = state.map_err(|error| io::Error::other(error.to_string()))?;
-    if !probe.wait()?.success() || state.trim_ascii().is_empty() {
+    if !probe.wait()?.success() {
         return Err(io::Error::other("could not read child state"));
     }
-    Ok(state.trim_ascii_start().starts_with(b"Z"))
+    state
+        .trim_ascii_start()
+        .first()
+        .map(|first| *first == b'Z')
+        .ok_or_else(|| io::Error::other("missing child state"))
 }
 
-#[cfg(not(all(
-    unix,
-    not(any(
-        target_os = "openbsd",
-        target_os = "redox",
-        target_os = "horizon",
-        target_os = "cygwin"
-    ))
-)))]
-fn poll_exit(
+#[cfg(any(
+    not(unix),
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "horizon",
+    target_os = "cygwin"
+))]
+use wait_for_exit_portable as wait_for_exit;
+
+#[cfg(any(
+    test,
+    not(unix),
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "horizon",
+    target_os = "cygwin"
+))]
+fn wait_for_exit_portable(
     child: &mut Child,
-    _deadline: Instant,
-    _stop: &AtomicBool,
+    deadline: Instant,
+    stop: &AtomicBool,
     reaped: &mut bool,
 ) -> io::Result<bool> {
-    #[cfg(unix)]
-    if let Ok(exited) = probe_exit(child, _deadline, _stop) {
-        return Ok(exited);
-    }
-    *reaped = child.try_wait()?.is_some();
-    Ok(*reaped)
+    wait_until(deadline, stop, || {
+        #[cfg(unix)]
+        {
+            let mut ps = Command::new("ps");
+            ps.args(["-o", "stat=", "-p"]).arg(child.id().to_string());
+            if let Ok(exited) = probe_exit(&mut ps, deadline, stop) {
+                return Ok(exited);
+            }
+        }
+        *reaped = child.try_wait()?.is_some();
+        Ok(*reaped)
+    })
 }
 
 /// False when the deadline or stop request wins.
@@ -518,13 +535,19 @@ mod recovery;
 pub(crate) use recovery::{leader_start, stop_group};
 
 #[cfg(not(unix))]
-pub fn leader_start(_: u32, _: &Path) -> Result<String, String> {
-    Err("process groups are not read on this system".into())
-}
+pub use unsupported::{leader_start, stop_group};
 
-#[cfg(not(unix))]
-pub fn stop_group(_: u32, _: &str, _: &Path) -> Result<Option<String>, String> {
-    Err("process groups are not read on this system".into())
+#[cfg(any(test, not(unix)))]
+mod unsupported {
+    use std::path::Path;
+
+    pub fn leader_start(_: u32, _: &Path) -> Result<String, String> {
+        Err("process groups are not read on this system".into())
+    }
+
+    pub fn stop_group(_: u32, _: &str, _: &Path) -> Result<Option<String>, String> {
+        Err("process groups are not read on this system".into())
+    }
 }
 
 /// Reads a pipe to its end on its own thread, so a child that fills one
@@ -546,6 +569,65 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use super::*;
+
+    #[test]
+    fn unsupported_process_groups_never_report_a_successful_recovery() {
+        let dir = Path::new(".");
+        assert!(unsupported::leader_start(42, dir).is_err());
+        assert!(unsupported::stop_group(42, "start", dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_or_empty_observer_cannot_report_a_waitable_exit() {
+        let stop = AtomicBool::new(false);
+        let probe = |script: &str| {
+            probe_exit(
+                Command::new("sh").args(["-c", script]),
+                Instant::now() + Duration::from_secs(5),
+                &stop,
+            )
+        };
+        assert!(probe("printf '  Z+'").unwrap());
+        assert!(!probe("printf '  S'").unwrap());
+        assert!(probe("printf 'Z'; exit 1").is_err());
+        assert!(probe("printf '  '").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_observers_distinguish_a_live_child_from_a_waitable_exit() {
+        let stop = AtomicBool::new(false);
+        for portable in [false, true] {
+            let wait = if portable {
+                wait_for_exit_portable
+            } else {
+                wait_for_exit
+            };
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            let mut reaped = false;
+            let running = wait(
+                &mut child,
+                Instant::now() + Duration::from_millis(50),
+                &stop,
+                &mut reaped,
+            );
+            child.kill().unwrap();
+            let exited = wait(
+                &mut child,
+                Instant::now() + Duration::from_secs(5),
+                &stop,
+                &mut reaped,
+            );
+            child.wait().unwrap();
+            assert!(!running.unwrap());
+            assert!(exited.unwrap());
+            // Without a working ps the portable path uses try_wait, which reaps.
+            if cfg!(target_os = "linux") && !portable {
+                assert!(!reaped);
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]
