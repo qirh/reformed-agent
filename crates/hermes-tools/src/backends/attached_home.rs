@@ -14,7 +14,7 @@ use tokio::sync::OnceCell;
 
 use async_trait::async_trait;
 use hermes_core::{AgentError, Skill, SkillMeta, SkillProvider, ToolError};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{config::DbConfig, Connection, OpenFlags};
 use serde_json::{json, Value};
 
 use super::session_search::SqliteSessionSearchBackend;
@@ -87,8 +87,15 @@ fn check_sidecars(path: &Path) -> Result<(), String> {
 fn open_sqlite_immutable(path: &Path) -> Result<Connection, String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .union(OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .union(OpenFlags::SQLITE_OPEN_URI);
-    Connection::open_with_flags(immutable_uri(path)?, flags).map_err(|e| state_db_failure(&e))
+    Connection::open_with_flags(immutable_uri(path)?, flags)
+        .and_then(|conn| {
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+            Ok(conn)
+        })
+        .map_err(|e| state_db_failure(&e))
 }
 
 /// A fixed reason for an unreadable `state.db`, never a stored value.
