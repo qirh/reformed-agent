@@ -24,7 +24,7 @@ use hermes_config::managed_gateway::{
     resolve_managed_tool_gateway, resolve_openai_audio_api_key, ManagedToolGatewayConfig,
     ResolveOptions,
 };
-use hermes_core::ToolError;
+use hermes_core::{subprocess::CommandNoWindowExt, ToolError};
 
 mod http_guard;
 mod process_guard;
@@ -913,7 +913,8 @@ impl MultiTtsBackend {
         let output_path = output_path.map(PathBuf::from).unwrap_or_else(|| {
             std::env::temp_dir().join(format!("hermes_tts_{}.wav", uuid::Uuid::new_v4()))
         });
-        let cmd = build_piper_command(&binary, &model, &output_path);
+        let mut cmd = build_piper_command(&binary, &model, &output_path);
+        cmd.suppress_windows_console();
         let payload = format!("{text}\n");
         let limits = process_guard::ProcessLimits {
             timeout: named_tts_provider_config(&self.tts_config, "piper")
@@ -970,7 +971,8 @@ impl MultiTtsBackend {
             &self.tts_config,
             speed,
         );
-        let cmd = command_tts_process(&provider.command, &placeholders)?;
+        let mut cmd = command_tts_process(&provider.command, &placeholders)?;
+        cmd.suppress_windows_console();
         let limits = process_guard::ProcessLimits {
             timeout: command_tts_timeout(&provider.config),
             ..self.process_limits
