@@ -301,18 +301,20 @@ const CURATED_PROVIDER_MODELS: &[(&str, &[&str])] = &[
     (
         "gemini",
         &[
-            "gemini-3.1-pro-preview",
-            "gemini-3-pro-preview",
+            "gemini-4-neon",
+            "gemini-helium",
             "gemini-3.5-flash",
+            "gemini-3.1-pro-preview",
             "gemini-3.1-flash-lite-preview",
         ],
     ),
     (
         "vertex",
         &[
+            "google/gemini-4-neon",
+            "google/gemini-helium",
+            "google/gemini-3.5-flash",
             "google/gemini-3.1-pro-preview",
-            "google/gemini-3-pro-preview",
-            "google/gemini-3-flash-preview",
             "google/gemini-3.1-flash-lite-preview",
             "google/gemini-2.5-pro",
             "google/gemini-2.5-flash",
@@ -328,10 +330,6 @@ const CURATED_PROVIDER_MODELS: &[(&str, &[&str])] = &[
     ),
     (
         "google",
-        &[
-            "gemini-3.1-pro-preview",
-            "gemini-3-pro-preview",
-            "gemini-3.5-flash",
-        ],
+        &["gemini-4-neon", "gemini-helium", "gemini-3.5-flash"],
     ),
 ];

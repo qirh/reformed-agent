@@ -308,12 +308,12 @@ const SETUP_MODEL_OPTIONS: &[SetupModelOption] = &[
     },
     SetupModelOption {
         provider: "gemini",
-        model: "gemini:gemini-3.1-pro-preview",
+        model: "gemini:gemini-4-neon",
         label: "Google AI Studio Gemini (API key)",
     },
     SetupModelOption {
         provider: "vertex",
-        model: "vertex:google/gemini-3-flash-preview",
+        model: "vertex:google/gemini-helium",
         label: "Google Vertex AI (OAuth2 service account or ADC)",
     },
     SetupModelOption {
