@@ -137,21 +137,23 @@ case "$1" in
 esac
 "#;
 
-fn run_in_fixture(test: &str) -> bool {
+fn run_in_fixture(test: &str, verify: impl std::future::Future<Output = ()>) -> String {
     if std::env::var_os(CHILD).is_none() {
         let fixture = tempfile::tempdir().expect("create fixture tempdir");
-        let docker = fixture.path().join("docker");
+        let root = fixture.path().canonicalize().unwrap();
+        let path = std::env::join_paths([&root]).expect("one Docker fixture PATH entry");
+        let docker = root.join("docker");
         std::fs::write(&docker, FAKE_DOCKER_SCRIPT).expect("write fake docker script");
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700))
             .expect("chmod fake docker script");
         let mut command = Command::new(std::env::current_exe().expect("test executable")); // nosemgrep: rust.lang.security.current-exe.current-exe
         command
             .env_clear()
-            .env("HOME", fixture.path())
-            .env("PATH", fixture.path())
+            .env("HOME", &root)
+            .env("PATH", path)
             .env(CHILD, "1")
             .env("OPENAI_API_KEY", "test-docker-secret-placeholder")
-            .current_dir(fixture.path())
+            .current_dir(&root)
             .args(["--exact", test, "--color", "never"]);
         if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", path);
@@ -164,51 +166,44 @@ fn run_in_fixture(test: &str) -> bool {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
-        return true;
+        return std::fs::read_to_string(root.join("docker-calls")).unwrap();
     }
-    false
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(std::env::var_os("PATH").as_deref(), Some(here.as_os_str()));
+    assert_eq!(std::env::var_os("HOME").as_deref(), Some(here.as_os_str()));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(verify);
+    std::fs::read_to_string("docker-calls").unwrap()
 }
 
 #[test]
 fn docker_backend_recreates_the_container_and_round_trips_files() {
-    if run_in_fixture(
+    let calls = run_in_fixture(
         "docker::backend_lifecycle::docker_backend_recreates_the_container_and_round_trips_files",
-    ) {
-        return;
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(verify_docker_backend());
+        verify_docker_backend(),
+    );
+    assert!(calls.contains("\nstale-container\n"));
 }
 
 #[test]
 fn failed_docker_launch_removes_only_its_created_container() {
-    if run_in_fixture(
+    let calls = run_in_fixture(
         "docker::backend_lifecycle::failed_docker_launch_removes_only_its_created_container",
-    ) {
-        return;
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(verify_failed_start_cleanup());
+        verify_failed_start_cleanup(),
+    );
+    assert!(calls.contains("\nfail-after-create\n"));
 }
 
 #[test]
 fn reuse_skips_refused_or_unreadable_mounts_without_removing_container() {
-    if run_in_fixture(
+    let calls = run_in_fixture(
         "docker::backend_lifecycle::reuse_skips_refused_or_unreadable_mounts_without_removing_container",
-    ) {
-        return;
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(verify_reuse_mount_guard());
+        verify_reuse_mount_guard(),
+    );
+    assert!(calls.contains("\nunreadable-mounts-container\n"));
 }
 
 fn reuse_backend(cid: &str, volumes: Vec<String>) -> DockerBackend {
