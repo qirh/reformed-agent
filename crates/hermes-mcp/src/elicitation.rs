@@ -91,13 +91,16 @@ pub struct ElicitationField {
 #[derive(Debug, Clone)]
 pub struct TextPattern(regex::Regex);
 
+// Cap the compiled pattern and the DFA cache separately at 256 KiB each.
+const PATTERN_LIMIT_BYTES: usize = 256 * 1024;
+
 impl std::str::FromStr for TextPattern {
     type Err = regex::Error;
 
     fn from_str(pattern: &str) -> Result<Self, Self::Err> {
         regex::RegexBuilder::new(pattern)
-            .size_limit(256 * 1024)
-            .dfa_size_limit(256 * 1024)
+            .size_limit(PATTERN_LIMIT_BYTES)
+            .dfa_size_limit(PATTERN_LIMIT_BYTES)
             .build()
             .map(Self)
     }

@@ -167,6 +167,14 @@ fn a_request_without_fields_asks_only_to_accept() {
     );
     assert!(!output.contains("Your answers"), "{output}");
     assert_eq!(run(&request, "n\n").0, ElicitationResponse::Decline);
+
+    let ended = AtomicBool::new(false);
+    let lines = script("edit\nn\n");
+    let mut input = lines.prompt(&ended).unwrap();
+    assert_eq!(
+        review(&request, Map::new(), &mut input, &mut Vec::new(), &ended).unwrap(),
+        Some(ElicitationResponse::Decline)
+    );
 }
 
 #[test]

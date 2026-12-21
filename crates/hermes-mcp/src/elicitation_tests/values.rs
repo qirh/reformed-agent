@@ -84,6 +84,24 @@ fn dates_and_times_follow_the_specification() {
 }
 
 #[test]
+fn pattern_equality_compares_the_original_expressions() {
+    let pattern = "a+".parse::<TextPattern>().unwrap();
+    assert_eq!(pattern, "a+".parse::<TextPattern>().unwrap());
+    assert_ne!(pattern, "b+".parse::<TextPattern>().unwrap());
+}
+
+#[test]
+fn text_patterns_accept_a_long_field_and_limit_expanded_programs() {
+    let code = field(json!({"type": "string", "pattern": "^[a-z0-9]{128}$"}));
+    assert!(code.check(&json!("b7".repeat(64))).is_ok());
+    assert!(code.check(&json!("b7".repeat(63))).is_err());
+    assert!(matches!(
+        r"^\w{4096}$".parse::<TextPattern>(),
+        Err(regex::Error::CompiledTooBig(262_144))
+    ));
+}
+
+#[test]
 fn values_are_checked_against_their_field() {
     let name =
         field(json!({"type": "string", "minLength": 2, "maxLength": 3, "pattern": "^[a-z]+$"}));
