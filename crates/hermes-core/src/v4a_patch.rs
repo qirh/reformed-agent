@@ -334,6 +334,41 @@ pub fn hunk_to_search_replace(hunk: &Hunk) -> (String, String) {
 mod tests {
     use super::*;
 
+    use serde_json::json;
+
+    #[test]
+    fn the_call_shape_comes_from_the_arguments() {
+        let both = json!({"path": "a", "old_string": "b", "patch": "*** Add File: x"});
+        assert!(v4a_body(&both)
+            .unwrap_err()
+            .to_string()
+            .contains("one of two shapes"));
+
+        for (params, expected) in [
+            (json!({"patch": "body"}), Some("body")),
+            (
+                json!({"path": "", "old_string": "", "new_string": "", "patch": "body"}),
+                Some("body"),
+            ),
+            (
+                json!({"path": "a", "old_string": "b", "patch": "body", "mode": "patch"}),
+                Some("body"),
+            ),
+            (
+                json!({"path": "a", "old_string": "b", "patch": "body", "mode": "replace"}),
+                None,
+            ),
+            (
+                json!({"path": "a", "old_string": "b", "patch": "  \n"}),
+                None,
+            ),
+            (json!({"patch": 7, "mode": "patch"}), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(v4a_body(&params).unwrap(), expected, "{params}");
+        }
+    }
+
     #[test]
     fn parse_preserves_implicit_context_and_discards_empty_hunks() {
         let patch = r"***Begin Patch
