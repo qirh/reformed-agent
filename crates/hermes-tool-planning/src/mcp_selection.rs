@@ -183,8 +183,7 @@ fn score_candidate(schema: &ToolSchema, normalized_query: &str, tokens: &[String
         .map(|props| props.keys().map(|k| k.to_lowercase()).collect())
         .unwrap_or_default();
 
-    let mut score = usize::from(!normalized_query.is_empty() && name_lower == normalized_query)
-        .saturating_mul(100);
+    let mut score = usize::from(name_lower == normalized_query).saturating_mul(100);
     for token in tokens {
         if name_lower.contains(token.as_str()) {
             score += 10;
@@ -206,3 +205,7 @@ fn serialized_schema_bytes(schema: &ToolSchema) -> usize {
 fn serialized_json_bytes(schemas: &[ToolSchema]) -> usize {
     serde_json::to_vec(schemas).map_or(0, |buf| buf.len())
 }
+
+#[cfg(test)]
+#[path = "mcp_selection_boundary_tests.rs"]
+mod boundary_tests;

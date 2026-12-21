@@ -593,6 +593,13 @@ async fn search_detail_and_inspect_validate_inputs() {
     .await;
     assert_eq!(null_list_ok["tools"][0]["name"], "mcp_docs_search");
 
+    let at_limit: Vec<String> = (0..MAX_INSPECT).map(|i| format!("mcp_t_{i}")).collect();
+    let at_limit_ok = gateway(&registry, json!({"action": "inspect", "tools": at_limit})).await;
+    assert_eq!(
+        at_limit_ok["missing"].as_array().map(Vec::len),
+        Some(MAX_INSPECT)
+    );
+
     let too_many: Vec<String> = (0..=MAX_INSPECT).map(|i| format!("mcp_t_{i}")).collect();
     for bad in [
         json!({"action": "search", "detail": "brief"}),
