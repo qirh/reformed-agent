@@ -29,6 +29,7 @@ jobs:
       release_sensitive: ${{ steps.classify.outputs.release_sensitive }}
       desktop_gateway: ${{ steps.classify.outputs.desktop_gateway }}
       macos_desktop_gateway: ${{ steps.classify.outputs.macos_desktop_gateway }}
+      webview: ${{ steps.classify.outputs.webview }}
     steps:
       - name: Checkout
         if: github.event_name == 'pull_request'
@@ -48,6 +49,7 @@ jobs:
               echo "release_sensitive=true"
               echo "desktop_gateway=true"
               echo "macos_desktop_gateway=true"
+              echo "webview=true"
             } >> "$GITHUB_OUTPUT"
           }
 
@@ -67,9 +69,11 @@ jobs:
           release_sensitive=false
           desktop_gateway=false
           macos_desktop_gateway=false
+          webview=false
 
           while IFS= read -r -d '' f; do
             [ -n "$f" ] || continue
+            if [[ "$f" == desktop/ui/app.js ]]; then webview=true; fi
             # Whitelist known-safe docs/metadata paths; fail open to rust_changed=true
             # on any unrecognised path (scripts, tests, config, etc.) so windows-test
             # and coverage are never bypassed for test-affecting changes.
@@ -124,6 +128,7 @@ jobs:
             echo "release_sensitive=$release_sensitive"
             echo "desktop_gateway=$desktop_gateway"
             echo "macos_desktop_gateway=$macos_desktop_gateway"
+            echo "webview=$webview"
           } >> "$GITHUB_OUTPUT"
 
   # The workspace tests once more under instrumentation, for Codecov, unless
@@ -273,6 +278,8 @@ jobs:
           name: coverage-rust
           path: coverage-rust.lcov
           retention-days: 1
+      - uses: ./tests/desktop-ui
+        if: needs.changes.outputs.webview != 'false' && hashFiles('desktop/ui/app.js') != ''
 
   # Process trees, command lines, program lookup and file access lists differ
   # on Windows; this required check fast-passes on docs/YAML-only ready PRs.
