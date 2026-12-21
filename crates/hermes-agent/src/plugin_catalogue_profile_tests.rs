@@ -70,6 +70,46 @@ async fn delayed_refresh_refuses_a_replacement_home() {
     assert!(!tmp.path().join("moved/cache").exists());
 }
 
+// Windows cannot rename a directory with an open handle below it.
+fn replace_parent_preserving_cache(parent: &Path) {
+    let child = parent.join("cache");
+    let held = parent.with_file_name("held");
+    std::fs::rename(&child, &held).unwrap();
+    std::fs::rename(parent, parent.with_file_name("moved")).unwrap();
+    std::fs::create_dir(parent).unwrap();
+    std::fs::rename(held, child).unwrap();
+}
+
+#[tokio::test]
+async fn delayed_refresh_refuses_a_new_home_even_if_the_cache_is_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("work");
+    std::fs::create_dir_all(home.join("cache")).unwrap();
+    std::fs::write(cache_path(&home), "original").unwrap();
+    let result = delayed_refresh(&home, replace_parent_preserving_cache).await;
+    assert!(
+        matches!(result, Err(AgentError::Io(message)) if message.contains("directory changed"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(cache_path(&home)).unwrap(),
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn delayed_refresh_stops_at_the_home_even_when_it_is_named_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("parent/cache");
+    std::fs::create_dir_all(&home).unwrap();
+    delayed_refresh(&home, |p| {
+        // Only the directory above the home changes identity.
+        replace_parent_preserving_cache(p.parent().unwrap());
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(cache_path(&home)).unwrap(), body());
+}
+
 #[tokio::test]
 async fn delayed_refresh_preserves_a_replacement_cache() {
     let tmp = tempfile::tempdir().unwrap();
