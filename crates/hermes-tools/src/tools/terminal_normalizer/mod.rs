@@ -98,6 +98,8 @@ pub fn normalize_terminal_stream(text: &str, exit_code: i32, already_compressed:
     )
 }
 
+const SUMMARY_MARKER: &str = " (before compaction)";
+
 fn maybe_prepend_diagnostic_header(rendered: &mut Vec<String>, text: &str, was_compacted: bool) {
     if !was_compacted {
         return;
@@ -107,8 +109,11 @@ fn maybe_prepend_diagnostic_header(rendered: &mut Vec<String>, text: &str, was_c
             .first()
             .is_some_and(|line| line == HIDDEN_TEST_FAILURE_BANNER),
     );
-    // A second pass sees only the surviving lines. Keep the original totals.
-    if rendered.get(index).is_some_and(|line| {
+    // Only marked totals survive a second pass over the shortened output.
+    let prior = rendered
+        .get(index)
+        .and_then(|line| line.strip_suffix(SUMMARY_MARKER));
+    if prior.is_some_and(|line| {
         line.ends_with(']')
             && [
                 "[tests: ",
@@ -126,7 +131,7 @@ fn maybe_prepend_diagnostic_header(rendered: &mut Vec<String>, text: &str, was_c
         return;
     }
     if let Some(header) = summarize_diagnostic_header(text) {
-        rendered.insert(index, header);
+        rendered.insert(index, format!("{header}{SUMMARY_MARKER}"));
     }
 }
 

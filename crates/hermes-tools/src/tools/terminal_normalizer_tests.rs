@@ -408,15 +408,36 @@ fn repeated_compaction_keeps_one_suite_or_package_badge() {
 }
 
 #[test]
-fn only_a_leading_diagnostic_badge_prevents_a_new_summary() {
+fn a_raw_badge_cannot_hide_a_failing_test_summary() {
+    let mut raw = String::from("[tests: 2 passed, 0 failed]\n");
+    for i in 0..100 {
+        raw.push_str(&format!("case {i:0100}\n"));
+    }
+    raw.push_str("test result: FAILED. 0 passed; 1 failed\n");
+    let shown = normalize_terminal_stream(&raw, 1, false);
+    assert!(shown.starts_with("[tests: 0 passed, 1 failed]"));
+    assert!(shown.contains("\n[tests: 2 passed, 0 failed]\n"));
+}
+
+#[test]
+fn only_a_marked_diagnostic_badge_prevents_a_new_summary() {
     let text = "test result: ok. 1 passed; 0 failed";
-    for first in ["[tests: starting]", "[tests: 1", "[output]"] {
+    for first in [
+        "[tests: starting] (before compaction)",
+        "[tests: 1 (before compaction)",
+        "[output] (before compaction)",
+        "[diff: 2F +4/-2]",
+    ] {
         let mut rendered = vec![first.to_string()];
         maybe_prepend_diagnostic_header(&mut rendered, text, true);
-        assert_eq!(rendered[0], "[tests: 1 passed, 0 failed]");
+        assert_eq!(
+            rendered[0],
+            "[tests: 1 passed, 0 failed] (before compaction)"
+        );
     }
     for badge in ["[diff: 2F +4/-2]", "[build: 1E 0W | first: error: typo]"] {
-        let mut rendered = vec![badge.to_string()];
+        let badge = format!("{badge}{SUMMARY_MARKER}");
+        let mut rendered = vec![badge.clone()];
         maybe_prepend_diagnostic_header(&mut rendered, text, true);
         assert_eq!(rendered, [badge]);
     }
@@ -478,7 +499,9 @@ fn normalize_emits_compact_diagnostic_headers_on_compacted_streams() {
     build_lines.push("error: mismatched types".to_string());
     let build_out = normalize_terminal_stream(&(build_lines.join("\n") + "\n"), 1, false);
     assert!(
-        build_out.starts_with("[build: 2E 1W | first: error[E0382]: borrow of moved value: `x`]\n"),
+        build_out.starts_with(
+            "[build: 2E 1W | first: error[E0382]: borrow of moved value: `x`] (before compaction)\n"
+        ),
         "compacted build output should start with typed build badge"
     );
 
@@ -492,7 +515,7 @@ fn normalize_emits_compact_diagnostic_headers_on_compacted_streams() {
     diff_lines.extend((1..=10).map(|i| format!("-removed line {i}")));
     let diff_out = normalize_terminal_stream(&(diff_lines.join("\n") + "\n"), 0, false);
     assert!(
-        diff_out.starts_with("[diff: 1F +30/-10]\n"),
+        diff_out.starts_with("[diff: 1F +30/-10] (before compaction)\n"),
         "compacted diff output should start with typed diff badge"
     );
 
@@ -507,7 +530,7 @@ fn normalize_emits_compact_diagnostic_headers_on_compacted_streams() {
     );
     assert!(
         test_out.starts_with(&format!(
-            "{HIDDEN_TEST_FAILURE_BANNER}\n[tests: 85 passed, 1 failed]\n"
+            "{HIDDEN_TEST_FAILURE_BANNER}\n[tests: 85 passed, 1 failed] (before compaction)\n"
         )),
         "compacted hidden test failure should stack warning banner over test badge"
     );
