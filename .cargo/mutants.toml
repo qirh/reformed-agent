@@ -18,8 +18,8 @@ exclude_globs = [
 #   clamp_positive rejects.
 # - `|` to `^` in sqlite_guard's open_or_create_lock and open_guarded: the
 #   flags combined there are distinct bits, so both give the same value.
-# Hanging mutants: the mutated code loops without yielding, so the test run
-# never ends and cargo-mutants reports a timeout whatever the tests assert.
+# Hanging mutants: the mutated code never finishes, so cargo-mutants times out.
+# - retry_sqlite_busy: an unconditional guard retries permanent errors forever.
 # - SseEvents::next returning a constant event keeps every
 #   `while let Some(..) = events.next().await` reader spinning. The `None`
 #   mutant stays in the gate.
@@ -36,6 +36,7 @@ exclude_re = [
     # Equivalent: the lstat check before this open refuses links and FIFOs; only a race differs.
     "sqlite_guard\\.rs:.*replace \\| with [&^] in verify_and_tighten_unix_path$",
     "sqlite_guard\\.rs:.*replace \\| with \\^ in (open_or_create_lock|open_guarded)$",
+    "webhook_replay\\.rs:.*replace match guard .* with true in retry_sqlite_busy",
     "sse_buffer\\.rs:.*replace SseEvents::next -> .* with Some\\(Ok\\(",
     "sse_buffer\\.rs:.*replace \\+ with \\* in SseBuffer::push$",
 ]
