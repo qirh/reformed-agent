@@ -419,6 +419,17 @@ fn field_name_checks_match_the_visible_question() {
 }
 
 #[test]
+fn patterns_refuse_literal_controls_but_accept_visible_escapes() {
+    for pattern in ["x\ty", "x\ny", "x\ry"] {
+        refused(
+            json!({"type": "string", "pattern": pattern}),
+            "pattern has hidden or control characters",
+        );
+    }
+    assert!(one_field(json!({"type": "string", "pattern": r"x\ty"})).is_ok());
+}
+
+#[test]
 fn fields_that_look_like_secrets_are_refused() {
     for name in [
         "password",
@@ -442,6 +453,9 @@ fn fields_that_look_like_secrets_are_refused() {
         "2FA code",
         "Seed phrase",
         "recovery_code",
+        "recoveryCodes",
+        "passwords",
+        "apiKeys",
     ] {
         let err = request(json!({"type": "object", "properties": {name: {"type": "string"}}}))
             .expect_err(name);
@@ -454,6 +468,7 @@ fn fields_that_look_like_secrets_are_refused() {
         "keyboard",
         "api",
         "tokenizer",
+        "recoveryNotes",
         "Key",
     ] {
         assert!(
@@ -466,6 +481,10 @@ fn fields_that_look_like_secrets_are_refused() {
     let err = one_field(json!({"type": "string", "description": "Your API key"})).unwrap_err();
     assert!(err.contains("looks like a secret"), "{err}");
     assert!(one_field(json!({"type": "string", "description": "Your keyboard layout"})).is_ok());
+    for key in ["title", "description"] {
+        let err = one_field(json!({"type": "string", key: "Your recovery codes"})).unwrap_err();
+        assert!(err.contains("looks like a secret"), "{err}");
+    }
     let err = one_field(json!({"type": "string", "format": "password"})).unwrap_err();
     assert!(err.contains("looks like a secret"), "{err}");
 }

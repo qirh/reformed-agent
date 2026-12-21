@@ -41,6 +41,15 @@ fn typed_answers_are_read_for_each_kind_of_field() {
 }
 
 #[test]
+fn nonblank_text_keeps_spaces_for_length_and_pattern_checks() {
+    let plain = field(json!({"type": "string", "minLength": 3}));
+    assert_eq!(plain.parse_answer(" x "), Ok(Some(json!(" x "))));
+    let exact = field(json!({"type": "string", "pattern": "^ x $"}));
+    assert_eq!(exact.parse_answer(" x "), Ok(Some(json!(" x "))));
+    assert!(exact.parse_answer("x").is_err());
+}
+
+#[test]
 fn yes_or_no_answers_are_read_in_any_case() {
     let outside = field(json!({"type": "boolean"}));
     for (text, expected) in [

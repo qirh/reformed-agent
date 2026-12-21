@@ -203,7 +203,11 @@ fn answers(
                 Reply::Line(line) => line,
                 Reply::Stop(response) => return Ok(Err(response)),
             };
-            match field.parse_answer(&line) {
+            let answer = line
+                .strip_suffix("\r\n")
+                .or_else(|| line.strip_suffix('\n'))
+                .unwrap_or(&line);
+            match field.parse_answer(answer) {
                 Ok(Some(value)) => {
                     content.insert(field.name.clone(), value);
                     break;

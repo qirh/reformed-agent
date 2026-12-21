@@ -312,6 +312,28 @@ fn continuation_lines_cannot_be_mistaken_for_menu_items() {
 }
 
 #[test]
+fn review_and_send_the_same_text_without_the_line_ending() {
+    let text = FieldKind::Text {
+        min_length: None,
+        max_length: None,
+        format: None,
+        pattern: Some("^ x $".parse().unwrap()),
+    };
+    let request = ElicitationRequest {
+        fields: vec![field("note", true, None, text)],
+        ..booking()
+    };
+    for script in [" x \ny\n", " x \r\ny\r\n"] {
+        let (response, output) = run(&request, script);
+        assert_eq!(
+            response,
+            ElicitationResponse::Accept(json!({"note": " x "}).as_object().unwrap().clone())
+        );
+        assert!(output.contains("note: \" x \""), "{output}");
+    }
+}
+
+#[test]
 fn every_failed_answer_is_shown_sanitised() {
     let pattern = field(
         "code",

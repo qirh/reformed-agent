@@ -83,8 +83,8 @@ impl ElicitationField {
     /// is otherwise an error for a required field and no value for others.
     /// A choice may be given by its menu number, value or label, in that
     /// order; several choices are separated by commas.
-    pub fn parse_answer(&self, text: &str) -> Result<Option<Value>, String> {
-        let text = text.trim();
+    pub fn parse_answer(&self, input: &str) -> Result<Option<Value>, String> {
+        let text = input.trim();
         if text.is_empty() {
             return match (&self.default, self.required) {
                 (Some(default), _) => Ok(Some(default.clone())),
@@ -93,6 +93,7 @@ impl ElicitationField {
             };
         }
         let value = match &self.kind {
+            FieldKind::Text { format: None, .. } => Value::String(input.to_string()),
             FieldKind::Text { .. } => Value::String(text.to_string()),
             FieldKind::Number { integer, .. } => number_answer(text, *integer)?,
             FieldKind::Boolean => match text.to_ascii_lowercase().as_str() {

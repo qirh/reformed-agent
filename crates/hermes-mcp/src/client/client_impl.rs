@@ -84,6 +84,7 @@ impl McpClient {
             self.transport = Some(transport);
             self.modern_stdio = false;
             self.modern_http = false;
+            self.elicitation_declared = false;
             if self.config.is_stdio() {
                 if self.config.stdio_mode == Some(McpStdioMode::StandardStdio) {
                     self.modern_stdio = self.discover_modern_stdio().await?;
@@ -1406,8 +1407,9 @@ impl McpClient {
             "tools": { "listChanged": true },
             "resources": {},
         });
-        // Form mode only: this client has no way to open a URL for a person.
-        self.elicitation_declared = self.elicitation.is_some();
+        // HTTP reads the POST response before dispatching reverse requests.
+        // A server waiting for a form answer could never finish that response.
+        self.elicitation_declared = self.config.is_stdio() && self.elicitation.is_some();
         if self.elicitation_declared {
             capabilities["elicitation"] = serde_json::json!({ "form": {} });
         }

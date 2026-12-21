@@ -94,7 +94,9 @@ fn exact_text_of(
                 .ok_or_else(|| format!("{what}.{key} must be text"))
         })
         .transpose()?;
-    if text.is_some_and(|text| sanitize_model_text(text) != text) {
+    if text
+        .is_some_and(|text| text.chars().any(char::is_control) || sanitize_model_text(text) != text)
+    {
         return Err(format!("{what}.{key} has hidden or control characters"));
     }
     Ok(text.map(str::to_string))

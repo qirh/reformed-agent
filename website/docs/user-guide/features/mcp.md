@@ -444,7 +444,7 @@ mcp_servers:
 
 ## MCP Elicitation Support
 
-An MCP server can ask you for a few values during a tool call through the `elicitation/create` protocol, for example to confirm a choice or fill in a missing detail.
+An MCP server connected over stdio can ask you to confirm a choice or supply missing details during a tool call. Reformed advertises support for `elicitation/create` forms during the `initialize` handshake. HTTP connections and connections that use `server/discover` without that handshake cannot prompt you.
 
 Only an explicit, nonblank `reformed chat -q "question"` can prompt you. Standard input and standard error must both be terminals. Queries from a file or standard input, including `-q -`, and one-shot runs with `-z` cannot prompt you. The prompt names the server as configured in `config.yaml`, shows its message, asks for each field in turn and lets you review your answers before they are sent. Type `/decline` to refuse or `/cancel` to dismiss at any prompt. The interactive TUI, the gateway, the API server and cron jobs do not offer elicitation, so servers there are told no one can answer, and a request made during a sub-agent's tool call is declined without asking you.
 

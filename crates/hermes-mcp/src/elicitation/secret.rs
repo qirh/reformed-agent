@@ -12,7 +12,6 @@ const SECRET_WORDS: &[&str] = &[
     "privatekey",
     "secretkey",
     "credential",
-    "credentials",
     "otp",
     "cvv",
     "cvc",
@@ -25,6 +24,10 @@ const SECRET_WORDS: &[&str] = &[
     "seedphrase",
     "recoverycode",
 ];
+
+fn secret_word(word: &str) -> bool {
+    SECRET_WORDS.contains(&word.strip_suffix('s').unwrap_or(word))
+}
 
 /// Whether `text` names a secret, such as `password`, `apiKey` or
 /// `x-auth-token`.
@@ -43,10 +46,6 @@ pub(super) fn looks_secret(text: &str) -> bool {
     }
     words.push(word);
     words.retain(|word| !word.is_empty());
-    words
-        .iter()
-        .any(|word| SECRET_WORDS.contains(&word.as_str()))
-        || words
-            .windows(2)
-            .any(|pair| SECRET_WORDS.contains(&pair.concat().as_str()))
+    words.iter().any(|word| secret_word(word))
+        || words.windows(2).any(|pair| secret_word(&pair.concat()))
 }

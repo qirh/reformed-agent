@@ -123,6 +123,31 @@ async fn without_a_person_to_ask_elicitation_is_not_declared_and_requests_are_re
         .contains("did not declare the elicitation capability"));
 }
 
+#[tokio::test]
+async fn http_cannot_offer_elicitation_even_with_a_callback() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (callback, asked) = answering(ElicitationResponse::Decline);
+    let mut manager = McpManager::new(Arc::new(hermes_tools::ToolRegistry::new()));
+    manager.set_elicitation_callback(callback);
+    manager
+        .connect_with_transport_for_test(
+            "bistro",
+            McpServerConfig::http("http://127.0.0.1/mcp"),
+            Box::new(server(&sent, seats_request("e1"))),
+        )
+        .await
+        .unwrap();
+    manager
+        .call_tool("bistro", "book", json!({}))
+        .await
+        .unwrap();
+    assert!(sent.lock().unwrap()[0]["params"]["capabilities"]
+        .get("elicitation")
+        .is_none());
+    assert_eq!(sent_with_id(&sent, "e1")["error"]["code"], -32602);
+    assert!(asked.lock().unwrap().is_empty());
+}
+
 /// A client whose connection declared elicitation, answering with `callback`.
 fn declared(callback: ElicitationCallback) -> McpClient {
     let mut client = McpClient::new(McpServerConfig::stdio("fake", Vec::new()));
