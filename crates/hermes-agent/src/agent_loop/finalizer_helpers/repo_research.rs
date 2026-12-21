@@ -45,8 +45,26 @@ fn explicit_task_anchors(messages: &[Message]) -> Vec<String> {
 
 // With "Use read_file on sample.txt", the only lexical anchor is the tool
 // name. An answer can instead name the exact file the user asked us to read.
-fn answer_names_requested_read(messages: &[Message], answer: &str) -> bool {
-    let user = latest_user_content(messages).unwrap_or_default();
+// Record reads at execution. Rewrites and compression can remove or repeat user messages.
+fn completed_read_path(calls: &[ToolCall], result: &Message) -> Option<String> {
+    if result.role != MessageRole::Tool || result.name.as_deref() != Some("read_file") {
+        return None;
+    }
+    let id = result.tool_call_id.as_ref()?;
+    let call = calls
+        .iter()
+        .find(|call| &call.id == id && call.function.name == "read_file")?;
+    let body: Value = serde_json::from_str(result.content.as_deref()?).ok()?;
+    if body.get("error").is_some() || !body["result"].is_string() {
+        return None;
+    }
+    let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
+    let path = args["path"].as_str()?;
+    (!path.trim().is_empty()).then(|| path.to_owned())
+}
+
+fn answer_names_requested_read(task: &[Message], reads: &[String], answer: &str) -> bool {
+    let user = latest_user_content(task).unwrap_or_default();
     let names_file = |text: &str, path: &str| {
         text.match_indices(path).any(|(at, _)| {
             // Keep leading dots and internal spaces, even inside quotes or
@@ -58,45 +76,14 @@ fn answer_names_requested_read(messages: &[Message], answer: &str) -> bool {
                 && after.chars().next().is_none_or(char::is_whitespace)
         })
     };
-    let mut completed = HashSet::new();
-    for msg in messages
+    reads
         .iter()
-        .rev()
-        .take_while(|m| m.role != MessageRole::User)
-    {
-        if msg.role == MessageRole::Tool && msg.name.as_deref() == Some("read_file") {
-            if let (Some(id), Some(body)) = (&msg.tool_call_id, &msg.content) {
-                if serde_json::from_str::<Value>(body)
-                    .is_ok_and(|v| v.get("error").is_none() && v["result"].is_string())
-                {
-                    completed.insert(id);
-                }
-            }
-        }
-        if msg.role != MessageRole::Assistant {
-            continue;
-        }
-        for call in msg.tool_calls.iter().flatten() {
-            if call.function.name != "read_file" || !completed.contains(&call.id) {
-                continue;
-            }
-            if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
-                if let Some(path) = args["path"].as_str() {
-                    if !path.trim().is_empty()
-                        && names_file(&user, path)
-                        && names_file(answer, path)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+        .any(|path| names_file(&user, path) && names_file(answer, path))
 }
 
 fn finalizer_task_focus_requires_retry(
-    messages: &[Message],
+    task: &[Message],
+    reads: &[String],
     assistant_text: &str,
     retry_count: u32,
 ) -> bool {
@@ -106,13 +93,13 @@ fn finalizer_task_focus_requires_retry(
     if assistant_text.trim().is_empty() {
         return false;
     }
-    let anchors = explicit_task_anchors(messages);
+    let anchors = explicit_task_anchors(task);
     if anchors.is_empty() {
         return false;
     }
     let lower = assistant_text.to_ascii_lowercase();
     if (anchors.as_slice() == ["read_file"]
-        && answer_names_requested_read(messages, assistant_text))
+        && answer_names_requested_read(task, reads, assistant_text))
         || lower.contains("blocked")
         || lower.contains("unproven")
         || lower.contains("cannot verify")

@@ -28,7 +28,16 @@ fn turn() -> Vec<Message> {
 }
 
 fn retry(messages: &[Message], reply: &str) -> bool {
-    finalizer_task_focus_requires_retry(messages, reply, 0)
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == hermes_core::MessageRole::User)
+        .unwrap();
+    let turn = &messages[start..];
+    let reads = turn
+        .windows(2)
+        .filter_map(|pair| super::completed_read_path(pair[0].tool_calls.as_deref()?, &pair[1]))
+        .collect::<Vec<_>>();
+    finalizer_task_focus_requires_retry(&turn[..1], &reads, reply, 0)
 }
 
 #[test]
@@ -126,4 +135,23 @@ fn a_read_result_without_call_id_or_content_does_not_count() {
     let mut messages = turn();
     messages[2].content = None;
     assert!(retry(&messages, ANSWER));
+}
+
+#[test]
+fn a_rewrite_keeps_only_reads_from_the_opening_request() {
+    let mut messages = turn();
+    let first = crate::steer::TurnSteers::new(&messages);
+    let path = super::completed_read_path(messages[1].tool_calls.as_deref().unwrap(), &messages[2])
+        .unwrap();
+    messages.push(Message::user("Re-issue the final response now."));
+    messages.push(Message::user(PROMPT));
+    let second = crate::steer::TurnSteers::new(&messages);
+    let retry = |turn: &crate::steer::TurnSteers, reads: &[String]| {
+        finalizer_task_focus_requires_retry(turn.turn_user.as_slice(), reads, ANSWER, 0)
+    };
+    messages.clear();
+    assert!(!retry(&first, std::slice::from_ref(&path)));
+    assert!(retry(&second, &[]));
+    assert!(!retry(&second, &[path]));
+    assert!(!retry(&crate::steer::TurnSteers::new(&[]), &[]));
 }

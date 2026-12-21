@@ -930,11 +930,13 @@ fn test_task_focus_finalizer_retries_when_explicit_anchors_disappear() {
     )];
     assert!(finalizer_task_focus_requires_retry(
         &msgs,
+        &[],
         "Here is a generic repository analysis with no email evidence.",
         0
     ));
     assert!(!finalizer_task_focus_requires_retry(
         &msgs,
+        &[],
         "Gmail is blocked: not authenticated for sheawinkler@gmail.com.",
         0
     ));
@@ -956,6 +958,7 @@ fn test_finalizer_guards_read_the_words_of_an_acp_image_prompt() {
     // plain answer is not asked again.
     assert!(!finalizer_task_focus_requires_retry(
         &msgs,
+        &[],
         "Hello from the stub model.",
         0
     ));
@@ -967,6 +970,7 @@ fn test_finalizer_guards_read_the_words_of_an_acp_image_prompt() {
     let msgs = vec![Message::user(format!("__hermes_acp_parts_json__:{parts}"))];
     assert!(finalizer_task_focus_requires_retry(
         &msgs,
+        &[],
         "Hello from the stub model.",
         0
     ));
