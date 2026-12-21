@@ -17,7 +17,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md)
 
-[Install](#install) · [Use](#use) · [Against Hermes Agent](#against-hermes-agent) · [Against OpenClaw](#against-openclaw) · [Status](#status) · [Footprint](#footprint) · [What Reformed changes](#what-reformed-changes) · [Documentation](#documentation) · [Development](#development) · [Runtime features](#runtime-features) · [Credits](#credits) · [Licence](#licence)
+[Install](#install) · [Verify downloads](#verify-downloads) · [Use](#use) · [Against Hermes Agent](#against-hermes-agent) · [Against OpenClaw](#against-openclaw) · [Status](#status) · [Footprint](#footprint) · [What Reformed changes](#what-reformed-changes) · [Documentation](#documentation) · [Development](#development) · [Runtime features](#runtime-features) · [Credits](#credits) · [Licence](#licence)
 
 </div>
 
@@ -26,6 +26,8 @@ Reformed Agent is a Rust-first autonomous agent runtime based on Hermes Agent th
 ## Install
 
 ### Prebuilt binaries
+
+[Check the installer’s SHA-256 checksum](./README_QUICKSTART.md#install-the-cli) with the version-pinned commands, or [verify a release archive](#verify-downloads) before unpacking it.
 
 Linux (`x86_64`, `aarch64`, `armv7` hard float, `i686` and `riscv64`) and macOS (`x86_64` and `aarch64`):
 
@@ -74,14 +76,26 @@ Rocky Linux 9, Fedora 42). The `aarch64` packages hold the glibc build, which ne
 architecture before installing. The workflow tests `armv7` and `riscv64` under
 QEMU user emulation. We have no test results from physical boards for those targets.
 
+### Verify downloads
+
+To verify the build provenance of a current release archive, run this command
+with the name of your download. It checks both the repository and the release
+workflow that signed the attestation.
+
+```bash
+gh attestation verify reformed-agent-linux-x86_64.tar.gz --repo yungSNAT/reformed-agent --signer-workflow yungSNAT/reformed-agent/.github/workflows/release.yml
+```
+
 Before unpacking a release asset, both `install.sh` and [`scripts/install.ps1`](./scripts/install.ps1)
 verify it against the release's `SHA256SUMS` and, when `cosign` is on `PATH`, verify `SHA256SUMS`
 against its signature from this repository's release workflow for that tag. Releases after
-v0.22.0 are signed with cosign 3: verify them with cosign 3.0 or later, and use each
+v0.22.0 are signed with cosign 3: verify them with cosign 3.1.3 or later, and use each
 archive's own `<archive>.sigstore.json` bundle with `cosign verify-blob --bundle`. Set
 `HERMES_REQUIRE_SIGNATURE=true` to refuse any install that cannot be verified that way.
 `install.sh` refuses a cosign older than 3.1.3 (2.6.5 on the 2 line), which can accept a
 forged signature bundle.
+
+### Installed command and updates
 
 The installers, Homebrew and the default Cargo build provide `reformed`.
 The default home directory is `~/.reformed-agent`. To build the compatibility
@@ -102,14 +116,6 @@ the per-archive bundles or the build provenance attestations below. It runs the 
 update running at the same time, Homebrew, Nix, cargo and system-package installs, and
 Windows; use the installers or the package manager for those. `reformed update` alone
 only reports whether a newer release exists, and names the repository it checked.
-
-To verify the build provenance of a current release archive, run this command
-with the name of your download. It checks both the repository and the release
-workflow that signed the attestation.
-
-```bash
-gh attestation verify reformed-agent-linux-x86_64.tar.gz --repo yungSNAT/reformed-agent --signer-workflow yungSNAT/reformed-agent/.github/workflows/release.yml
-```
 
 ### Container image
 

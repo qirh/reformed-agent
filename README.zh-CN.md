@@ -16,6 +16,8 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md)
 
+[安装](#安装) · [验证下载文件](#验证下载文件)
+
 </div>
 
 > 本文是 [README.md](README.md) 的精简译文；英文 README 内容完整，并始终保持最新。
@@ -34,6 +36,8 @@ Reformed Agent 是基于 Hermes Agent 的 Rust 优先自主代理运行时，可
 ## 安装
 
 ### 预编译二进制文件
+
+使用指定版本的命令[核对安装脚本的 SHA-256 校验值](./README_QUICKSTART.md#install-the-cli)，或在解压前[验证下载的压缩包](#验证下载文件)。
 
 Linux（`x86_64`、`aarch64`、硬浮点 `armv7`、`i686` 和 `riscv64`）及 macOS（`x86_64` 和 `aarch64`）
 
@@ -67,17 +71,21 @@ rpm -U reformed-agent-linux-x86_64.rpm      # Fedora, Rocky Linux, RHEL
 
 `x86_64` 包使用静态 musl 构建，可安装在任何 glibc 系统上；`aarch64` 包使用 glibc 构建，需要 glibc 2.39 或更高版本。安装前请先用 `SHA256SUMS` 校验文件。卸载命令为 `dpkg --purge reformed-agent` 或 `rpm -e reformed-agent`。这些包不运行任何脚本。
 
-**校验与签名。** `install.sh` 和 [`scripts/install.ps1`](./scripts/install.ps1) 在解包前会用发布中的 `SHA256SUMS` 校验文件；如果 `PATH` 中有 `cosign`，还会校验 `SHA256SUMS` 的签名。v0.22.0 之后的版本使用 cosign 3 签名，请用 cosign 3.0 或更高版本校验。设置 `HERMES_REQUIRE_SIGNATURE=true` 后，无法通过这种方式校验的安装会被拒绝。`install.sh` 会拒绝低于 3.1.3 的 cosign（2.x 系列为低于 2.6.5），因为旧版本可能接受伪造的签名包。
-
-安装程序和 Homebrew 安装的命令是 `reformed`，默认主目录为 `~/.reformed-agent`。
-
-**原地更新。** 在 Linux 或 macOS 上运行 `reformed update --apply`。它只安装由 `yungSNAT/reformed-agent` 发布工作流签名的版本，需要 `PATH` 中有 cosign 3.1.3 或更高版本（2.x 系列为 2.6.5 或更高版本），并把旧二进制文件保留为 `reformed.previous`。它会拒绝预发布版本、降级和主版本变更，也不会更新由 Homebrew、Nix、cargo 或系统包管理器安装的副本，且不支持 Windows；这些情况请使用安装程序或包管理器。只运行 `reformed update` 时，仅报告是否有新版本。
+### 验证下载文件
 
 验证当前版本的构建来源时，请将示例中的文件名换成下载的压缩包名称。此命令会核对仓库和签署来源证明的发布工作流。
 
 ```bash
 gh attestation verify reformed-agent-linux-x86_64.tar.gz --repo yungSNAT/reformed-agent --signer-workflow yungSNAT/reformed-agent/.github/workflows/release.yml
 ```
+
+**校验与签名。** `install.sh` 和 [`scripts/install.ps1`](./scripts/install.ps1) 在解包前会用发布中的 `SHA256SUMS` 校验文件；如果 `PATH` 中有 `cosign`，还会校验 `SHA256SUMS` 的签名。v0.22.0 之后的版本使用 cosign 3 签名，请用 cosign 3.1.3 或更高版本校验。设置 `HERMES_REQUIRE_SIGNATURE=true` 后，无法通过这种方式校验的安装会被拒绝。`install.sh` 会拒绝低于 3.1.3 的 cosign（2.x 系列为低于 2.6.5），因为旧版本可能接受伪造的签名包。
+
+### 安装的命令与更新
+
+安装程序和 Homebrew 安装的命令是 `reformed`，默认主目录为 `~/.reformed-agent`。
+
+**原地更新。** 在 Linux 或 macOS 上运行 `reformed update --apply`。它只安装由 `yungSNAT/reformed-agent` 发布工作流签名的版本，需要 `PATH` 中有 cosign 3.1.3 或更高版本（2.x 系列为 2.6.5 或更高版本），并把旧二进制文件保留为 `reformed.previous`。它会拒绝预发布版本、降级和主版本变更，也不会更新由 Homebrew、Nix、cargo 或系统包管理器安装的副本，且不支持 Windows；这些情况请使用安装程序或包管理器。只运行 `reformed update` 时，仅报告是否有新版本。
 
 ### 容器镜像
 
