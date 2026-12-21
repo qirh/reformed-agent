@@ -151,7 +151,15 @@ fn attach_static_headers(
     (req, attached)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Options controlling authentication headers and ephemeral environment
+/// overrides for an HTTP MCP server reachability probe.
+pub(crate) struct McpHttpProbeOptions<'a> {
+    pub(crate) allow_auth: bool,
+    pub(crate) is_oauth: bool,
+    pub(crate) headers: &'a BTreeMap<String, String>,
+    pub(crate) env_overrides: Option<&'a BTreeMap<String, String>>,
+}
+
 async fn execute_probe_request(
     client: &reqwest::Client,
     config_dir: &Path,
@@ -159,24 +167,22 @@ async fn execute_probe_request(
     srv: &str,
     url: &str,
     target: ValidatedMcpProbeUrl,
-    allow_auth: bool,
-    is_oauth: bool,
-    headers: &BTreeMap<String, String>,
-    env_overrides: Option<&BTreeMap<String, String>>,
+    opts: &McpHttpProbeOptions<'_>,
 ) -> (McpProbeOutcome, Option<reqwest::StatusCode>) {
     let mut req = client
         .get(target.request_url)
         .timeout(std::time::Duration::from_secs(5));
     let mut credentials_sent = false;
-    if !allow_auth {
+    if !opts.allow_auth {
         println!("  Auth: withheld (server is disabled)");
     } else if target.allows_bearer_auth {
-        if !headers.is_empty() {
-            let (next_req, sent_headers) = attach_static_headers(req, headers, env_overrides);
+        if !opts.headers.is_empty() {
+            let (next_req, sent_headers) =
+                attach_static_headers(req, opts.headers, opts.env_overrides);
             req = next_req;
             credentials_sent |= sent_headers;
         }
-        if is_oauth || headers.is_empty() {
+        if opts.is_oauth || opts.headers.is_empty() {
             let (next_req, sent_bearer) =
                 attach_bound_mcp_auth(req, config_dir, mcp_auth_path, srv, url).await;
             req = next_req;
@@ -188,8 +194,13 @@ async fn execute_probe_request(
     match req.send().await {
         Ok(resp) => {
             let code = resp.status();
-            let outcome =
-                classify_http_probe_status(srv, url, code.as_u16(), is_oauth, credentials_sent);
+            let outcome = classify_http_probe_status(
+                srv,
+                url,
+                code.as_u16(),
+                opts.is_oauth,
+                credentials_sent,
+            );
             (outcome, Some(code))
         }
         // The error would otherwise print the unredacted URL.
@@ -218,32 +229,17 @@ fn print_probe_outcome(outcome: &McpProbeOutcome, status_code: Option<reqwest::S
 
 /// Probes an HTTP MCP server with optional custom headers and ephemeral environment
 /// overrides (for probe-before-write secret rotation), returning the structured outcome.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_mcp_http_server_with_headers(
     client: &reqwest::Client,
     config_dir: &Path,
     mcp_auth_path: &Path,
     srv: &str,
     url: &str,
-    allow_auth: bool,
-    is_oauth: bool,
-    headers: &BTreeMap<String, String>,
-    env_overrides: Option<&BTreeMap<String, String>>,
+    opts: &McpHttpProbeOptions<'_>,
 ) -> Result<McpProbeOutcome, AgentError> {
     let target = validate_mcp_probe_url(url)?;
-    let (outcome, _) = execute_probe_request(
-        client,
-        config_dir,
-        mcp_auth_path,
-        srv,
-        url,
-        target,
-        allow_auth,
-        is_oauth,
-        headers,
-        env_overrides,
-    )
-    .await;
+    let (outcome, _) =
+        execute_probe_request(client, config_dir, mcp_auth_path, srv, url, target, opts).await;
     Ok(outcome)
 }
 
@@ -259,6 +255,12 @@ pub(crate) async fn probe_mcp_http_server_with_entry_in(
     let client = build_probe_client_builder(&target)
         .build()
         .map_err(|err| AgentError::Io(format!("failed to build HTTP probe client: {err}")))?;
+    let opts = McpHttpProbeOptions {
+        allow_auth: entry.enabled,
+        is_oauth: entry.uses_oauth(),
+        headers: &entry.headers,
+        env_overrides: dotenv_map,
+    };
     let (outcome, status_code) = execute_probe_request(
         &client,
         config_dir,
@@ -266,10 +268,7 @@ pub(crate) async fn probe_mcp_http_server_with_entry_in(
         &entry.name,
         url,
         target,
-        entry.enabled,
-        entry.uses_oauth(),
-        &entry.headers,
-        dotenv_map,
+        &opts,
     )
     .await;
     print_probe_outcome(&outcome, status_code);
@@ -287,19 +286,14 @@ async fn probe_validated_mcp_http_server(
     allow_auth: bool,
 ) -> Result<(), AgentError> {
     let empty_headers = BTreeMap::new();
-    let (outcome, status_code) = execute_probe_request(
-        client,
-        config_dir,
-        mcp_auth_path,
-        srv,
-        url,
-        target,
+    let opts = McpHttpProbeOptions {
         allow_auth,
-        false,
-        &empty_headers,
-        None,
-    )
-    .await;
+        is_oauth: false,
+        headers: &empty_headers,
+        env_overrides: None,
+    };
+    let (outcome, status_code) =
+        execute_probe_request(client, config_dir, mcp_auth_path, srv, url, target, &opts).await;
     print_probe_outcome(&outcome, status_code);
     Ok(())
 }

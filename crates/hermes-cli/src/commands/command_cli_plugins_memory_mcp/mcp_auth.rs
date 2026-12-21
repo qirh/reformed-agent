@@ -22,7 +22,7 @@ mod storage;
 
 pub(crate) use probe::{
     build_probe_client_builder, probe_mcp_http_server_with_entry_in,
-    probe_mcp_http_server_with_headers, McpProbeOutcome,
+    probe_mcp_http_server_with_headers, McpHttpProbeOptions, McpProbeOutcome,
 };
 #[cfg(test)]
 pub(crate) use probe::{

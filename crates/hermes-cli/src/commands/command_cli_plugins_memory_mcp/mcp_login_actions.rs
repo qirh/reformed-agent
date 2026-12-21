@@ -540,16 +540,19 @@ async fn probe_rotated_http_entry(
         .build()
         .map_err(|err| hermes_core::AgentError::Io(format!("failed to build HTTP probe: {err}")))?;
     let mcp_auth_path = config_dir.join(mcp_auth::MCP_AUTH_FILENAME);
+    let probe_opts = mcp_auth::McpHttpProbeOptions {
+        allow_auth: entry.enabled,
+        is_oauth: entry.uses_oauth(),
+        headers: &entry.headers,
+        env_overrides: Some(ephemeral_env),
+    };
     match mcp_auth::probe_mcp_http_server_with_headers(
         &client,
         config_dir,
         &mcp_auth_path,
         &entry.name,
         &expanded_url,
-        entry.enabled,
-        entry.uses_oauth(),
-        &entry.headers,
-        Some(ephemeral_env),
+        &probe_opts,
     )
     .await?
     {
@@ -620,3 +623,6 @@ async fn handle_mcp_login(
 #[cfg(test)]
 #[path = "mcp_hardening_tests.rs"]
 mod mcp_hardening_tests;
+#[cfg(test)]
+#[path = "mcp_rotation_tests.rs"]
+mod mcp_rotation_tests;
