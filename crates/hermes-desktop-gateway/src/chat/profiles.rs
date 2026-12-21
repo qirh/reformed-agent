@@ -440,7 +440,10 @@ mod tests {
         std::fs::write(&id_path, "valid-id-1\n").expect("write install_id");
         assert_eq!(install_id(dir.path()), "valid-id-1");
 
-        std::fs::write(&id_path, "x".repeat(MAX_INSTALL_ID_BYTES + 1)).expect("write huge");
+        let padded = format!("{:<4096}", "valid-id-1");
+        std::fs::write(&id_path, &padded).expect("write exact limit");
+        assert_eq!(install_id(dir.path()), "valid-id-1");
+        std::fs::write(&id_path, padded + "\n").expect("write past limit");
         assert_eq!(install_id(dir.path()), "");
 
         std::fs::write(

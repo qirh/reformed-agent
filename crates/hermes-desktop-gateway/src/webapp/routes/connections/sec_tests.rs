@@ -59,15 +59,16 @@ fn store_guard_rejects_oversized_fifo_and_foreign_owner_and_tightens_mode() {
     let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "store permissions were not tightened");
 
-    // A store of many KiB, well under the limit, is read.
-    let padded = format!("{{\"connections\":[]}}{}", " ".repeat(64 * 1024));
-    write_with_mode(&path, padded.as_bytes(), 0o600);
+    // Keep the 4 MiB limit independent of the implementation constant.
+    let mut padded = br#"{"connections":[]}"#.to_vec();
+    padded.resize(4_194_304, b' ');
+    write_with_mode(&path, &padded, 0o600);
     let (doc, corrupt) = read_doc(&path).expect("read padded store");
     assert!(doc.is_some() && !corrupt, "expected padded doc");
 
     // Oversized store is refused before loading unbounded memory.
-    let big = vec![b' '; MAX_STORE_BYTES + 1];
-    write_with_mode(&path, &big, 0o600);
+    padded.push(b' ');
+    write_with_mode(&path, &padded, 0o600);
     assert!(
         matches!(read_doc(&path), Err(StoreError::Busy(msg)) if msg.contains("too large")),
         "oversized store should be refused"
@@ -81,6 +82,10 @@ fn store_guard_rejects_oversized_fifo_and_foreign_owner_and_tightens_mode() {
     );
 
     // FIFO is opened non-blocking and rejected as non-regular without hanging.
+    let flags = crate::bounded_read::PRIVATE_OPEN_FLAGS;
+    assert_ne!(flags & libc::O_NONBLOCK, 0, "opening the FIFO would block");
+    assert_ne!(flags & libc::O_NOFOLLOW, 0);
+    assert_ne!(flags & libc::O_CLOEXEC, 0);
     let fifo = dir.path().join("fifo-store.json");
     let status = Command::new("mkfifo")
         .arg(&fifo)
@@ -90,6 +95,41 @@ fn store_guard_rejects_oversized_fifo_and_foreign_owner_and_tightens_mode() {
     assert!(
         matches!(read_doc(&fifo), Err(StoreError::Busy(_))),
         "fifo store should be refused"
+    );
+}
+
+#[test]
+fn store_write_checks_the_pretty_json_size_before_backup_or_replacement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(STORE_NAME);
+    let mut doc = obj(json!({"connections": [], "padding": ""}));
+    let overhead = serde_json::to_vec_pretty(&doc)
+        .expect("empty encoding")
+        .len();
+    let padding = "x".repeat(MAX_STORE_BYTES - overhead);
+    doc.insert("padding".into(), Value::String(padding.clone()));
+    write_doc(&path, &doc, false).expect("write exactly 4 MiB");
+    let original = std::fs::read(&path).expect("read original");
+    assert_eq!(original.len(), MAX_STORE_BYTES);
+    assert_eq!(
+        read_doc(&path).expect("read exact limit"),
+        (Some(doc.clone()), false)
+    );
+
+    doc.insert("padding".into(), Value::String(padding + "x"));
+    assert!(serde_json::to_vec(&doc).expect("compact encoding").len() < MAX_STORE_BYTES);
+    for corrupt in [false, true] {
+        assert!(matches!(
+            write_doc(&path, &doc, corrupt),
+            Err(StoreError::Refused(_))
+        ));
+        assert_eq!(std::fs::read(&path).expect("unchanged store"), original);
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .expect("store directory")
+            .count(),
+        1
     );
 }
 
@@ -183,6 +223,9 @@ fn judge_address_blocks_ssrf_reserved_ipv4_and_ipv6_ranges() {
 
     let allowed = [
         "1.1.1.1",
+        "99.64.0.1",
+        "100.63.255.255",
+        "100.128.0.1",
         "192.0.1.1",
         "198.17.255.254",
         "198.20.0.1",
@@ -199,6 +242,8 @@ fn judge_address_blocks_ssrf_reserved_ipv4_and_ipv6_ranges() {
     // Fake-IP DNS answers (198.18.0.0/15) and local-use NAT64 are private: allowed with the
     // entry's consent only.
     let private = [
+        "100.64.0.0",
+        "100.127.255.255",
         "198.18.0.1",
         "198.19.255.254",
         "64:ff9b:1::1",
@@ -215,6 +260,33 @@ fn judge_address_blocks_ssrf_reserved_ipv4_and_ipv6_ranges() {
             "{raw} refused with consent"
         );
     }
+}
+
+#[test]
+fn gateway_path_can_contain_a_scheme_delimiter() {
+    let url = super::normalize_url("example.test/path://segment").expect("gateway path");
+    assert_eq!(url.as_str(), "http://example.test/path://segment");
+}
+
+#[test]
+fn blank_token_keeps_the_original_only_at_the_same_address() {
+    let payload = obj(json!({"token": "  "}));
+    let saved = super::envelope("sample");
+    let kept = obj(json!({"token": saved}));
+    assert_eq!(
+        super::resolve_saved_token(&payload, Some(&kept), true).expect("retain token"),
+        saved
+    );
+    assert_eq!(
+        super::resolve_saved_token(&payload, None, false),
+        Err(StoreError::Refused(
+            "Remote gateway session token is required.".into()
+        ))
+    );
+    assert!(matches!(
+        super::resolve_saved_token(&payload, None, true),
+        Err(StoreError::Refused(message)) if message.contains("moved to another address")
+    ));
 }
 
 #[test]
@@ -241,6 +313,8 @@ fn own_address_parses_ipv6_brackets_and_default_http_port() {
         "[::1]extra",
         "[::1]:0",
         "[::1]:abc",
+        "[::1]:+80",
+        "localhost:+80",
         "[bad]:80",
         ":8080",
         "127.0.0.1:0",

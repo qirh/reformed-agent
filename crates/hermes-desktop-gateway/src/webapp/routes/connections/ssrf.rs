@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use axum::http::{header, HeaderMap};
 
 use super::{refused, StoreError, CONNECT_TIMEOUT};
+use crate::webapp::settings::parse_nonzero_port;
 
 fn has_valid_scheme(raw: &str) -> bool {
     raw.split_once("://").is_some_and(|(scheme, _)| {
@@ -211,10 +212,6 @@ pub(crate) fn judged(
         }
     }
     Ok(addrs)
-}
-
-fn parse_nonzero_port(port: &str) -> Option<u16> {
-    port.parse::<u16>().ok().filter(|&p| p != 0)
 }
 
 fn parse_optional_port(tail: &str) -> Option<u16> {

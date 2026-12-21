@@ -160,22 +160,29 @@ fn is_wildcard(host: &str) -> bool {
     matches!(host, "0.0.0.0" | "::")
 }
 
-fn valid_port(port: &str) -> bool {
-    port.parse::<u16>().is_ok_and(|n| n != 0)
+pub(super) fn parse_nonzero_port(port: &str) -> Option<u16> {
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|&value| value != 0)
 }
 
 fn valid_public_authority(authority: &str) -> bool {
     if let Some(rest) = authority.strip_prefix('[') {
         return rest.split_once(']').is_some_and(|(addr, tail)| {
             addr.parse::<Ipv6Addr>().is_ok()
-                && (tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port))
+                && (tail.is_empty()
+                    || tail
+                        .strip_prefix(':')
+                        .and_then(parse_nonzero_port)
+                        .is_some())
         });
     }
     if authority.contains(['[', ']']) {
         return false;
     }
     match authority.split_once(':') {
-        Some((host, port)) => !host.is_empty() && valid_port(port),
+        Some((host, port)) => !host.is_empty() && parse_nonzero_port(port).is_some(),
         None => !authority.is_empty(),
     }
 }
@@ -362,6 +369,8 @@ mod tests {
             "http://[::1",
             "http://[::1]extra",
             "http://[::1]:0",
+            "http://[::1]:+80",
+            "http://hermes.example:+80",
             "http://[127.0.0.1]",
             "http://[]",
             "http://foo]bar",

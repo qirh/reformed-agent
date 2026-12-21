@@ -134,23 +134,22 @@ fn collect_roster_rows(agents: Option<&Value>) -> Result<Vec<Map<String, Value>>
     Ok(by_key.into_values().collect())
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
+#[cfg(any(windows, test))]
+fn is_windows_reparse_point(attributes: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 fn ensure_roster_dir(root: &Path) -> Result<PathBuf, String> {
     let dir = root.join("bot_relay");
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() || is_windows_reparse_point(&meta) {
+            #[cfg(windows)]
+            let reparse =
+                is_windows_reparse_point(std::os::windows::fs::MetadataExt::file_attributes(&meta));
+            #[cfg(not(windows))]
+            let reparse = false;
+            if meta.file_type().is_symlink() || !meta.is_dir() || reparse {
                 return Err("bot_relay must be a real directory, not a symlink".into());
             }
             Ok(dir)
@@ -159,7 +158,7 @@ fn ensure_roster_dir(root: &Path) -> Result<PathBuf, String> {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Ok(dir)
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(format!("cannot inspect bot_relay: {err}")),
     }
 }
 
@@ -202,7 +201,7 @@ fn create_private(path: &Path) -> std::io::Result<()> {
                 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                 std::fs::OpenOptions::new()
                     .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .custom_flags(crate::bounded_read::PRIVATE_OPEN_FLAGS)
                     .open(path)?
                     .set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
@@ -224,6 +223,12 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_directory_attributes_distinguish_junctions_from_ordinary_directories() {
+        assert!(is_windows_reparse_point(0x0410));
+        assert!(!is_windows_reparse_point(0x0010));
+    }
 
     #[test]
     fn write_roster_keeps_max_agents_and_refuses_more() {
@@ -260,7 +265,8 @@ mod tests {
         assert!(write_roster(&file_root, None).is_err());
 
         let bad_root = Path::new("invalid\0root");
-        assert!(ensure_roster_dir(bad_root).is_err());
+        let err = ensure_roster_dir(bad_root).expect_err("invalid root");
+        assert!(err.contains("cannot inspect bot_relay"), "{err}");
 
         #[cfg(windows)]
         {

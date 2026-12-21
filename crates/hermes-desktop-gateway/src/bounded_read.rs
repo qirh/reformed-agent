@@ -4,6 +4,11 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+/// Open a private store without following links, waiting for FIFO writers or leaking the descriptor.
+#[cfg(unix)]
+pub(crate) const PRIVATE_OPEN_FLAGS: libc::c_int =
+    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
 /// Up to `max_bytes` of `reader`; `InvalidData` when it holds more.
 pub(crate) fn read_bounded(reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);

@@ -39,10 +39,9 @@ fn tighten_store_permissions(file: &File, meta: &std::fs::Metadata) -> Result<()
 }
 
 fn open_store_file(path: &Path) -> Result<Option<File>, StoreError> {
-    const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     match OpenOptions::new()
         .read(true)
-        .custom_flags(OPEN_FLAGS)
+        .custom_flags(crate::bounded_read::PRIVATE_OPEN_FLAGS)
         .open(path)
     {
         Ok(file) => Ok(Some(file)),
@@ -122,10 +121,13 @@ pub(super) fn write_doc(
     doc: &Map<String, Value>,
     corrupt: bool,
 ) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec_pretty(doc).map_err(|_| refused("unserialisable store"))?;
+    if bytes.len() > MAX_STORE_BYTES {
+        return Err(refused("Gateway connections store exceeds 4 MiB."));
+    }
     if corrupt {
         backup_corrupt_store(path)?;
     }
-    let bytes = serde_json::to_vec_pretty(doc).map_err(|_| refused("unserialisable store"))?;
     let mut temp = path.as_os_str().to_owned();
     temp.push(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
     let temp = PathBuf::from(temp);
