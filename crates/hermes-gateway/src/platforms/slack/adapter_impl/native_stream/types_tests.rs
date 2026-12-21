@@ -38,6 +38,75 @@ async fn mount_failed_start(server: &MockServer, stop: &serde_json::Value) {
 }
 
 #[tokio::test]
+async fn both_starts_reject_unsplittable_characters_before_sending_a_prefix() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    for (limit, valid, invalid) in [(1, "a", "é"), (2, "é", "界"), (3, "界", "🍎")] {
+        ensure_chunk_capacity(valid, limit).unwrap();
+        let req = SlackStartStreamRequest::new("C1")
+            .with_max_chunk_bytes(limit)
+            .with_initial_text(format!("{valid}{invalid}"));
+        let direct = adapter.start_stream(&req).await.unwrap_err();
+        let unified = adapter.start_or_fallback_stream(&req).await.unwrap_err();
+        for err in [direct, unified] {
+            assert!(matches!(err, SlackStreamStartError::Request(_)));
+            assert!(err
+                .to_string()
+                .contains(&format!("{limit}-byte chunk limit")));
+        }
+    }
+    ensure_chunk_capacity("🍎", 4).unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn direct_append_and_stop_reject_oversized_characters_before_delivery() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    let start = json!({"channel":"C1"});
+    let ok = json!({"ok":true,"ts":"1.0"});
+    mount_json_posts(&server, &[("/chat.startStream", start, ok)]).await;
+    let req = SlackStartStreamRequest::new("C1").with_max_chunk_bytes(1);
+    let mut handle = adapter.start_stream(&req).await.unwrap();
+    let stop = SlackStopStreamOptions::new().with_final_text("aé");
+    let append = adapter.append_stream(&mut handle, "aé").await.unwrap_err();
+    let finish = adapter.stop_stream(&mut handle, &stop).await.unwrap_err();
+    for err in [append, finish] {
+        assert!(err.to_string().contains("1-byte chunk limit"));
+    }
+    assert!(!handle.is_stopped());
+    assert!(handle.streamed_content().is_empty());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn session_byte_limit_rejection_preserves_the_buffer_in_both_modes() {
+    for response in [
+        json!({"ok":true,"ts":"1.0"}),
+        json!({"ok":false,"error":"unknown_method"}),
+    ] {
+        let server = MockServer::start().await;
+        let adapter = test_slack_adapter(server.uri());
+        let start = json!({"channel":"C1"});
+        mount_json_posts(&server, &[("/chat.startStream", start, response)]).await;
+        let req = SlackStartStreamRequest::new("C1")
+            .with_max_chunk_bytes(2)
+            .with_buffer_threshold_bytes(2);
+        let mut session = adapter.start_or_fallback_stream(&req).await.unwrap();
+        session.append("a").await.unwrap();
+        let stop = SlackStopStreamOptions::new().with_final_text("b界");
+        let append = session.append("b界").await.unwrap_err();
+        let finish = session.finish(&stop).await.unwrap_err();
+        for err in [append, finish] {
+            assert!(err.to_string().contains("2-byte chunk limit"));
+        }
+        assert_eq!(session.pending_bytes(), 1);
+        assert!(session.delivered_content().is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn first_fallback_post_failure_has_no_progress_to_resume() {
     let server = MockServer::start().await;
     let adapter = test_slack_adapter(server.uri());

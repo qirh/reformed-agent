@@ -255,12 +255,9 @@ async fn start_stream_splits_oversized_initial_text() {
     assert_eq!(handle.chunks_sent(), 2);
 }
 
-#[tokio::test]
-async fn start_stream_stops_open_stream_when_extra_initial_chunk_fails() {
-    let server = MockServer::start().await;
-    let adapter = test_slack_adapter(server.uri());
+async fn mount_partial_native_start(server: &MockServer) {
     mount_json_posts(
-        &server,
+        server,
         &[
             (
                 "/chat.startStream",
@@ -280,15 +277,36 @@ async fn start_stream_stops_open_stream_when_extra_initial_chunk_fails() {
         ],
     )
     .await;
+}
 
+#[tokio::test]
+async fn both_starts_retain_the_stopped_prefix_after_an_initial_append_failure() {
+    let text = "alpha\nbeta";
     let req = SlackStartStreamRequest::new("C7")
-        .with_initial_text("alpha\nbeta")
+        .with_initial_text(text)
         .with_max_chunk_bytes(6);
-    let err = adapter
-        .start_stream(&req)
-        .await
-        .expect_err("extra initial chunk failure must propagate");
-    assert!(err.to_string().contains("internal"));
+    for unified in [false, true] {
+        let server = MockServer::start().await;
+        let adapter = test_slack_adapter(server.uri());
+        mount_partial_native_start(&server).await;
+        let err = if unified {
+            adapter.start_or_fallback_stream(&req).await.unwrap_err()
+        } else {
+            adapter.start_stream(&req).await.unwrap_err()
+        };
+        assert!(std::error::Error::source(&err)
+            .unwrap()
+            .to_string()
+            .contains("internal"));
+        assert!(err.to_string().contains("Partial native delivery"));
+        assert!(!format!("{err:?}").contains("alpha"));
+        let SlackStreamStartError::PartialNative { handle, .. } = err else {
+            panic!("expected a stopped stream");
+        };
+        assert!(handle.is_stopped());
+        assert_eq!(handle.ts(), "7.02");
+        assert_eq!(text.strip_prefix(handle.streamed_content()), Some("beta"));
+    }
 }
 
 #[tokio::test]

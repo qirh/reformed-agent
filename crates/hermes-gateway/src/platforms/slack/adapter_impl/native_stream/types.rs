@@ -331,6 +331,17 @@ pub(super) fn normalize_optional_field(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|item| !item.is_empty())
 }
 
+// The shared splitter always emits at least one whole character. Only limits
+// below four bytes can exclude a UTF-8 character.
+pub(super) fn ensure_chunk_capacity(text: &str, limit: usize) -> Result<(), GatewayError> {
+    if matches!(limit, 1..=3) && text.chars().any(|ch| ch.len_utf8() > limit) {
+        return Err(GatewayError::SendFailed(format!(
+            "Slack stream character exceeds the {limit}-byte chunk limit"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_start_request(
     request: &SlackStartStreamRequest,
 ) -> Result<&str, GatewayError> {
@@ -341,15 +352,13 @@ pub(super) fn validate_start_request(
         ));
     }
     let max_total = request.effective_max_total_bytes();
-    if request
-        .initial_text
-        .as_deref()
-        .is_some_and(|initial| initial.len() > max_total)
-    {
+    let initial = request.initial_text.as_deref().unwrap_or_default();
+    if initial.len() > max_total {
         return Err(GatewayError::SendFailed(
             "Slack stream initial text exceeds maximum total byte budget".into(),
         ));
     }
+    ensure_chunk_capacity(initial, request.effective_chunk_bytes())?;
     Ok(channel)
 }
 

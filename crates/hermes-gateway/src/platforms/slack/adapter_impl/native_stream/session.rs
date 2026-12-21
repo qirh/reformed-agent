@@ -401,6 +401,7 @@ impl<'adapter> SlackStreamSession<'adapter> {
                 "Slack stream exceeded maximum total byte budget".into(),
             ));
         }
+        super::ensure_chunk_capacity(incoming, self.chunk_limit_bytes)?;
         if let SessionBackend::Native(handle) = &self.backend {
             super::ensure_native_character_limit(&[
                 handle.streamed_content(),

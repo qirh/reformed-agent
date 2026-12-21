@@ -15,8 +15,9 @@ mod types;
 pub use session::{SlackStreamMode, SlackStreamSession, SlackStreamState, SlackStreamSummary};
 pub(super) use types::NativeStreamCapabilityCache;
 use types::{
-    decode_stream_response, normalize_optional_field, parse_retry_after_header,
-    validate_start_request, validate_stop_blocks, StreamApiError, MAX_STREAM_RESPONSE_BYTES,
+    decode_stream_response, ensure_chunk_capacity, normalize_optional_field,
+    parse_retry_after_header, validate_start_request, validate_stop_blocks, StreamApiError,
+    MAX_STREAM_RESPONSE_BYTES,
 };
 pub use types::{
     SlackNativeStreamHandle, SlackStartStreamRequest, SlackStopStreamOptions,
@@ -27,6 +28,12 @@ pub use types::{
 /// Recover a partially delivered start without reposting accepted text.
 pub enum SlackStreamStartError<'adapter> {
     Request(GatewayError),
+    /// Cleanup succeeded. Strip the stopped handle's `streamed_content` from
+    /// the initial text before delivering the remaining suffix separately.
+    PartialNative {
+        append: GatewayError,
+        handle: Box<SlackNativeStreamHandle>,
+    },
     /// Retry `flush` or `finish` on this session to deliver the remaining text.
     PartialFallback {
         error: GatewayError,
@@ -50,6 +57,7 @@ impl fmt::Display for SlackStreamStartError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(error) => error.fmt(f),
+            Self::PartialNative { append, .. } => write!(f, "Partial native delivery: {append}"),
             Self::PartialFallback { error, .. } => write!(f, "Partial fallback delivery: {error}"),
             Self::Unclosed { append, stop, .. } => {
                 write!(f, "{append}. Stream cleanup failed: {stop}")
@@ -69,7 +77,7 @@ impl std::error::Error for SlackStreamStartError<'_> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Request(error) | Self::PartialFallback { error, .. } => Some(error),
-            Self::Unclosed { append, .. } => Some(append),
+            Self::PartialNative { append, .. } | Self::Unclosed { append, .. } => Some(append),
         }
     }
 }
@@ -163,6 +171,7 @@ fn ensure_handle_budget(
             "Slack native stream exceeded maximum total byte budget".into(),
         ));
     }
+    ensure_chunk_capacity(incoming, handle.max_chunk_bytes)?;
     ensure_native_character_limit(&[&handle.streamed_content, incoming])
 }
 
@@ -400,7 +409,10 @@ impl SlackAdapter {
                         handle: Box::new(handle),
                     });
                 }
-                return Err(append.into());
+                return Err(SlackStreamStartError::PartialNative {
+                    append,
+                    handle: Box::new(handle),
+                });
             }
         }
         Ok(handle)
