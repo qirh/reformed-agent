@@ -394,7 +394,13 @@ fn windows_path_forms_are_checked_before_filesystem_lookup() {
     assert_eq!(without_verbatim_drive(r"\\?\C:\work"), r"C:\work");
     assert_eq!(without_verbatim_drive(r"D:\work"), r"D:\work");
     assert!(check_windows_form(r"\\?\C:\work").is_ok());
-    for path in [r"\\.\device", r"C:relative", r"C:\work:stream"] {
+    assert!(check_windows_form(r"work\report.txt").is_ok());
+    for path in [
+        r"\\.\device",
+        r"C:relative",
+        r"C:\work:stream",
+        r"work\report.txt:stream",
+    ] {
         assert!(check_windows_form(path).is_err(), "{path}");
     }
 }
