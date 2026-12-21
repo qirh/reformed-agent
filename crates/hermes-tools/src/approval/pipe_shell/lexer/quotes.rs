@@ -108,7 +108,9 @@ impl Lexer<'_> {
         let at = self.pos;
         // A continued line can split the opening of a command substitution.
         let continued = self.bytes[self.pos + 1..self.end]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take_while(|pair| *pair == b"\\\n")
             .count();
         self.pos += 2 * continued;
