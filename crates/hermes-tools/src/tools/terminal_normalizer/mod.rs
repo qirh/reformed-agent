@@ -110,7 +110,15 @@ fn maybe_prepend_diagnostic_header(rendered: &mut Vec<String>, text: &str, was_c
     // A second pass sees only the surviving lines. Keep the original totals.
     if rendered.get(index).is_some_and(|line| {
         line.ends_with(']')
-            && ["[tests: ", "[diff: ", "[build: "].iter().any(|prefix| {
+            && [
+                "[tests: ",
+                "[suites: ",
+                "[packages: ",
+                "[diff: ",
+                "[build: ",
+            ]
+            .iter()
+            .any(|prefix| {
                 line.strip_prefix(prefix)
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             })

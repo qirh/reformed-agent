@@ -214,7 +214,7 @@ impl TestTracker {
             );
             return true;
         }
-        if let Some((passed, failed, skipped)) = super::nextest_counts(trimmed) {
+        if let Some((passed, failed, skipped)) = super::nextest_counts(trimmed, false) {
             self.record(passed, failed, skipped);
             return true;
         }

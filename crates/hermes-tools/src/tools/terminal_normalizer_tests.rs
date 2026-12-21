@@ -392,6 +392,22 @@ fn recompaction_keeps_the_original_total_after_summary_lines_are_omitted() {
 }
 
 #[test]
+fn repeated_compaction_keeps_one_suite_or_package_badge() {
+    for (command, summary, label) in [
+        ("jest", "Test Suites: 1 failed, 1 total", "suites"),
+        ("go test", "FAIL\tpkg/c\t0.03s", "packages"),
+    ] {
+        let mut stream = (0..100).map(|i| format!("{i:0100}\n")).collect::<String>();
+        stream.push_str(summary);
+        for _ in 0..2 {
+            stream = normalize_terminal_stream_with_command(command, 0, &stream, false);
+            let badge = format!("[{label}: 0 passed, 1 failed]");
+            assert_eq!(stream.matches(&badge).count(), 1, "{label}");
+        }
+    }
+}
+
+#[test]
 fn only_a_leading_diagnostic_badge_prevents_a_new_summary() {
     let text = "test result: ok. 1 passed; 0 failed";
     for first in ["[tests: starting]", "[tests: 1", "[output]"] {

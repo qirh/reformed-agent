@@ -48,6 +48,8 @@ const WRAPPER_VALUE_OPTS: &[(&str, &[&str])] = &[
     (
         "node",
         &[
+            "-C",
+            "--conditions",
             "-r",
             "--require",
             "--import",
@@ -392,10 +394,10 @@ fn segment_reports_failure(seg: &str, runners: u8) -> bool {
 
 fn cargo_line_failed(trimmed: &str) -> bool {
     trimmed.starts_with("test result: FAILED.")
-        || nextest_counts(trimmed).is_some_and(|(_, failed, _)| failed > 0)
+        || nextest_counts(trimmed, true).is_some_and(|(_, failed, _)| failed > 0)
 }
 
-fn nextest_counts(line: &str) -> Option<(u64, u64, u64)> {
+fn nextest_counts(line: &str, include_stress: bool) -> Option<(u64, u64, u64)> {
     let (_, run) = line.strip_prefix("Summary [")?.split_once("] ")?;
     let (runs, rest) = run.trim_start().split_once(' ')?;
     // A fail-fast summary reports completed/total instead of a single count.
@@ -405,9 +407,13 @@ fn nextest_counts(line: &str) -> Option<(u64, u64, u64)> {
     } else {
         parse_ascii_u64(runs)?;
     }
-    let counts = rest
-        .strip_prefix("tests run: ")
-        .or_else(|| rest.strip_prefix("test run: "))?;
+    let (unit, counts) = rest.split_once(": ")?;
+    match unit {
+        "test run" | "tests run" => {}
+        // A failed iteration warrants a warning but is not a test count.
+        "stress run iteration" | "stress run iterations" if include_stress => {}
+        _ => return None,
+    }
     let extra = counts.split(',').filter_map(|item| {
         let (count, status) = item.trim().split_once(' ')?;
         matches!(status, "timed out" | "exec failed")

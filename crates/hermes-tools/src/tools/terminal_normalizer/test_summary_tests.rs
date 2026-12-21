@@ -155,6 +155,27 @@ fn nextest_fail_fast_reports_a_partial_run() {
 }
 
 #[test]
+fn nextest_stress_failures_warn_without_counting_iterations_as_tests() {
+    let command = "cargo nextest run --stress-count 3 | grep Summary";
+    for line in [
+        "Summary [   0.009s] 1/1 stress run iteration: 0 passed, 1 failed",
+        "Summary [   0.009s] 1 stress run iteration: 0 passed, 1 failed",
+        "Summary [   0.013s] 1/3 stress run iterations: 0 passed, 1 failed",
+        "Summary [   0.049s] 3/3 stress run iterations: 0 passed, 3 failed",
+    ] {
+        assert!(detect_hidden_test_failure(command, 0, line), "{line}");
+        assert_eq!(summarize_diagnostic_header(line), None, "{line}");
+    }
+    for line in [
+        "Summary [0.01s] 3/3 stress run iterations: 3 passed, 0 failed",
+        "Summary [0.01s] x/3 stress run iterations: 1 failed",
+        "Summary [0.01s] 3/3 other iterations: 1 failed",
+    ] {
+        assert!(!detect_hidden_test_failure(command, 0, line), "{line}");
+    }
+}
+
+#[test]
 fn nextest_non_pass_counts_agree_with_the_warning() {
     let command = "cargo nextest run | tee log";
     for status in ["timed out", "exec failed"] {
@@ -258,8 +279,10 @@ fn handles_shell_wrappers_quotes_paths_and_redirections() {
 }
 
 #[test]
-fn node_preload_values_are_not_the_test_script() {
+fn node_option_values_are_not_the_test_script() {
     for flag in [
+        "-C",
+        "--conditions",
         "-r",
         "--require",
         "--import",
