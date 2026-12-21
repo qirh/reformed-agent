@@ -171,7 +171,7 @@ impl ChatState {
     ) {
         self.last_seq = sequence;
         self.tool_activity_omitted = tool_activity_omitted;
-        self.history_incomplete = self.transcript.len() < message_count;
+        self.history_incomplete |= self.transcript.len() < message_count;
     }
 
     pub(crate) fn mark_submit_failed(&mut self, reason: &str) {

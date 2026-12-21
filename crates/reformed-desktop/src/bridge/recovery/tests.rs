@@ -114,10 +114,12 @@ fn only_the_matched_admission_can_resolve_an_uncertain_request() {
             Message {
                 role: "user".into(),
                 content: "earlier".into(),
+                partial: false,
             },
             Message {
                 role: "assistant".into(),
                 content: "saved answer".into(),
+                partial: false,
             },
         ];
         recovered.apply(&mut chat, 1, "new", &request);
@@ -244,6 +246,24 @@ fn shared_receipt(path: &Path, outcome: &str) -> (ChatState, String, Recovery) {
 }
 
 #[test]
+fn recovery_keeps_saved_failure_and_truncation_visible() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pending");
+    let (mut chat, request, mut recovery) = shared_receipt(&path, "failed");
+    recovery.snapshot.message_count = 1;
+    recovery.snapshot.messages = serde_json::from_value(serde_json::json!([{
+        "role":"assistant", "partial":true, "content":"a".repeat(crate::chat::MAX_MESSAGE_BYTES + 1)
+    }]))
+    .unwrap();
+    recovery.apply(&mut chat, 1, "new", &request).unwrap();
+    assert!(chat.snapshot().history_incomplete);
+    assert_eq!(
+        chat.transcript()[0].status,
+        crate::chat::MessageStatus::Failed
+    );
+}
+
+#[test]
 fn recovery_reports_missing_history_without_replaying_it() {
     let over = crate::chat::MAX_TRANSCRIPT_MESSAGES + 1;
     for (sent, stored, incomplete) in [
@@ -261,6 +281,7 @@ fn recovery_reports_missing_history_without_replaying_it() {
             .map(|i| Message {
                 role: "assistant".into(),
                 content: i.to_string(),
+                partial: false,
             })
             .collect();
         recovery.apply(&mut chat, 1, "new", &request).unwrap();
@@ -437,6 +458,7 @@ fn only_the_matching_live_admission_restores_a_prefix_at_the_snapshot_cursor() {
         recovery.snapshot.messages.push(Message {
             role: "assistant".into(),
             content: "earlier answer".into(),
+            partial: false,
         });
         recovery.apply(&mut chat, 1, "new", &request).unwrap();
         assert_eq!(chat.last_seq(), 14);
@@ -532,10 +554,12 @@ fn a_missing_receipt_does_not_replay_history_already_in_the_snapshot() {
     recovery.snapshot.messages.push(Message {
         role: "tool".into(),
         content: "internal".into(),
+        partial: false,
     });
     recovery.snapshot.messages.push(Message {
         role: "assistant".into(),
         content: "earlier answer".into(),
+        partial: false,
     });
     let record = recovery.apply(&mut chat, 1, "new", &request).unwrap();
     assert!(matches!(chat.submit_state(), SubmitState::Uncertain { .. }));

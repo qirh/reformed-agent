@@ -284,7 +284,7 @@ fn ui_chat_banners_and_uncertain_dismiss() {
         );
         assert_eq!(
             harness
-                .query_by_label("Some earlier messages are missing from this view.")
+                .query_by_label("Some chat history is missing from this view.")
                 .is_some(),
             missing
         );
@@ -313,7 +313,7 @@ fn ui_chat_banners_and_uncertain_dismiss() {
         .tool_activity_omitted = true;
     harness.run();
     harness.get_by_label("This view omits earlier tool activity.");
-    harness.get_by_label("Some earlier messages are missing from this view.");
+    harness.get_by_label("Some chat history is missing from this view.");
     harness.get_by_label("Dismiss").click();
     harness.run();
     assert_eq!(

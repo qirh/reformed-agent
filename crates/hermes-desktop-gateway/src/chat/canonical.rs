@@ -418,9 +418,7 @@ impl Chat {
                 limit,
                 input_id,
             )?
-        } else if args.picker
-            && canonical_recovery::total_frame_bytes(&snapshot, args.row_lens) > limit
-        {
+        } else if canonical_recovery::total_frame_bytes(&snapshot, args.row_lens) > limit {
             return Err((REFUSED, "saved_chat_too_large".into()));
         } else {
             args.row_lens.len()

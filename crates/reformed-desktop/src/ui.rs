@@ -230,7 +230,7 @@ fn chat_status_banner(ui: &mut Ui, state: &mut AppState) {
         ui.label(note);
     }
     if chat.history_incomplete {
-        ui.label("Some earlier messages are missing from this view.");
+        ui.label("Some chat history is missing from this view.");
     }
     if chat.tool_activity_omitted {
         ui.label("This view omits earlier tool activity.");

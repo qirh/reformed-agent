@@ -203,6 +203,8 @@ struct SessionRef {
 struct Message {
     role: String,
     content: String,
+    #[serde(default)]
+    partial: bool,
 }
 
 #[derive(Deserialize)]
@@ -345,7 +347,7 @@ impl Snapshot {
                 "assistant" => Role::Assistant,
                 _ => continue,
             };
-            chat.restore_message(role, message.content);
+            chat.restore_message(role, &message.content, message.partial);
         }
         // Even an uncertain outcome has a cursor. Replaying its history
         // on reconnect would duplicate messages already restored here.
@@ -393,7 +395,7 @@ impl Receipt {
                     let reply = self.unsaved_reply.filter(|s| !s.is_empty());
                     let recovered = reply.is_some();
                     if let Some(text) = reply {
-                        chat.restore_message(Role::Assistant, text);
+                        chat.restore_message(Role::Assistant, &text, false);
                     }
                     chat.warn_unsaved_reply(recovered);
                 }

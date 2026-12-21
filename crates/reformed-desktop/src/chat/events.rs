@@ -482,13 +482,18 @@ impl ChatState {
         true
     }
 
-    pub(crate) fn restore_message(&mut self, role: Role, content: String) {
+    pub(crate) fn restore_message(&mut self, role: Role, content: &str, partial: bool) {
         let id = self.alloc_id("saved");
+        self.history_incomplete |= content.len() > self.max_message_bytes;
         self.push_message(ChatMessage {
             id,
             role,
-            content: bound_text(&content, self.max_message_bytes),
-            status: MessageStatus::Complete,
+            content: bound_text(content, self.max_message_bytes),
+            status: if partial && role == Role::Assistant {
+                MessageStatus::Failed
+            } else {
+                MessageStatus::Complete
+            },
         });
     }
 
@@ -532,7 +537,7 @@ impl ChatState {
         if !prompt.is_empty() {
             // Do not treat a restored prompt as a new composer confirmation.
             push_bounded(&mut self.confirmed_ops, op_id.clone());
-            self.restore_message(Role::User, prompt.clone());
+            self.restore_message(Role::User, &prompt, false);
         }
         self.submit = SubmitState::Uncertain {
             op_id,

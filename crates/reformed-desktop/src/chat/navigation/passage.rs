@@ -183,6 +183,7 @@ mod tests {
                 session_id: "a".into(),
                 role: Speaker::User,
                 content: String::new(),
+                partial: false,
             });
         chat.messages.insert(0, older);
         assert!(chat.matched_message("older", || false).is_some());

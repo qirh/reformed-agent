@@ -25,6 +25,8 @@ struct SavedMessage {
     session_id: String,
     role: Speaker,
     content: String,
+    #[serde(default)]
+    partial: bool,
 }
 
 #[derive(Deserialize)]
@@ -120,16 +122,11 @@ impl ChatState {
         self.known_session = Some((target.session_id.clone(), epoch.clone()));
         self.last_seq = target.last_sequence;
         for message in latest.into_iter().rev() {
-            let id = self.alloc_id("saved");
-            self.push_message(ChatMessage {
-                id,
-                role: match message.role {
-                    Speaker::User => Role::User,
-                    Speaker::Assistant => Role::Assistant,
-                },
-                content: bound_text(&message.content, self.max_message_bytes),
-                status: MessageStatus::Complete,
-            });
+            let role = match message.role {
+                Speaker::User => Role::User,
+                Speaker::Assistant => Role::Assistant,
+            };
+            self.restore_message(role, &message.content, message.partial);
         }
         // Catch events between the server's snapshot and our switch, then load defaults.
         self.last_error = None;
@@ -218,6 +215,42 @@ mod tests {
         assert_eq!(state.transcript()[1].content, "done");
         assert!(!state.snapshot().history_incomplete);
         assert!(!state.snapshot().tool_activity_omitted);
+    }
+
+    #[test]
+    fn a_saved_partial_reply_is_failed_without_failing_the_next_prompt() {
+        let mut state = ready();
+        let source = state.lifecycle().clone();
+        let mut value = saved();
+        value["messages"][2]["partial"] = json!(true);
+        state
+            .open_chat(&source, 0, &serde_json::from_value(value).unwrap())
+            .unwrap();
+        assert_eq!(state.transcript()[1].status, MessageStatus::Failed);
+        assert_eq!(state.transcript()[0].status, MessageStatus::Complete);
+        assert!(matches!(
+            state.submit_state(),
+            super::super::SubmitState::Idle
+        ));
+    }
+
+    #[test]
+    fn clipping_one_saved_message_marks_the_view_incomplete() {
+        for (text, clipped) in [("abcé", true), ("abé", false)] {
+            let mut state = ready();
+            let source = state.lifecycle().clone();
+            let mut value = saved();
+            value["message_count"] = json!(1);
+            value["messages"] = json!([{"session_id":"second","role":"user","content":text}]);
+            state
+                .open_chat(&source, 0, &serde_json::from_value(value).unwrap())
+                .unwrap();
+            assert_eq!(state.snapshot().history_incomplete, clipped);
+            assert_eq!(
+                state.transcript()[0].content,
+                if clipped { "abc" } else { text }
+            );
+        }
     }
 
     #[test]

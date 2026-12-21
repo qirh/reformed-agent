@@ -1315,12 +1315,16 @@ impl Chat {
                 }
                 MessageRole::System => continue,
             };
-            history.messages.push(history_row(
+            let mut row = history_row(
                 id,
                 index + 1,
                 role,
                 message.content.as_deref().unwrap_or_default(),
-            ));
+            );
+            if role == "assistant" && message.name.as_deref() == Some(Message::PARTIAL_REPLY_NAME) {
+                row["partial"] = true.into();
+            }
+            history.messages.push(row);
         }
         Some(Ok(history))
     }
@@ -2374,6 +2378,8 @@ mod tests {
                 .filter(|m| m["role"] == role && m["content"] == text);
             assert_eq!(rows.count(), 1, "{saved:?}");
         }
+        assert_eq!(saved[1]["partial"], true);
+        assert!(saved[0].get("partial").is_none());
 
         // Force a resume after the database write but before the final event.
         // Reading these rows with the previous cursor would replay the reply.

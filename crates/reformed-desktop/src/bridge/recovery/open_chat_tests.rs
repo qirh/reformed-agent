@@ -55,7 +55,7 @@ fn bridge_with_unsaved_reply(path: &Path) -> (crate::bridge::Bridge, SessionLife
         );
         state
             .chat
-            .restore_message(Role::Assistant, "unsaved reply".into());
+            .restore_message(Role::Assistant, "unsaved reply", false);
         state.chat.warn_unsaved_reply(true);
         state.chat.lifecycle().clone()
     };

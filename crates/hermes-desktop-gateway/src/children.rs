@@ -644,7 +644,12 @@ impl Link {
             pending: &self.pending,
             id,
         };
-        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        // Our numeric ID can be shorter than the original caller's escaped ID.
+        // The child must check both envelopes before adding a subscription.
+        if method == "session.resume" {
+            frame["reformed_resume_limit"] = crate::resume_result_limit().into();
+        }
         self.to_child.send(frame.to_string()).map_err(|_| gone())?;
         let frame = answer.await.map_err(|_| gone())?;
         match (frame.get("result"), frame.get("error")) {

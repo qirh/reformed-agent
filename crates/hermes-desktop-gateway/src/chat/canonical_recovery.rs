@@ -79,6 +79,38 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn a_forwarded_resume_that_cannot_fit_never_subscribes() {
+        use crate::chat::admissions_tests::{canonical, create, gateway, CLOSED};
+
+        let home = tempfile::tempdir().unwrap();
+        let chat = gateway(home.path(), CLOSED);
+        let (owner, _events) = canonical(1);
+        let id = create(&chat, &owner).await;
+        let session = chat.lock_sessions()[&id].clone();
+        let (conn, mut events) = canonical(2);
+        let call = |method: &str, params| chat.call(&conn, method, params);
+        for picker in [true, false] {
+            let mut params = json!({"session_id": id});
+            if picker {
+                params["expected_seq"] = json!(0);
+            }
+            let frame = json!({"jsonrpc":"2.0", "id":1, "method":"session.resume",
+                               "params":params, "reformed_resume_limit":1});
+            let response = crate::reply_to_one(frame, &call).await.unwrap();
+            assert_eq!(response["error"]["message"], "saved_chat_too_large");
+        }
+        session.publish(json!({"type":"message.start"}), None);
+        assert!(events.try_recv().is_err());
+
+        // A later open that fits can still subscribe to the same session.
+        call("session.resume", json!({"session_id":id}))
+            .await
+            .unwrap();
+        session.publish(json!({"type":"message.start"}), None);
+        assert!(events.try_recv().is_ok());
+    }
+
     #[test]
     fn recovery_snapshot_rejects_a_frame_that_cannot_hold_the_metadata() {
         let mut snapshot = json!({"messages": [], "pending": [{"input_id": "pending"}]});

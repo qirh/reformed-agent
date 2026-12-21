@@ -11,6 +11,9 @@ async fn sized_child() -> (u16, tokio::task::JoinHandle<()>) {
         while let Some(Ok(tungstenite::Message::Text(text))) = socket.next().await {
             let request: Value = serde_json::from_str(&text).unwrap();
             let size = request["params"]["size"].as_u64().unwrap() as usize;
+            if request["method"] == "session.resume" {
+                assert_eq!(request["reformed_resume_limit"], 100);
+            }
             let reply = json!({"jsonrpc": "2.0", "id": request["id"],
                                "result": "a".repeat(size - 2)});
             socket

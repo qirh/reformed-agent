@@ -1145,10 +1145,15 @@ async fn reply_to_one(frame: Value, call: &Call<'_>) -> Option<Value> {
         {
             id?;
             let response = if method == "session.resume" {
+                // A forwarded request can only tighten the local transport limit.
+                let limit = request
+                    .get("reformed_resume_limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(usize::MAX)
+                    .min(resume_budget(&reply_id));
                 RESUME_BUDGET
-                    .scope(resume_budget(&reply_id), async {
-                        call(method, params).await
-                    })
+                    .scope(limit, async { call(method, params).await })
                     .await
             } else {
                 call(method, params).await
