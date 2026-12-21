@@ -53,9 +53,7 @@ impl Reading {
     fn wait(&mut self, ended: &AtomicBool) -> io::Result<String> {
         loop {
             let received = self.lines.recv_timeout(POLL);
-            if !matches!(received, Err(RecvTimeoutError::Timeout)) {
-                self.pending = false;
-            }
+            self.pending = matches!(received, Err(RecvTimeoutError::Timeout));
             check_open(ended)?;
             match received {
                 Ok(line) => return line,
@@ -189,6 +187,7 @@ pub(crate) mod tests {
             ended.store(true, Ordering::SeqCst);
             let err = first.join().unwrap().unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(reader.0.lock().unwrap().pending);
             let open = AtomicBool::new(false);
             let second = scope.spawn(move || reader.next_line(&open, &mut Shown(shows), "b> "));
             assert_eq!(shown.recv_timeout(WAIT).unwrap(), STALE);
@@ -202,6 +201,7 @@ pub(crate) mod tests {
             );
             typing.send("fresh\n").unwrap();
             assert_eq!(second.join().unwrap().unwrap(), "fresh\n");
+            assert!(!reader.0.lock().unwrap().pending);
         });
         let mut output = Vec::new();
         assert_eq!(
