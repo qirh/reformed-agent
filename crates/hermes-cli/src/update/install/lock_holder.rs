@@ -80,12 +80,11 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        meta.file_type().is_symlink() || is_reparse_point_attr(meta.file_attributes())
+        if is_reparse_point_attr(meta.file_attributes()) {
+            return true;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink()
 }
 
 /// Refuses a missing, non-directory, or symlinked parent folder. On Windows `is_symlink`
@@ -143,8 +142,10 @@ fn open_lock_for_read(path: &Path) -> io::Result<fs::File> {
     opts.read(true);
     #[cfg(unix)]
     {
+        use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let flags = OFlags::NOFOLLOW.union(OFlags::NONBLOCK);
+        opts.custom_flags(flags.bits() as libc::c_int);
     }
     #[cfg(windows)]
     {

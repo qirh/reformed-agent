@@ -169,6 +169,18 @@ fn verify_env_filter_strips_trust_roots_and_credentials_but_keeps_proxy_and_tls(
 
 #[tokio::test]
 async fn read_bounded_stream_handles_none_exact_fit_overflow_and_io_error() {
+    let mut payload = vec![b'x'; 262_144];
+    let captured = read_bounded_stream(Some(payload.as_slice()), MAX_PROBE_OUTPUT_BYTES, "stdout")
+        .await
+        .expect("a 256 KiB probe response fits");
+    assert_eq!(captured.len(), payload.len());
+    payload.push(b'x');
+    assert!(
+        read_bounded_stream(Some(payload.as_slice()), MAX_PROBE_OUTPUT_BYTES, "stdout")
+            .await
+            .is_err()
+    );
+
     let empty = read_bounded_stream(None::<&[u8]>, 8, "stdout")
         .await
         .expect("none returns empty");

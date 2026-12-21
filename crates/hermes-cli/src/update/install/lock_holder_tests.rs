@@ -51,7 +51,15 @@ fn create_and_inspect_lock_writes_structured_metadata_and_cleans_up_on_drop() {
         assert_eq!(mode & 0o777, 0o600, "lock file must be owner-only 0o600");
     }
 
+    let epoch_seconds = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = epoch_seconds();
     let now = current_unix_timestamp();
+    assert!((before..=epoch_seconds()).contains(&now));
     let inspected = inspect_lock_holder(&lock_path, now);
     let expected_pid = std::process::id();
     let expected_version = env!("CARGO_PKG_VERSION");
@@ -191,6 +199,29 @@ fn parse_rejects_invalid_timestamps_versions_and_roots_fail_closed() {
     for raw in cases {
         assert_corrupt(parse_lock_holder_bytes(raw.as_bytes(), now), &raw);
     }
+}
+
+#[test]
+fn lock_metadata_accepts_exact_limits_and_rejects_one_more_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(UPDATE_LOCK_FILE);
+    let now = 1_750_000_000;
+    let holder = LockHolderMetadata {
+        pid: 1,
+        started_at_unix: now + MAX_FUTURE_SKEW_SECS,
+        version: "a".repeat(MAX_VERSION_BYTES),
+    };
+    let mut bytes = serialize_lock_holder(&holder);
+    bytes.resize(MAX_LOCK_FILE_BYTES, b' ');
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        inspect_lock_holder(&path, now),
+        LockHolderState::Active(holder)
+    );
+    bytes.push(b' ');
+    fs::write(&path, &bytes).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    assert!(validate_lock_file_metadata(&metadata).is_err());
 }
 
 #[test]
@@ -353,6 +384,11 @@ fn unix_symlink_lock_file_is_refused_fail_closed() {
     fs::write(&victim, b"original-victim").expect("write victim");
     let lock_link = real_dir.join(UPDATE_LOCK_FILE);
     std::os::unix::fs::symlink(&victim, &lock_link).expect("symlink lock");
+    assert!(open_lock_for_read(&lock_link).is_err());
+    let regular = open_lock_for_read(&victim).unwrap();
+    assert!(rustix::fs::fcntl_getfl(&regular)
+        .unwrap()
+        .contains(rustix::fs::OFlags::NONBLOCK));
 
     let lock_err = super::super::lock(&real_dir)
         .err()
