@@ -1,8 +1,10 @@
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wiremock::{MockServer, ResponseTemplate};
 
-use super::super::native_stream_tests::{mount_status_post, test_slack_adapter};
+use super::super::native_stream_tests::{mount_json_posts, mount_status_post, test_slack_adapter};
+use super::super::SlackStreamStartError;
 use super::*;
 
 type HttpErrorCase = (
@@ -12,6 +14,73 @@ type HttpErrorCase = (
     bool,
     &'static str,
 );
+
+async fn mount_failed_start(server: &MockServer, stop: &serde_json::Value) {
+    let start = json!({"channel":"C7", "markdown_text":"secret"});
+    mount_json_posts(
+        server,
+        &[
+            ("/chat.startStream", start, json!({"ok":true, "ts":"7.02"})),
+            (
+                "/chat.stopStream",
+                stop.clone(),
+                json!({"ok":false, "error":"stop_failed"}),
+            ),
+        ],
+    )
+    .await;
+    mount_status_post(
+        server,
+        "/chat.appendStream",
+        ResponseTemplate::new(429).insert_header("Retry-After", "7"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_start() {
+    use std::error::Error;
+
+    for unified in [false, true] {
+        let server = MockServer::start().await;
+        let adapter = test_slack_adapter(server.uri());
+        let stop = json!({"channel":"C7", "ts":"7.02"});
+        mount_failed_start(&server, &stop).await;
+        let req = SlackStartStreamRequest::new("C7")
+            .with_initial_text("secret tail")
+            .with_max_chunk_bytes(6);
+        let err = if unified {
+            adapter.start_or_fallback_stream(&req).await.unwrap_err()
+        } else {
+            adapter.start_stream(&req).await.unwrap_err()
+        };
+        assert!(err.source().unwrap().to_string().contains("retry after 7s"));
+        assert!(err.to_string().contains("stop_failed"));
+        assert!(!format!("{err:?}").contains("secret"));
+        let SlackStreamStartError::Unclosed {
+            append, mut handle, ..
+        } = err
+        else {
+            panic!("expected a recoverable open stream");
+        };
+        assert!(matches!(
+            append,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(7)
+            }
+        ));
+        assert_eq!(handle.ts(), "7.02");
+        assert_eq!(handle.streamed_content(), "secret");
+        server.verify().await;
+        server.reset().await;
+        mount_json_posts(&server, &[("/chat.stopStream", stop, json!({"ok":true}))]).await;
+        adapter
+            .stop_stream(&mut handle, &SlackStopStreamOptions::default())
+            .await
+            .unwrap();
+        assert!(handle.is_stopped());
+    }
+}
 
 const HTTP_ERROR_CASES: &[HttpErrorCase] = &[
     (429, Some("7"), None, false, "Rate limited (retry after 7s)"),
@@ -190,6 +259,10 @@ async fn assert_start_error_case(case: HttpErrorCase) {
         .start_stream(&SlackStartStreamRequest::new("C1"))
         .await
         .expect_err("expected start_stream error");
+    assert_eq!(
+        std::error::Error::source(&err).unwrap().to_string(),
+        err.to_string()
+    );
     assert!(
         err.to_string().contains(expected_substr),
         "expected `{expected_substr}` in `{err}`"

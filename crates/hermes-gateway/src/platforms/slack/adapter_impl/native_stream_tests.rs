@@ -438,6 +438,34 @@ async fn native_stream_counts_characters_across_start_append_and_stop() {
 }
 
 #[tokio::test]
+async fn oversized_initial_text_uses_fallback_without_disabling_native_streaming() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true,"ts":"9.1"})))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let text = "a".repeat(12_001);
+    let req = SlackStartStreamRequest::new("C9").with_initial_text(&text);
+    let small = req.clone().with_max_total_bytes(12_000);
+    let err = adapter.start_or_fallback_stream(&small).await.unwrap_err();
+    assert!(err.to_string().contains("total byte budget"));
+    let mut session = adapter.start_or_fallback_stream(&req).await.unwrap();
+    assert_eq!(session.mode(), SlackStreamMode::FallbackUpdate);
+    let summary = session
+        .finish(&SlackStopStreamOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.content, text);
+    assert!(!adapter.is_native_streaming_cached_unsupported("C9").await);
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(calls.iter().all(|r| r.url.path() == "/chat.postMessage"));
+}
+
+#[tokio::test]
 async fn buffered_native_session_rejects_overflow_before_flushing() {
     let server = MockServer::start().await;
     let adapter = test_slack_adapter(server.uri());

@@ -1,6 +1,8 @@
 //! Slack native AI streaming (`chat.startStream`, `chat.appendStream`, `chat.stopStream`)
 //! with automatic capability detection and fallback caching.
 
+use std::fmt;
+
 use hermes_core::errors::GatewayError;
 use serde_json::{json, Value};
 use tracing::warn;
@@ -21,6 +23,50 @@ pub use types::{
     SLACK_STREAM_DEFAULT_CHUNK_BYTES, SLACK_STREAM_DEFAULT_MAX_TOTAL_BYTES,
     SLACK_STREAM_MAX_CHUNK_BYTES,
 };
+
+/// A failed start normally leaves no stream. If cleanup also failed, the
+/// caller can retry `stop_stream` with the original handle.
+pub enum SlackStreamStartError {
+    Request(GatewayError),
+    Unclosed {
+        append: GatewayError,
+        stop: GatewayError,
+        handle: Box<SlackNativeStreamHandle>,
+    },
+}
+
+impl From<GatewayError> for SlackStreamStartError {
+    fn from(error: GatewayError) -> Self {
+        Self::Request(error)
+    }
+}
+
+impl fmt::Display for SlackStreamStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(error) => error.fmt(f),
+            Self::Unclosed { append, stop, .. } => {
+                write!(f, "{append}. Stream cleanup failed: {stop}")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for SlackStreamStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The retained handle contains the user's message.
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for SlackStreamStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Request(error) => Some(error),
+            Self::Unclosed { append, .. } => Some(append),
+        }
+    }
+}
 
 fn build_start_stream_body(
     channel: &str,
@@ -171,10 +217,14 @@ impl SlackAdapter {
     pub async fn start_stream(
         &self,
         request: &SlackStartStreamRequest,
-    ) -> Result<SlackNativeStreamHandle, GatewayError> {
-        self.start_stream_internal(request)
+    ) -> Result<SlackNativeStreamHandle, SlackStreamStartError> {
+        let channel = validate_start_request(request)?;
+        ensure_native_character_limit(&[request.initial_text.as_deref().unwrap_or_default()])?;
+        let (handle, chunks) = self
+            .open_native_stream(channel, request)
             .await
-            .map_err(|err| err.into_gateway_error("chat.startStream"))
+            .map_err(|err| err.into_gateway_error("chat.startStream"))?;
+        self.append_initial_extra_chunks(handle, chunks).await
     }
 
     /// Append incremental text/markdown deltas to an active stream via `chat.appendStream`.
@@ -234,18 +284,24 @@ impl SlackAdapter {
         Ok(())
     }
 
-    /// Start a unified `SlackStreamSession`, attempting native `chat.startStream` first and
-    /// seamlessly falling back to `chat.postMessage` + `chat.update` when unsupported.
+    /// Use posted messages and edits if the initial text cannot fit one native
+    /// stream or Slack does not support native streaming for this channel.
     pub async fn start_or_fallback_stream<'a>(
         &'a self,
         request: &SlackStartStreamRequest,
-    ) -> Result<SlackStreamSession<'a>, GatewayError> {
+    ) -> Result<SlackStreamSession<'a>, SlackStreamStartError> {
         let channel = validate_start_request(request)?;
-        if self.native_stream_capability.is_unsupported(channel).await {
-            return SlackStreamSession::start_fallback(self, request, channel).await;
+        let initial = request.initial_text.as_deref().unwrap_or_default();
+        if ensure_native_character_limit(&[initial]).is_err()
+            || self.native_stream_capability.is_unsupported(channel).await
+        {
+            return Ok(SlackStreamSession::start_fallback(self, request, channel).await?);
         }
-        match self.start_stream_internal(request).await {
-            Ok(handle) => Ok(SlackStreamSession::from_native(self, request, handle)),
+        match self.open_native_stream(channel, request).await {
+            Ok((handle, chunks)) => {
+                let handle = self.append_initial_extra_chunks(handle, chunks).await?;
+                Ok(SlackStreamSession::from_native(self, request, handle))
+            }
             Err(StreamApiError::Unsupported { scope, reason }) => {
                 let scope_label = scope.as_str();
                 warn!(
@@ -254,9 +310,9 @@ impl SlackAdapter {
                     reason = %reason,
                     "Slack native streaming unsupported; caching fallback to chat.postMessage/chat.update"
                 );
-                SlackStreamSession::start_fallback(self, request, channel).await
+                Ok(SlackStreamSession::start_fallback(self, request, channel).await?)
             }
-            Err(StreamApiError::Fatal(err)) => Err(err),
+            Err(StreamApiError::Fatal(err)) => Err(err.into()),
         }
     }
 
@@ -298,14 +354,11 @@ impl SlackAdapter {
         Ok(tail)
     }
 
-    async fn start_stream_internal(
+    async fn open_native_stream(
         &self,
+        channel: &str,
         request: &SlackStartStreamRequest,
-    ) -> Result<SlackNativeStreamHandle, StreamApiError> {
-        let channel = validate_start_request(request).map_err(StreamApiError::Fatal)?;
-        if let Some(initial) = &request.initial_text {
-            ensure_native_character_limit(&[initial]).map_err(StreamApiError::Fatal)?;
-        }
+    ) -> Result<(SlackNativeStreamHandle, Vec<String>), StreamApiError> {
         let chunk_bytes = request.effective_chunk_bytes();
         let initial_chunks = split_initial_chunks(request.initial_text.as_deref(), chunk_bytes);
         let first_chunk = initial_chunks.first().map(String::as_str);
@@ -320,28 +373,31 @@ impl SlackAdapter {
             }
             Err(err) => return Err(err),
         };
-        let mut handle = build_native_handle(channel, request, resp, first_chunk, chunk_bytes)?;
-        if initial_chunks.len() > 1 {
-            self.append_initial_extra_chunks(&mut handle, &initial_chunks[1..])
-                .await?;
-        }
-        Ok(handle)
+        let handle = build_native_handle(channel, request, resp, first_chunk, chunk_bytes)?;
+        Ok((handle, initial_chunks))
     }
 
     async fn append_initial_extra_chunks(
         &self,
-        handle: &mut SlackNativeStreamHandle,
-        extra_chunks: &[String],
-    ) -> Result<(), StreamApiError> {
-        for extra_chunk in extra_chunks {
-            if let Err(err) = self.append_stream_single_chunk(handle, extra_chunk).await {
-                let _ = self
-                    .stop_stream(handle, &SlackStopStreamOptions::default())
-                    .await;
-                return Err(StreamApiError::Fatal(err));
+        mut handle: SlackNativeStreamHandle,
+        chunks: Vec<String>,
+    ) -> Result<SlackNativeStreamHandle, SlackStreamStartError> {
+        for chunk in chunks.into_iter().skip(1) {
+            if let Err(append) = self.append_stream_single_chunk(&mut handle, &chunk).await {
+                if let Err(stop) = self
+                    .stop_stream(&mut handle, &SlackStopStreamOptions::default())
+                    .await
+                {
+                    return Err(SlackStreamStartError::Unclosed {
+                        append,
+                        stop,
+                        handle: Box::new(handle),
+                    });
+                }
+                return Err(append.into());
             }
         }
-        Ok(())
+        Ok(handle)
     }
 
     async fn slack_stream_post(

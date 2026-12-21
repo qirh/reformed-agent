@@ -9,6 +9,7 @@ use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::super::native_stream_tests::{mount_json_posts, mount_status_post, test_slack_adapter};
+use super::super::SlackStreamStartError;
 use super::*;
 use crate::platforms::slack::BlockKitMessage;
 
@@ -40,7 +41,7 @@ async fn start_with_warn_capture<'a>(
     adapter: &'a SlackAdapter,
     req: &SlackStartStreamRequest,
     warn_hits: &Arc<AtomicUsize>,
-) -> Result<SlackStreamSession<'a>, GatewayError> {
+) -> Result<SlackStreamSession<'a>, SlackStreamStartError> {
     async {
         tracing::callsite::rebuild_interest_cache();
         adapter.start_or_fallback_stream(req).await
