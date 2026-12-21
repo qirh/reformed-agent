@@ -104,10 +104,11 @@ async fn sms_client_refuses_redirects_and_withholds_basic_auth() {
 
 #[tokio::test]
 async fn twilio_rejection_preserves_exact_limit_and_truncates_oversized_errors() {
+    const ERROR_CAP: usize = 8192;
     let server = MockServer::start().await;
     let adapter = build_test_adapter(&server.uri(), "fixture-error-cap");
 
-    let exact_body = "a".repeat(TWILIO_ERROR_BODY_MAX_BYTES);
+    let exact_body = "a".repeat(ERROR_CAP);
     Mock::given(method("POST"))
         .and(path(TEST_MESSAGES_PATH))
         .respond_with(ResponseTemplate::new(500).set_body_string(exact_body.clone()))
@@ -126,7 +127,7 @@ async fn twilio_rejection_preserves_exact_limit_and_truncates_oversized_errors()
     );
 
     server.reset().await;
-    let oversized_body = "b".repeat(TWILIO_ERROR_BODY_MAX_BYTES + 2048);
+    let oversized_body = "b".repeat(ERROR_CAP + 1);
     Mock::given(method("POST"))
         .and(path(TEST_MESSAGES_PATH))
         .respond_with(ResponseTemplate::new(502).set_body_string(oversized_body))
@@ -140,7 +141,7 @@ async fn twilio_rejection_preserves_exact_limit_and_truncates_oversized_errors()
     };
     let expected_prefix = format!(
         "Twilio API error: HTTP 502 Bad Gateway: {}...[truncated]",
-        "b".repeat(TWILIO_ERROR_BODY_MAX_BYTES)
+        "b".repeat(ERROR_CAP)
     );
     assert!(
         matches!(over_err, GatewayError::SendFailed(ref msg) if msg == &expected_prefix),
