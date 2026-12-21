@@ -455,52 +455,8 @@ async fn device_code_endpoint_blocks_308_redirect_and_non_2xx_without_body_leak(
     assert!(!err.to_string().contains("device-400-secret-canary"));
 }
 
-async fn drain_http_post(sock: &mut tokio::net::TcpStream) {
-    use tokio::io::AsyncReadExt;
-    let mut buf = [0u8; 4096];
-    let _ = sock.read(&mut buf).await;
-}
-
-#[tokio::test]
-async fn device_poll_truncated_http_400_body_retries_transient_transport() {
-    use tokio::io::AsyncWriteExt;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let h = Arc::clone(&hits);
-    let srv = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        h.fetch_add(1, Ordering::SeqCst);
-        drain_http_post(&mut sock).await;
-        let _ = sock
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc")
-            .await;
-        let _ = sock.shutdown().await;
-
-        let (mut sock2, _) = listener.accept().await.unwrap();
-        h.fetch_add(1, Ordering::SeqCst);
-        drain_http_post(&mut sock2).await;
-        let body = r#"{"access_token":"gho_after_400_retry"}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = sock2.write_all(resp.as_bytes()).await;
-        let _ = sock2.shutdown().await;
-    });
-    let cfg = fixture_config(format!("http://{addr}"));
-    let (_, _, poll_ep) = build_device_flow_endpoints(&cfg.github_base).unwrap();
-    let deadline = compute_deadline(Duration::from_secs(5)).unwrap();
-    let token = poll_device_token(&poll_ep, &cfg, "dev-1", Duration::ZERO, deadline)
-        .await
-        .unwrap();
-    assert_eq!(token, "gho_after_400_retry");
-    tokio::time::timeout(Duration::from_secs(2), srv)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-}
+#[path = "copilot_device_poll_tests.rs"]
+mod device_poll_tests;
 
 #[test]
 fn device_prompt_shows_the_user_code_and_bounded_wait() {

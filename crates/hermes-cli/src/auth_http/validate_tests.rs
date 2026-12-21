@@ -3,6 +3,24 @@ use std::time::Duration;
 use super::*;
 
 #[test]
+fn local_catalog_aliases_do_not_change_the_auth_policy() {
+    for raw in [
+        "http://ollama:11434/v1",
+        "http://host.docker.internal:11434/v1",
+    ] {
+        let local = validate_local_catalog_url(raw).unwrap();
+        assert!(!local.is_loopback());
+        assert_eq!(local.pinned_localhost_port(), None);
+        assert!(validate_http_url(raw, false).is_err());
+    }
+    let raw = "http://localhost.:11434/v1";
+    let local = validate_local_catalog_url(raw).unwrap();
+    assert!(local.is_loopback());
+    assert_eq!(local.pinned_localhost_port(), Some(11434));
+    assert!(validate_http_url(raw, false).is_err());
+}
+
+#[test]
 fn error_display_transient_and_endpoint_debug_redact_queries() {
     for (err, transient) in [
         (AuthHttpError::InvalidUrl("bad"), false),

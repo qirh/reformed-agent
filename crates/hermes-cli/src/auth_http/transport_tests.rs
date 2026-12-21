@@ -363,22 +363,29 @@ async fn run_proxy_child_assertions() {
     assert_eq!(v["ok"], json!(123));
     let _ = loop_srv.await;
 
-    let (lh_url, lh_srv) = spawn_raw_http_once(ok_http).await;
-    let lh_port = validate_http_url(&lh_url, false)
-        .unwrap()
-        .port_or_known_default();
     let lh_calls = Arc::new(AtomicUsize::new(0));
     let mut lh_policy = policy.clone();
     lh_policy.test_hooks.dns_resolver = Some(Arc::new(StalledResolver {
         calls: Arc::clone(&lh_calls),
     }));
-    let ep2 = validate_http_url(&format!("http://localhost:{lh_port}/ok"), false).unwrap();
-    let v2: Value = send_bounded_json(&ep2, &lh_policy, deadline, |c, u| c.get(u))
-        .await
-        .unwrap();
-    assert_eq!(v2["ok"], json!(123));
+    for host in ["localhost", "localhost."] {
+        let (lh_url, lh_srv) = spawn_raw_http_once(ok_http.clone()).await;
+        let port = validate_http_url(&lh_url, false)
+            .unwrap()
+            .port_or_known_default();
+        let url = format!("http://{host}:{port}/ok");
+        let ep = if host == "localhost" {
+            validate_http_url(&url, false).unwrap()
+        } else {
+            validate_local_catalog_url(&url).unwrap()
+        };
+        let value: Value = send_bounded_json(&ep, &lh_policy, deadline, |c, u| c.get(u))
+            .await
+            .unwrap();
+        assert_eq!(value["ok"], json!(123));
+        let _ = lh_srv.await;
+    }
     assert_eq!(lh_calls.load(Ordering::SeqCst), 0);
-    let _ = lh_srv.await;
     verify_https_loopback_bypasses_proxy(&policy, deadline).await;
 }
 
@@ -446,7 +453,7 @@ async fn loopback_http_and_https_bypass_proxies_and_pin_localhost_in_subprocess(
 }
 
 #[tokio::test]
-async fn extra_status_preserves_transport_body_too_large_and_timeout_errors() {
+async fn extra_status_survives_truncated_oversized_and_stalled_bodies() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ep = validate_http_url(&format!("http://{addr}/oauth"), false).unwrap();
@@ -458,21 +465,21 @@ async fn extra_status_preserves_transport_body_too_large_and_timeout_errors() {
     );
     let srv = tokio::spawn(async move {
         let mut buf = [0u8; 512];
-        // 1. Interrupted chunked HTTP 400 -> Transport
+        // Interrupted chunked body.
         let (mut s1, _) = listener.accept().await.unwrap();
         let _ = s1.read(&mut buf).await;
         let _ = s1
             .write_all(b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc")
             .await;
         let _ = s1.shutdown().await;
-        // 2. Oversized HTTP 400 -> BodyTooLarge
+        // Oversized body.
         let (mut s2, _) = listener.accept().await.unwrap();
         let _ = s2.read(&mut buf).await;
         let _ = s2
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 32\r\n\r\n0123456789abcdef0123456789abcdef")
             .await;
         let _ = s2.shutdown().await;
-        // 3. Stalled HTTP 400 -> TimedOut
+        // Stalled body.
         let (mut s3, _) = listener.accept().await.unwrap();
         let _ = s3.read(&mut buf).await;
         let _ = s3
@@ -483,17 +490,17 @@ async fn extra_status_preserves_transport_body_too_large_and_timeout_errors() {
     let d1 = compute_deadline(Duration::from_secs(2)).unwrap();
     assert_eq!(
         send_bounded_bytes_with_status(&ep, &policy, d1, Some(400), |c, u| c.get(u)).await,
-        Err(AuthHttpError::Transport)
+        Err(AuthHttpError::HttpStatus(400))
     );
     let d2 = compute_deadline(Duration::from_secs(2)).unwrap();
     assert_eq!(
         send_bounded_bytes_with_status(&ep, &policy, d2, Some(400), |c, u| c.get(u)).await,
-        Err(AuthHttpError::BodyTooLarge(16))
+        Err(AuthHttpError::HttpStatus(400))
     );
     let d3 = compute_deadline(Duration::from_millis(120)).unwrap();
     assert_eq!(
         send_bounded_bytes_with_status(&ep, &policy, d3, Some(400), |c, u| c.get(u)).await,
-        Err(AuthHttpError::TimedOut)
+        Err(AuthHttpError::HttpStatus(400))
     );
     srv.abort();
 }

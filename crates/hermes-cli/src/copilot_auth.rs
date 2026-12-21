@@ -13,9 +13,9 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::auth_http::{
-    compute_deadline, compute_deadline_from, join_endpoint_path, remaining_budget,
-    send_bounded_json, sleep_bounded, validate_display_url, validate_http_url,
-    validate_terminal_text, AuthHttpError, AuthHttpPolicy, ValidatedHttpEndpoint,
+    compute_deadline, compute_deadline_from, join_endpoint_path, send_bounded_json, sleep_bounded,
+    validate_display_url, validate_http_url, validate_terminal_text, AuthHttpError, AuthHttpPolicy,
+    ValidatedHttpEndpoint,
 };
 
 /// Default: GitHub CLI OAuth app id (public; used by `gh auth login` device flow).
@@ -273,6 +273,7 @@ async fn complete_device_flow(cfg: &DeviceFlowConfig) -> Result<String, AgentErr
 enum PollOutcome {
     Pending,
     SlowDown,
+    TimedOut,
     Approved(String),
 }
 
@@ -337,10 +338,7 @@ fn evaluate_poll_response(
     Ok(PollOutcome::Approved(tok.to_string()))
 }
 
-fn decode_device_poll_response(
-    status: u16,
-    bytes: &[u8],
-) -> Result<(u16, AccessTokenResponse), AgentError> {
+fn decode_device_poll_response(status: u16, bytes: &[u8]) -> Result<PollOutcome, AgentError> {
     let parsed = serde_json::from_slice::<AccessTokenResponse>(bytes).map_err(|_| {
         let err = if status == 400 {
             AuthHttpError::HttpStatus(400)
@@ -349,7 +347,7 @@ fn decode_device_poll_response(
         };
         map_oauth_http_error("access_token", err)
     })?;
-    Ok((status, parsed))
+    evaluate_poll_response(status, parsed)
 }
 
 async fn send_device_poll(
@@ -357,7 +355,7 @@ async fn send_device_poll(
     cfg: &DeviceFlowConfig,
     device_code: &str,
     flow_deadline: Instant,
-) -> Result<Option<(u16, AccessTokenResponse)>, AgentError> {
+) -> Result<PollOutcome, AgentError> {
     let req_deadline = compute_deadline(cfg.policy.total_timeout)
         .map_or(flow_deadline, |cap| cap.min(flow_deadline));
     let poll_body = form_body(&[
@@ -380,18 +378,10 @@ async fn send_device_poll(
     )
     .await;
     match res {
-        Ok((status, bytes)) => decode_device_poll_response(status, &bytes).map(Some),
-        Err(err) => {
-            if remaining_budget(flow_deadline).is_err() {
-                return Err(AgentError::AuthFailed(
-                    "Device authorization timed out".into(),
-                ));
-            }
-            if err.is_transient() {
-                return Ok(None);
-            }
-            Err(map_oauth_http_error("access_token", err))
-        }
+        Ok((status, bytes)) => decode_device_poll_response(status, &bytes),
+        Err(err) if !err.is_transient() => Err(map_oauth_http_error("access_token", err)),
+        Err(AuthHttpError::TimedOut) => Ok(PollOutcome::TimedOut),
+        Err(_) => Ok(PollOutcome::Pending),
     }
 }
 
@@ -409,13 +399,11 @@ async fn poll_device_token(
                 "Device authorization timed out".into(),
             ));
         }
-        let Some((status, poll_resp)) =
-            send_device_poll(poll_ep, cfg, device_code, flow_deadline).await?
-        else {
-            continue;
-        };
-        match evaluate_poll_response(status, poll_resp)? {
+        match send_device_poll(poll_ep, cfg, device_code, flow_deadline).await? {
             PollOutcome::Pending => continue,
+            PollOutcome::TimedOut => {
+                poll_interval = poll_interval.saturating_mul(2).max(cfg.min_poll_interval);
+            }
             PollOutcome::SlowDown => {
                 poll_interval = next_slow_down_interval(poll_interval, cfg.slow_down_step);
             }

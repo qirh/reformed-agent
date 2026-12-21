@@ -188,6 +188,8 @@ fn local_catalog_host(raw: &str, host: &str) -> Option<bool> {
         {
             Some(false)
         }
+        Err(_) if host == "localhost." => Some(true),
+        Err(_) if matches!(host, "ollama" | "host.docker.internal") => Some(false),
         Err(_) if host.trim_end_matches('.').ends_with(".local") && !host.contains("..") => {
             Some(false)
         }
@@ -239,10 +241,11 @@ fn validate_endpoint(
     if local_catalog && parsed_host != "localhost" {
         let loopback = local_catalog_host(raw_host, parsed_host)
             .ok_or(AuthHttpError::InvalidUrl("expected a local catalogue host"))?;
+        let pin_localhost = (parsed_host == "localhost.").then_some(port);
         return Ok(ValidatedHttpEndpoint {
             url,
             loopback,
-            pin_localhost: None,
+            pin_localhost,
         });
     }
     let (loopback, pin_localhost) = classify_canonical_host(raw_host, parsed_host, port)?;

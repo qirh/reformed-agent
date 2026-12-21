@@ -192,7 +192,7 @@ fn build_client(
                 SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
                 SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
             ];
-            builder = builder.resolve_to_addrs("localhost", &addrs);
+            builder = builder.resolve_to_addrs(endpoint.host_str(), &addrs);
         }
     }
     #[cfg(test)]
@@ -232,6 +232,7 @@ async fn read_bounded_body(
     policy: &AuthHttpPolicy,
     deadline: Instant,
 ) -> Result<Vec<u8>, AuthHttpError> {
+    remaining_budget(deadline)?;
     let limit = policy.max_response_bytes;
     if response
         .content_length()
@@ -291,8 +292,16 @@ pub async fn send_bounded_bytes_with_status(
     if !status.is_success() && extra_status != Some(code) {
         return Err(AuthHttpError::HttpStatus(code));
     }
-    remaining_budget(deadline)?;
-    let body = read_bounded_body(response, policy, deadline).await?;
+    // An unreadable error body must not turn a permanent status into a retry.
+    let body = read_bounded_body(response, policy, deadline)
+        .await
+        .map_err(|err| {
+            if status.is_success() {
+                err
+            } else {
+                AuthHttpError::HttpStatus(code)
+            }
+        })?;
     Ok((code, body))
 }
 
