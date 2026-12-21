@@ -238,61 +238,61 @@ pub const USER_PINNED: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// Use the same filename for the local download and the pinned remote revision.
+macro_rules! model {
+    ($name:literal, $file:literal, $size:literal, $sha256:literal $(,)?) => {
+        Model {
+            name: $name,
+            download: download(
+                $file,
+                concat!(
+                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/",
+                    $file
+                ),
+                $size,
+                $sha256,
+            ),
+        }
+    };
+}
+
 pub const MODEL_LIST: &[Model] = &[
-    Model {
-        name: "tiny",
-        download: download(
-            "ggml-tiny.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin",
-            77_691_713,
-            "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
-        ),
-    },
-    Model {
-        name: "base",
-        download: download(
-            "ggml-base.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
-            147_951_465,
-            "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-        ),
-    },
-    Model {
-        name: "small",
-        download: download(
-            "ggml-small.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
-            487_601_967,
-            "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-        ),
-    },
-    Model {
-        name: "medium",
-        download: download(
-            "ggml-medium.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-medium.bin",
-            1_533_763_059,
-            "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
-        ),
-    },
-    Model {
-        name: "large-v3",
-        download: download(
-            "ggml-large-v3.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3.bin",
-            3_095_033_483,
-            "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
-        ),
-    },
-    Model {
-        name: "turbo",
-        download: download(
-            "ggml-large-v3-turbo.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin",
-            1_624_555_275,
-            "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-        ),
-    },
+    model!(
+        "tiny",
+        "ggml-tiny.bin",
+        77_691_713,
+        "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+    ),
+    model!(
+        "base",
+        "ggml-base.bin",
+        147_951_465,
+        "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+    ),
+    model!(
+        "small",
+        "ggml-small.bin",
+        487_601_967,
+        "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+    ),
+    model!(
+        "medium",
+        "ggml-medium.bin",
+        1_533_763_059,
+        "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+    ),
+    model!(
+        "large-v3",
+        "ggml-large-v3.bin",
+        3_095_033_483,
+        "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+    ),
+    model!(
+        "turbo",
+        "ggml-large-v3-turbo.bin",
+        1_624_555_275,
+        "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+    ),
 ];
 
 /// Silero VAD v6.2.0 for whisper.cpp, from `ggml-org/whisper-vad` at a fixed commit.
