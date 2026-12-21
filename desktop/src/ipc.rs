@@ -86,7 +86,24 @@ struct SendMessageArgs {
 /// Returns desktop version, licence, motto, and active launch metadata.
 #[tauri::command]
 pub fn app_info(state: State<'_, AppState>) -> AppInfo {
-    state.app_info()
+    let mut info = state.app_info();
+    // A reloaded WebView needs the next launch's choice, not this supervisor's startup mode.
+    if info.background.is_some() {
+        info.background = state.home_dir().as_deref().map(crate::background::read);
+    }
+    info
+}
+
+/// Saves the next launch's choice. This command never starts or stops a gateway.
+#[tauri::command]
+fn save_background(state: State<'_, AppState>, keep: bool) -> Result<(), &'static str> {
+    let home = state
+        .home_dir()
+        .filter(|_| state.background.is_some())
+        .ok_or("Background settings are unavailable for this launch.")?;
+    crate::background::save(&home, keep).map_err(
+        |_| "Could not save the background choice. Check profile permissions and try again.",
+    )
 }
 
 /// Parses and sanitises Markdown in Rust, rejecting oversized inputs.
@@ -400,6 +417,7 @@ async fn disconnect_generation<R: Runtime>(
 fn dispatch_sync_command<R: Runtime>(invoke: Invoke<R>) -> bool {
     let handler: fn(Invoke<R>) -> bool = tauri::generate_handler![
         app_info,
+        save_background,
         render_markdown,
         gateway_status,
         validate_gateway_url,
@@ -456,6 +474,10 @@ pub fn configure_builder<R: Runtime>(builder: Builder<R>, state: AppState) -> Bu
 #[cfg(test)]
 #[path = "ipc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "background_ipc_tests.rs"]
+mod background_tests;
 
 #[cfg(test)]
 #[path = "ipc_mode_tests.rs"]

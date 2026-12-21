@@ -1215,7 +1215,45 @@ async function handleGatewayValidate(event) {
   }
 }
 
+function setupBackgroundChoice(choice) {
+  if (!choice) return;
+  const panel = document.getElementById("background-choice");
+  const result = document.getElementById("background-result");
+  const saved = document.getElementById("background-saved");
+  const keep = document.getElementById("background-keep");
+  const stop = document.getElementById("background-stop");
+  function showSaved(value) {
+    document.getElementById("view-gateway").prepend(panel);
+    result.textContent = (value ? keep.textContent : stop.textContent) + " applies on the next launch.";
+    keep.setAttribute("aria-pressed", String(value));
+    stop.setAttribute("aria-pressed", String(!value));
+  }
+  async function save(value) {
+    keep.disabled = stop.disabled = true;
+    try {
+      await invokeCommand("save_background", { keep: value });
+      showSaved(value);
+      saved.textContent = result.textContent + " Change this in Gateway. This window is unchanged.";
+      saved.hidden = false;
+    } catch {
+      saved.hidden = true;
+      result.textContent = "Could not save this choice. Check profile permissions and try again.";
+    } finally {
+      keep.disabled = stop.disabled = false;
+    }
+  }
+  if (choice !== "ask") showSaved(choice === "keep");
+  keep.addEventListener("click", () => save(true));
+  stop.addEventListener("click", () => save(false));
+  panel.hidden = false;
+}
+
 function updateGatewayCard(status) {
+  if (status.background_error) {
+    const notice = document.getElementById("background-error");
+    notice.textContent = status.background_error + " Switching to a private engine for this window. The shared gateway may still be running.";
+    notice.hidden = false;
+  }
   const modeEl = document.getElementById("gw-mode");
   const stateEl = document.getElementById("gw-state");
   const protoEl = document.getElementById("gw-protocol");
@@ -1449,6 +1487,7 @@ async function bootstrap() {
     ]);
     setTheme(info.theme);
     updateAboutCard(info);
+    setupBackgroundChoice(info.background);
     if (appState.onboardingEpoch === preBootstrapOnboardingEpoch) {
       renderOnboardingBanner(obStatus);
     }

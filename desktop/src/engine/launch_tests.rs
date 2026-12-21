@@ -68,6 +68,14 @@ if \"%~1\"==\"--version\" (\r\n\
   echo Reformed Agent !FAKE_VERSION!\r\n\
   exit /b 0\r\n\
 )\r\n\
+if \"%~1\"==\"gateway\" (\r\n\
+  echo %*>>ensure.calls\r\n\
+  if \"!FAKE_MODE!\"==\"silent\" goto hang\r\n\
+  if \"!FAKE_MODE!\"==\"empty\" exit /b 0\r\n\
+  echo {\"state\":\"ready\"}\r\n\
+  if \"!FAKE_MODE!\"==\"refused\" exit 1\r\n\
+  exit /b 0\r\n\
+)\r\n\
 if \"!FAKE_MODE!\"==\"exit-early\" exit /b 3\r\n\
 if \"!FAKE_MODE!\"==\"silent\" goto hang\r\n\
 set /p TOK=\r\n\
@@ -93,14 +101,8 @@ exit /b 0\r\n\
 :hang\r\n\
 goto hang\r\n";
     fs::write(&script, body).expect("write fake engine cmd script");
-    (
-        PathBuf::from("cmd.exe"),
-        vec![
-            OsString::from("/D"),
-            OsString::from("/C"),
-            script.into_os_string(),
-        ],
-    )
+    let args = vec!["/D".into(), "/C".into(), script.into_os_string()];
+    (PathBuf::from("cmd.exe"), args)
 }
 
 #[cfg(not(windows))]
@@ -112,6 +114,14 @@ if [ \"$1\" = \"--version\" ]; then
   if [ \"$FAKE_VERSION\" = \"hang\" ]; then exec sleep 30; fi
   if [ -n \"$FAKE_PROBE_MARKER\" ]; then printf 'done\\n' > \"$FAKE_PROBE_MARKER\"; fi
   printf 'Reformed Agent %s\\n' \"$FAKE_VERSION\"
+  exit 0
+fi
+if [ \"$1\" = \"gateway\" ]; then
+  echo \"$*\" >>ensure.calls
+  if [ \"$FAKE_MODE\" = \"silent\" ]; then exec sleep 30; fi
+  if [ \"$FAKE_MODE\" = \"empty\" ]; then exit 0; fi
+  echo '{\"state\":\"ready\"}'
+  if [ \"$FAKE_MODE\" = \"refused\" ]; then exit 1; fi
   exit 0
 fi
 if [ \"$FAKE_MODE\" = \"exit-early\" ]; then exit 3; fi
@@ -204,7 +214,7 @@ fn start_with_channel(
     (sup, rx)
 }
 
-fn wait_for_file(path: &Path) -> String {
+pub(super) fn wait_for_file(path: &Path) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !path.is_file() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

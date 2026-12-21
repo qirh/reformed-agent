@@ -249,7 +249,8 @@ fn attempt(
     shared: &Shared,
     run: u64,
 ) -> Result<(Outcome, Duration), Outcome> {
-    match probe_version(config).map_err(fatal_start)? {
+    match probe_version(config, inbox).map_err(fatal_start)? {
+        Probe::Stop => return Err(Outcome::Stop),
         Probe::Match => {}
         Probe::Refused(reason) => return Err(Outcome::Fatal(reason)),
         Probe::NoAnswer(reason) => return Ok((Outcome::Exited(reason), Duration::ZERO)),

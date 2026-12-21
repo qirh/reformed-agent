@@ -123,8 +123,19 @@ pub(crate) fn start_owned_with_discovery<R: Runtime>(
         return;
     };
     if !state.is_owned_mode() {
+        let config = if state.background == Some(crate::background::Choice::Keep) {
+            match discover(&home) {
+                Ok(config) => Some(config),
+                Err(reason) => {
+                    publish_if_active(app, "stopped", None, Some(reason));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let resolve: Resolve = Arc::new(move || crate::attach::resolve(&home));
-        start_attached_with_clock(app, resolve, None);
+        start_attached_with_clock(app, resolve, None, config);
         return;
     }
     match discover(&home) {
@@ -154,11 +165,30 @@ pub(crate) fn start_attached_with_clock<R: Runtime>(
     app: &AppHandle<R>,
     resolve: Resolve,
     clock: Option<Arc<dyn Clock>>,
+    config: Option<Config>,
 ) {
     let clock = clock.unwrap_or_else(|| Arc::new(SystemClock(std::time::Instant::now())));
     let attach = Some((Arc::clone(&resolve), Arc::clone(&clock)));
     start_supervised(app, attach, |on_change| {
-        Supervisor::attach(resolve, clock, on_change)
+        let Some(config) = config else {
+            return Supervisor::attach(resolve, clock, on_change);
+        };
+        let handle = app.clone();
+        Supervisor::background(
+            config,
+            resolve,
+            clock,
+            on_change,
+            Box::new(move |reason| {
+                let owned = handle.state::<OwnedGateway>();
+                let mut slot = owned
+                    .inner
+                    .lock()
+                    .expect("owned gateway lock should not be poisoned");
+                slot.attach = None;
+                handle.state::<AppState>().fall_back(reason);
+            }),
+        )
     });
 }
 

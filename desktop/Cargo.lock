@@ -2527,6 +2527,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hermes-config",
+ "rustix",
  "serde",
  "serde_json",
  "tauri",

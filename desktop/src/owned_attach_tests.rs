@@ -52,6 +52,7 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
 fn attach_fixture(
     ticket: &str,
     refusals: usize,
+    background: bool,
 ) -> (
     BlockingMockGateway,
     TempDir,
@@ -83,13 +84,47 @@ fn attach_fixture(
     let home = Some(temp.path().to_path_buf());
     let app = build_app(AppState::with_home(true, false, None, home));
     let (statuses, _) = collect_owned_events(&app);
-    start_attached_with_clock(app.handle(), resolve, Some(Arc::new(FastClock::default())));
+    let config = background.then(|| {
+        crate::engine::launch_tests::fake_engine_config(
+            temp.path(),
+            "ready",
+            addr.port(),
+            env!("CARGO_PKG_VERSION"),
+            &[],
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    });
+    start_attached_with_clock(
+        app.handle(),
+        resolve,
+        Some(Arc::new(FastClock::default())),
+        config,
+    );
     (server, temp, app, calls, statuses)
 }
 
 #[test]
+fn opted_in_startup_ensures_once_and_reconnects_with_fresh_tickets_only() {
+    let (_server, temp, app, calls, _) = attach_fixture(TICKET, 0, true);
+    let state = app.state::<AppState>();
+    wait_for("attached", || state.gateway_status().state == "connected");
+    state.close_active_client_now();
+    wait_for("reattached", || {
+        calls.load(Ordering::SeqCst) == 2 && state.gateway_status().state == "connected"
+    });
+    shutdown(app.handle());
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("ensure.calls"))
+            .expect("ensure")
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn attach_mode_connects_with_the_ticket_and_reattaches_after_a_loss() {
-    let (server, _temp, app, calls, _) = attach_fixture(TICKET, 0);
+    let (server, _temp, app, calls, _) = attach_fixture(TICKET, 0, false);
     let state = || app.state::<AppState>().gateway_status();
     wait_for("the first attachment", || state().state == "connected");
     assert_eq!(state().endpoint.as_deref(), Some(server.url.as_str()));
@@ -125,7 +160,7 @@ fn a_state_without_a_gateway_cannot_claim_a_run_or_publish_connecting() {
 
 #[test]
 fn a_stopped_attach_loop_restarts_on_connect() {
-    let (server, _temp, app, calls, _) = attach_fixture(TICKET, 1);
+    let (server, _temp, app, calls, _) = attach_fixture(TICKET, 1, false);
     let state = || app.state::<AppState>().gateway_status();
     wait_for("the refusal to stop the loop", || {
         state().state == "stopped"
@@ -178,7 +213,7 @@ fn pause_restart(
 
 #[test]
 fn shutdown_during_a_restart_prevents_a_new_attach_loop() {
-    let (_server, _temp, app, calls, _) = attach_fixture(TICKET, 1);
+    let (_server, _temp, app, calls, _) = attach_fixture(TICKET, 1, false);
     let (release, first) = pause_restart(&app);
     shutdown(app.handle());
     release.send(()).expect("release");
@@ -191,7 +226,7 @@ fn shutdown_during_a_restart_prevents_a_new_attach_loop() {
 
 #[test]
 fn another_window_cannot_dial_while_a_stopped_loop_is_being_joined() {
-    let (_server, _temp, app, calls, _) = attach_fixture(TICKET, 1);
+    let (_server, _temp, app, calls, _) = attach_fixture(TICKET, 1, false);
     let (release, first) = pause_restart(&app);
     let second = attach_loop_takes_connect(app.handle());
     release.send(()).expect("release");
@@ -207,7 +242,7 @@ fn another_window_cannot_dial_while_a_stopped_loop_is_being_joined() {
 #[test]
 fn a_refused_ticket_is_reported_and_retried_not_connected() {
     let (_server, _temp, app, calls, statuses) =
-        attach_fixture("0123456789abcdef0123456789abcdef", 0);
+        attach_fixture("0123456789abcdef0123456789abcdef", 0, false);
     wait_for("a retry", || calls.load(Ordering::SeqCst) >= 2);
     shutdown(app.handle());
     let states: Vec<String> = statuses

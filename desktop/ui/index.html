@@ -36,6 +36,26 @@
     </header>
 
     <main id="main-content" class="app-main" tabindex="-1">
+      <div id="background-error" class="banner" role="status" hidden></div>
+      <section id="background-choice" class="onboarding-banner" aria-labelledby="background-title" hidden>
+        <div class="onboarding-copy">
+          <h2 id="background-title">Keep turns running after you close the window?</h2>
+          <p class="onboarding-text">
+            From the next launch, Keep running starts or connects to this profile’s shared gateway.
+            It also runs configured messaging platforms and stays on after the window closes.
+            Stop with the window uses a private engine. It won’t stop a gateway already running.
+          </p>
+          <p class="onboarding-text">
+            To stop the shared gateway, run <code>reformed gateway stop</code> for this profile.
+          </p>
+          <p id="background-result" class="onboarding-text" role="status"></p>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn-secondary" id="background-keep">Keep running</button>
+          <button type="button" class="btn-secondary" id="background-stop">Stop with the window</button>
+        </div>
+      </section>
+      <div id="background-saved" class="banner" role="status" hidden></div>
       <section
         id="onboarding-banner"
         class="onboarding-banner"
