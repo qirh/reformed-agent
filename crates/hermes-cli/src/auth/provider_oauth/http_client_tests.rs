@@ -164,6 +164,10 @@ fn oauth_url_validation_allows_safe_and_rejects_unsafe() {
         let e = validate_oauth_endpoint_url(raw).expect_err("reject");
         assert!(matches!(e, AgentError::AuthFailed(_)), "{raw:?}: {e:?}");
     }
+    err_has(
+        validate_oauth_endpoint_url("https:example.com/t"),
+        "missing '://' separator",
+    );
 }
 
 #[test]
@@ -249,11 +253,53 @@ async fn oauth_response_reader_enforces_redirect_size_and_utf8() {
     ];
     for (reply, lim, want) in cases {
         let (origin, task) = raw_once(reply).await;
-        let (url, c) = prepare_oauth_http_client(&origin, 5.0).expect("client");
+        let query_url = format!("{origin}/token?secret=topsecret");
+        let (url, c) = prepare_oauth_http_client(&query_url, 5.0).expect("client");
         let resp = c.get(url).send().await.expect("send");
-        err_has(read_oauth_response_text_bounded(resp, "p", lim).await, want);
+        let err = read_oauth_response_text_bounded(resp, "p", lim)
+            .await
+            .expect_err("must reject");
+        assert!(err.to_string().contains(want), "{err}");
+        assert!(!err.to_string().contains("topsecret"), "URL leaked: {err}");
         task.await.expect("raw server");
     }
+}
+
+#[tokio::test]
+async fn oauth_response_reader_accepts_exact_limit_and_omits_empty_gemini_secret() {
+    for reply in [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n01234567".as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n01234567".as_slice(),
+    ] {
+        let (origin, task) = raw_once(reply).await;
+        let (url, c) = prepare_oauth_http_client(&origin, 5.0).expect("client");
+        let resp = c.get(url).send().await.expect("send");
+        let text = read_oauth_response_text_bounded(resp, "p", 8)
+            .await
+            .expect("exact limit ok");
+        assert_eq!(text, "01234567");
+        task.await.expect("raw server");
+    }
+    let server = MockServer::start().await;
+    post_mock(
+        &server,
+        "/token",
+        200,
+        r#"{"access_token":"at","refresh_token":"rt","expires_in":3600}"#,
+    )
+    .await;
+    let cfg = GeminiOAuthClientConfig {
+        token_url: format!("{}/token", server.uri()),
+        client_id: "cid".into(),
+        client_secret: String::new(),
+    };
+    let tok = exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0)
+        .await
+        .expect("exchange ok");
+    assert_eq!(tok.access_token, "at");
+    let reqs = server.received_requests().await.expect("reqs");
+    let body = String::from_utf8_lossy(&reqs[0].body);
+    assert!(!body.contains("client_secret="), "empty secret sent: {body}");
 }
 
 async fn run_proxy_child_probe() {
@@ -337,10 +383,13 @@ async fn oauth_loopback_bypasses_http_proxy_and_https_uses_proxy() {
     });
     let (_, m) = module_path!().split_once("::").expect("module");
     let test = format!("{m}::oauth_loopback_bypasses_http_proxy_and_https_uses_proxy");
-    let out = proxy_child_cmd(addr, &test)
-        .output()
-        .await
-        .expect("run probe");
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        proxy_child_cmd(addr, &test).output(),
+    )
+    .await
+    .expect("proxy probe timeout")
+    .expect("run probe");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains("1 passed; 0 failed"),

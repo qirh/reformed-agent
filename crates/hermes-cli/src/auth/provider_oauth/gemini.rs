@@ -468,7 +468,7 @@ async fn post_gemini_oauth_form(
         .form(form)
         .send()
         .await
-        .map_err(|e| AgentError::AuthFailed(format!("{error_prefix}: {e}")))?;
+        .map_err(|e| AgentError::AuthFailed(format!("{error_prefix}: {}", e.without_url())))?;
     read_oauth_checked_body(response, read_label, error_prefix).await
 }
 
@@ -525,12 +525,14 @@ async fn refresh_gemini_cli_state_with_userinfo(
     })?;
     let cfg = resolve_gemini_oauth_client_config();
     let timeout = default_http_timeout_seconds(timeout_seconds, 20.0);
-    let form = [
+    let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token.as_str()),
         ("client_id", cfg.client_id.as_str()),
-        ("client_secret", cfg.client_secret.as_str()),
     ];
+    if !cfg.client_secret.is_empty() {
+        form.push(("client_secret", cfg.client_secret.as_str()));
+    }
     let body = post_gemini_oauth_form(
         &cfg.token_url,
         timeout,
@@ -560,7 +562,9 @@ async fn build_refreshed_gemini_state(
             fetch_gemini_user_email_from(userinfo_endpoint, &exchanged.access_token, timeout).await
         }
     };
-    let expires = jiff::Timestamp::now().as_millisecond() + exchanged.expires_in_seconds * 1000;
+    let expires = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_add(exchanged.expires_in_seconds.saturating_mul(1000));
     Ok(GeminiOAuthFileState {
         refresh: pack_gemini_refresh(
             Some(exchanged.refresh_token.as_str()),
@@ -713,14 +717,16 @@ async fn exchange_gemini_login_code(
     redirect_uri: &str,
     timeout: f64,
 ) -> Result<GeminiTokenExchange, AgentError> {
-    let form = [
+    let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("code_verifier", code_verifier),
         ("client_id", cfg.client_id.as_str()),
         ("redirect_uri", redirect_uri),
-        ("client_secret", cfg.client_secret.as_str()),
     ];
+    if !cfg.client_secret.is_empty() {
+        form.push(("client_secret", cfg.client_secret.as_str()));
+    }
     let token_body = post_gemini_oauth_form(
         &cfg.token_url,
         timeout,
@@ -746,7 +752,11 @@ async fn finalize_gemini_login_credentials(
     let state = GeminiOAuthFileState {
         refresh: pack_gemini_refresh(Some(&token.refresh_token), project_id.as_deref(), None),
         access: Some(token.access_token.clone()),
-        expires: Some(jiff::Timestamp::now().as_millisecond() + token.expires_in_seconds * 1000),
+        expires: Some(
+            jiff::Timestamp::now()
+                .as_millisecond()
+                .saturating_add(token.expires_in_seconds.saturating_mul(1000)),
+        ),
         email: email.clone(),
         project_id: project_id.clone(),
         managed_project_id: None,

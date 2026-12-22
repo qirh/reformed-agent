@@ -77,7 +77,10 @@ async fn exchange_anthropic_oauth_token(
         .send()
         .await
         .map_err(|e| {
-            AgentError::AuthFailed(format!("Anthropic OAuth token exchange failed: {e}"))
+            AgentError::AuthFailed(format!(
+                "Anthropic OAuth token exchange failed: {}",
+                e.without_url()
+            ))
         })?;
     let body = read_oauth_checked_body(
         response,
@@ -275,9 +278,13 @@ async fn request_nous_device_grant(
     client_id: &str,
     scope: &str,
 ) -> Result<NousDeviceGrant, AgentError> {
+    let mut form = vec![("client_id", client_id)];
+    if !scope.is_empty() {
+        form.push(("scope", scope));
+    }
     let device_resp = client
         .post(device_url)
-        .form(&[("client_id", client_id), ("scope", scope)])
+        .form(&form)
         .send()
         .await
         .map_err(|e| {
@@ -480,12 +487,14 @@ async fn login_codex_device_code_for_urls(
     options: CodexDeviceCodeOptions,
 ) -> Result<CodexAuthState, AgentError> {
     let timeout_secs = default_http_timeout_seconds(options.timeout_seconds, 15.0);
-    let (issuer_url, client) =
+    let (issuer_url, issuer_client) =
         prepare_oauth_http_client_for(issuer, timeout_secs, "failed to request codex device code")?;
-    let token_endpoint = validate_oauth_endpoint_url_for(token_url, "codex token exchange failed")?;
+    let (token_endpoint, token_client) =
+        prepare_oauth_http_client_for(token_url, timeout_secs, "codex token exchange failed")?;
     let issuer_base = issuer_url.as_str().trim_end_matches('/');
-    login_codex_device_code_with_client(
-        &client,
+    login_codex_device_code_with_clients(
+        &issuer_client,
+        &token_client,
         issuer_base,
         token_endpoint.as_str(),
         options.open_browser,
@@ -502,7 +511,12 @@ async fn request_codex_device_usercode(
         .json(&serde_json::json!({ "client_id": CODEX_OAUTH_CLIENT_ID }))
         .send()
         .await
-        .map_err(|e| AgentError::AuthFailed(format!("failed to request codex device code: {e}")))?;
+        .map_err(|e| {
+            AgentError::AuthFailed(format!(
+                "failed to request codex device code: {}",
+                e.without_url()
+            ))
+        })?;
     let usercode_body = read_oauth_checked_body(
         usercode_resp,
         "codex device code",
@@ -557,7 +571,9 @@ async fn poll_codex_device_authorization(
             }))
             .send()
             .await
-            .map_err(|e| AgentError::AuthFailed(format!("codex device poll failed: {e}")))?;
+            .map_err(|e| {
+                AgentError::AuthFailed(format!("codex device poll failed: {}", e.without_url()))
+            })?;
         match poll_resp.status().as_u16() {
             200 => {
                 let body = read_oauth_response_text(poll_resp, "codex poll").await?;
@@ -595,7 +611,9 @@ async fn exchange_codex_oauth_token(
         ])
         .send()
         .await
-        .map_err(|e| AgentError::AuthFailed(format!("codex token exchange failed: {e}")))?;
+        .map_err(|e| {
+            AgentError::AuthFailed(format!("codex token exchange failed: {}", e.without_url()))
+        })?;
     let token_body =
         read_oauth_checked_body(token_resp, "codex token", "codex token exchange failed").await?;
     let token_payload: CodexTokenResponse = serde_json::from_str(&token_body)
@@ -619,13 +637,14 @@ async fn exchange_codex_oauth_token(
     })
 }
 
-async fn login_codex_device_code_with_client(
-    client: &reqwest::Client,
+async fn login_codex_device_code_with_clients(
+    issuer_client: &reqwest::Client,
+    token_client: &reqwest::Client,
     issuer: &str,
     token_url: &str,
     open_browser: bool,
 ) -> Result<CodexAuthState, AgentError> {
-    let grant = request_codex_device_usercode(client, issuer).await?;
+    let grant = request_codex_device_usercode(issuer_client, issuer).await?;
     let verify_url = format!("{issuer}/codex/device");
     println!("To continue, follow these steps:\n");
     println!("  1. Open this URL in your browser:");
@@ -636,8 +655,18 @@ async fn login_codex_device_code_with_client(
     maybe_open_browser(&verify_url, open_browser);
 
     let deadline = Instant::now() + Duration::from_secs(15 * 60);
-    let approval = poll_codex_device_authorization(client, issuer, &grant, deadline).await?;
-    exchange_codex_oauth_token(client, token_url, &approval).await
+    let approval = poll_codex_device_authorization(issuer_client, issuer, &grant, deadline).await?;
+    exchange_codex_oauth_token(token_client, token_url, &approval).await
+}
+
+#[cfg(test)]
+async fn login_codex_device_code_with_client(
+    client: &reqwest::Client,
+    issuer: &str,
+    token_url: &str,
+    open_browser: bool,
+) -> Result<CodexAuthState, AgentError> {
+    login_codex_device_code_with_clients(client, client, issuer, token_url, open_browser).await
 }
 
 fn check_device_auth_deadline(deadline: Instant) -> Result<(), AgentError> {

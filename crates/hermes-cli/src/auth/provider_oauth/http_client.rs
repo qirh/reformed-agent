@@ -31,19 +31,13 @@ fn is_canonical_loopback_host(host: &str) -> bool {
 
 fn is_allowed_oauth_scheme_and_host(url: &reqwest::Url) -> bool {
     match url.scheme() {
-        "https" => url.host_str().is_some(),
+        "https" => true,
         "http" => url.host_str().is_some_and(is_canonical_loopback_host),
         _ => false,
     }
 }
 
-fn oauth_url_has_userinfo(trimmed: &str, url: &reqwest::Url) -> bool {
-    if !url.username().is_empty() || url.password().is_some() {
-        return true;
-    }
-    let Some((_, after_scheme)) = trimmed.split_once("://") else {
-        return true;
-    };
+fn oauth_authority_has_userinfo(after_scheme: &str) -> bool {
     let authority_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
@@ -57,6 +51,11 @@ fn validate_oauth_endpoint_url(raw: &str) -> Result<reqwest::Url, AgentError> {
         ));
     }
     let trimmed = raw.trim();
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return Err(AgentError::AuthFailed(
+            "invalid OAuth endpoint URL: missing '://' separator".into(),
+        ));
+    };
     let url = reqwest::Url::parse(trimmed)
         .map_err(|e| AgentError::AuthFailed(format!("invalid OAuth endpoint URL: {e}")))?;
     if url.fragment().is_some() {
@@ -70,7 +69,7 @@ fn validate_oauth_endpoint_url(raw: &str) -> Result<reqwest::Url, AgentError> {
                 .into(),
         ));
     }
-    if oauth_url_has_userinfo(trimmed, &url) {
+    if oauth_authority_has_userinfo(after_scheme) {
         return Err(AgentError::AuthFailed(
             "OAuth endpoint URL must not include embedded credentials".into(),
         ));
@@ -103,7 +102,7 @@ fn build_oauth_http_client(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .timeout(total_timeout);
-    if url.scheme() == "http" && url.host_str().is_some_and(is_canonical_loopback_host) {
+    if url.scheme() == "http" {
         let port = url.port_or_known_default().unwrap_or(80);
         let addrs = [
             std::net::SocketAddr::from(([127u8, 0, 0, 1], port)),
@@ -120,10 +119,6 @@ fn wrap_oauth_error(operation: &str, err: AgentError) -> AgentError {
         AgentError::Io(detail) => AgentError::Io(format!("{operation}: {detail}")),
         other => other,
     }
-}
-
-fn validate_oauth_endpoint_url_for(raw: &str, operation: &str) -> Result<reqwest::Url, AgentError> {
-    validate_oauth_endpoint_url(raw).map_err(|err| wrap_oauth_error(operation, err))
 }
 
 fn prepare_oauth_http_client(
@@ -163,18 +158,19 @@ async fn read_oauth_response_text_bounded(
     }
     if response
         .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
+        .is_some_and(|len| !usize::try_from(len).is_ok_and(|n| n <= max_bytes))
     {
         return Err(AgentError::AuthFailed(format!(
             "{label} response exceeds {max_bytes} byte limit"
         )));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| AgentError::AuthFailed(format!("{label} response read failed: {e}")))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        AgentError::AuthFailed(format!(
+            "{label} response read failed: {}",
+            e.without_url()
+        ))
+    })? {
         let next = bytes.len().saturating_add(chunk.len());
         if next > max_bytes {
             return Err(AgentError::AuthFailed(format!(
