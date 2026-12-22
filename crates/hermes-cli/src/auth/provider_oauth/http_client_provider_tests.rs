@@ -157,6 +157,7 @@ async fn oauth_transport_timeout_and_malformed_payload_errors() {
     let l = bind_loopback().await;
     let closed = format!("http://{}", l.local_addr().expect("addr"));
     drop(l);
+    let closed_secret = format!("{closed}/topsecret");
     let tok = format!("{closed}/t?secret=topsecret");
     let (cu, c) = prepare_oauth_http_client(&tok, 5.0).expect("c");
     let (ng, cg) = sample_grants();
@@ -167,16 +168,18 @@ async fn oauth_transport_timeout_and_malformed_payload_errors() {
     };
     let dl = Instant::now() + Duration::from_secs(5);
     let errs = [
-        exchange_anthropic_oauth_token(&c, cu.clone(), &serde_json::json!({})).await.unwrap_err(),
-        request_nous_device_grant(&c, cu.clone(), "c", "s").await.unwrap_err(),
-        poll_nous_device_token(&c, &cu, "c", &ng).await.unwrap_err(),
-        request_codex_device_usercode(&c, &closed).await.unwrap_err(),
-        poll_codex_device_authorization(&c, &closed, &cg, dl).await.unwrap_err(),
-        exchange_codex_oauth_token(&c, &tok, &c_app()).await.unwrap_err(),
-        exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await.unwrap_err(),
+        ("Anthropic OAuth", exchange_anthropic_oauth_token(&c, cu.clone(), &serde_json::json!({})).await.unwrap_err()),
+        ("device code request failed:", request_nous_device_grant(&c, cu.clone(), "c", "s").await.unwrap_err()),
+        ("poll", poll_nous_device_token(&c, &cu, "c", &ng).await.unwrap_err()),
+        ("failed to request codex", request_codex_device_usercode(&c, &closed_secret).await.unwrap_err()),
+        ("codex device poll failed:", poll_codex_device_authorization(&c, &closed_secret, &cg, dl).await.unwrap_err()),
+        ("codex token exchange failed:", exchange_codex_oauth_token(&c, &tok, &c_app()).await.unwrap_err()),
+        ("Google OAuth token exchange failed:", exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await.unwrap_err()),
     ];
-    for err in errs {
-        assert!(!err.to_string().contains("topsecret"), "URL leaked: {err}");
+    for (prefix, err) in errs {
+        let msg = err.to_string();
+        assert!(msg.contains(prefix), "want {prefix:?}: {msg}");
+        assert!(!msg.contains("topsecret") && !msg.contains(&closed), "URL leaked: {msg}");
     }
     err_has(
         poll_codex_device_authorization(&c, &closed, &cg, Instant::now()).await,
@@ -190,11 +193,15 @@ async fn oauth_omits_empty_nous_scope_and_respects_optional_gemini_secret() {
     let dev = r#"{"device_code":"d","user_code":"u","verification_uri":"https://a.test"}"#;
     post_mock(&server, "/dev", 200, dev).await;
     let (u, c) = prepare_oauth_http_client(&format!("{}/dev", server.uri()), 5.0).expect("c");
-    request_nous_device_grant(&c, u, "cid", "")
+    request_nous_device_grant(&c, u.clone(), "cid", "")
         .await
         .expect("empty scope ok");
+    request_nous_device_grant(&c, u, "cid", "openid")
+        .await
+        .expect("non-empty scope ok");
     let reqs = server.received_requests().await.expect("reqs");
     assert!(!String::from_utf8_lossy(&reqs[0].body).contains("scope="));
+    assert!(String::from_utf8_lossy(&reqs[1].body).contains("scope=openid"));
 
     let mut form = Vec::new();
     append_optional_client_secret(&mut form, "");
