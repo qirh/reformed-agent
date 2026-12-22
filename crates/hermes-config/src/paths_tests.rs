@@ -333,6 +333,19 @@ fn unreadable_settings_do_not_switch_to_the_earlier_profile() {
 
 #[cfg(unix)]
 #[test]
+fn a_profile_lookup_error_does_not_adopt_another_home() {
+    with_clean_home(|user_home| {
+        let own = user_home.join(DEFAULT_HOME_DIR);
+        std::os::unix::fs::symlink(&own, &own).unwrap();
+        with_data(&user_home.join(EARLIER_HOME_DIR));
+        let error = select_home_at_start().unwrap_err();
+        assert!(error.contains("config.yaml"), "{error}");
+        assert_eq!(hermes_home(), own);
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn a_dangling_settings_entry_prevents_silent_profile_switches() {
     with_clean_home(|user_home| {
         let own = user_home.join(DEFAULT_HOME_DIR);
