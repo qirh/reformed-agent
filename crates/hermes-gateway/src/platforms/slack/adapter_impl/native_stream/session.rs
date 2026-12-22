@@ -142,7 +142,7 @@ impl FallbackStreamState {
         let ts = adapter
             .post_blocks(&self.channel, blocks, FALLBACK_BLOCKS_LABEL, thread_target)
             .await?;
-        if self.active_ts.is_none() {
+        if self.active_ts.is_none() && !ts.is_empty() {
             self.active_ts = Some(ts);
         }
         Ok(())
@@ -215,13 +215,15 @@ impl<'adapter> SlackStreamSession<'adapter> {
             max_total_bytes: request.effective_max_total_bytes(),
         };
         if let Some(initial) = request.initial_text.as_deref().filter(|s| !s.is_empty()) {
-            for chunk in split_message(initial, chunk_limit_bytes) {
-                if let Err(error) = session.deliver_single_chunk(&chunk).await {
-                    let sent = session.delivered_content().len();
-                    if sent == 0 {
+            let chunks = split_message(initial, chunk_limit_bytes);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if let Err(error) = session.deliver_single_chunk(chunk).await {
+                    if idx == 0 {
                         return Err(error.into());
                     }
-                    session.pending_buffer.push_str(&initial[sent..]);
+                    for remaining in &chunks[idx..] {
+                        session.pending_buffer.push_str(remaining);
+                    }
                     return Err(SlackStreamStartError::PartialFallback {
                         error,
                         session: Box::new(session),
@@ -431,53 +433,23 @@ impl<'adapter> SlackStreamSession<'adapter> {
             && self.pending_buffer.len().saturating_add(final_delta.len()) <= self.chunk_limit_bytes
     }
 
-    async fn finish_fallback_text(&mut self, final_delta: &str) -> Result<(), GatewayError> {
-        let start = self.delivered_content().len() + self.pending_buffer.len();
-        if self.can_coalesce_fallback_finish(final_delta) {
-            let combined = format!("{}{final_delta}", self.pending_buffer);
-            self.deliver_fallback_final(&combined, start).await?;
-            self.pending_buffer.clear();
-            return Ok(());
-        }
-        self.flush().await?;
-        if !final_delta.is_empty() {
-            for chunk in split_message(final_delta, self.chunk_limit_bytes) {
-                self.deliver_fallback_final(&chunk, start).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn deliver_fallback_final(
-        &mut self,
-        chunk: &str,
-        start: usize,
-    ) -> Result<(), GatewayError> {
-        self.deliver_single_chunk(chunk).await?;
-        if let SessionBackend::Fallback(fallback) = &mut self.backend {
-            fallback.stop_start.get_or_insert(start);
-        }
-        Ok(())
-    }
-
-    async fn prepare_finish_delivery(&mut self, final_delta: &str) -> Result<(), GatewayError> {
-        if matches!(self.backend, SessionBackend::Fallback(_)) {
-            return self.finish_fallback_text(final_delta).await;
-        }
-        if self.should_flush_native_before_stop(final_delta) {
-            return self.flush().await;
-        }
-        Ok(())
-    }
-
     async fn finish_backend(
         &mut self,
         final_delta: &str,
         blocks: Option<Value>,
     ) -> Result<(), GatewayError> {
-        self.prepare_finish_delivery(final_delta).await?;
+        let can_coalesce = self.can_coalesce_fallback_finish(final_delta);
+        let flush_native = self.should_flush_native_before_stop(final_delta);
         match &mut self.backend {
             SessionBackend::Native(handle) => {
+                if flush_native {
+                    for chunk in split_message(&self.pending_buffer, self.chunk_limit_bytes) {
+                        self.adapter
+                            .append_stream_single_chunk(handle, &chunk)
+                            .await?;
+                        self.pending_buffer.drain(..chunk.len());
+                    }
+                }
                 stop_native_handle(
                     self.adapter,
                     handle,
@@ -490,12 +462,16 @@ impl<'adapter> SlackStreamSession<'adapter> {
                 Ok(())
             }
             SessionBackend::Fallback(fallback) => {
-                if let Some(block_array) = blocks.as_ref() {
-                    fallback
-                        .post_final_blocks(self.adapter, block_array)
-                        .await?;
-                }
-                Ok(())
+                finish_fallback_backend(
+                    self.adapter,
+                    fallback,
+                    &mut self.pending_buffer,
+                    self.chunk_limit_bytes,
+                    can_coalesce,
+                    final_delta,
+                    blocks.as_ref(),
+                )
+                .await
             }
         }
     }
@@ -542,6 +518,41 @@ async fn stop_native_handle(
 ) -> Result<(), GatewayError> {
     let stop_opts = build_stop_options(saved_pending, final_delta, blocks);
     adapter.stop_stream(handle, &stop_opts).await
+}
+
+async fn finish_fallback_backend(
+    adapter: &SlackAdapter,
+    fallback: &mut FallbackStreamState,
+    pending_buffer: &mut String,
+    chunk_limit_bytes: usize,
+    can_coalesce: bool,
+    final_delta: &str,
+    blocks: Option<&Value>,
+) -> Result<(), GatewayError> {
+    let start = fallback.accumulated.len() + pending_buffer.len();
+    if can_coalesce {
+        let combined = format!("{pending_buffer}{final_delta}");
+        fallback.deliver_chunk(adapter, &combined).await?;
+        fallback.stop_start.get_or_insert(start);
+        pending_buffer.clear();
+    } else {
+        if !pending_buffer.is_empty() {
+            for chunk in split_message(pending_buffer, chunk_limit_bytes) {
+                fallback.deliver_chunk(adapter, &chunk).await?;
+                pending_buffer.drain(..chunk.len());
+            }
+        }
+        if !final_delta.is_empty() {
+            for chunk in split_message(final_delta, chunk_limit_bytes) {
+                fallback.deliver_chunk(adapter, &chunk).await?;
+                fallback.stop_start.get_or_insert(start);
+            }
+        }
+    }
+    if let Some(block_array) = blocks {
+        fallback.post_final_blocks(adapter, block_array).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

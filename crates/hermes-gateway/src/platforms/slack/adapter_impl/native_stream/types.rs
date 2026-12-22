@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io;
 
 use hermes_core::errors::GatewayError;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -28,7 +29,7 @@ pub(super) const MAX_STREAM_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_STREAM_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Maximum distinct channel IDs cached before evicting the lowest sorted ID.
-pub(super) const MAX_CACHED_UNSUPPORTED_CHANNELS: usize = 512;
+const MAX_CACHED_UNSUPPORTED_CHANNELS: usize = 512;
 
 /// Scope at which Slack native streaming is known to be unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +71,7 @@ impl NativeStreamCapabilityCache {
             .await;
     }
 
-    pub(super) async fn record_unsupported_with_cap(
+    async fn record_unsupported_with_cap(
         &self,
         scope: CapabilityFallbackScope,
         channel: &str,
@@ -83,7 +84,10 @@ impl NativeStreamCapabilityCache {
                 guard.unsupported_channels.clear();
             }
             CapabilityFallbackScope::Channel => {
-                if guard.adapter_unsupported || guard.unsupported_channels.contains(channel) {
+                if channel_cap == 0
+                    || guard.adapter_unsupported
+                    || guard.unsupported_channels.contains(channel)
+                {
                     return;
                 }
                 if guard.unsupported_channels.len() >= channel_cap {
@@ -390,6 +394,24 @@ pub(super) fn validate_start_request(
     Ok(channel)
 }
 
+struct BoundedByteCounter {
+    remaining: usize,
+}
+
+impl io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.remaining {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        self.remaining -= buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn validate_stop_blocks(blocks: Option<&Value>) -> Result<Option<&Value>, GatewayError> {
     let Some(value) = blocks else {
         return Ok(None);
@@ -402,8 +424,10 @@ pub(super) fn validate_stop_blocks(blocks: Option<&Value>) -> Result<Option<&Val
     if items.is_empty() {
         return Ok(None);
     }
-    let mut budget = vec![0; MAX_STREAM_BLOCK_BYTES];
-    serde_json::to_writer(&mut budget[..], value).map_err(|_| {
+    let mut counter = BoundedByteCounter {
+        remaining: MAX_STREAM_BLOCK_BYTES,
+    };
+    serde_json::to_writer(&mut counter, value).map_err(|_| {
         GatewayError::SendFailed("Slack stream blocks exceed the 64 KiB limit".into())
     })?;
     Ok(Some(value))

@@ -372,6 +372,9 @@ impl SlackAdapter {
         };
         let start = handle.stop_start.unwrap_or(handle.streamed_content.len());
         let text = remaining_final_text(text, &handle.streamed_content[start..])?;
+        if text.is_empty() {
+            return Ok(None);
+        }
         ensure_handle_budget(handle, text)?;
         let mut chunks = split_message(text, handle.max_chunk_bytes);
         let tail = chunks.pop();
@@ -461,3 +464,7 @@ impl SlackAdapter {
 #[cfg(test)]
 #[path = "native_stream_tests.rs"]
 pub(super) mod native_stream_tests;
+
+#[cfg(test)]
+#[path = "native_stream/edge_tests.rs"]
+mod edge_tests;

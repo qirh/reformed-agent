@@ -186,10 +186,36 @@ async fn resume_oversized_fallback_start_sends_only_the_unacknowledged_suffix() 
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }
 
-#[tokio::test]
-async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_start() {
+fn assert_unclosed_start_error(
+    req: &SlackStartStreamRequest,
+    err: SlackStreamStartError<'_>,
+) -> Box<SlackNativeStreamHandle> {
     use std::error::Error;
 
+    assert!(err.source().unwrap().to_string().contains("retry after 7s"));
+    let diagnostic = format!("{err:?}");
+    assert_eq!(diagnostic, err.to_string());
+    assert!(diagnostic.contains("stop_failed") && !diagnostic.contains("secret"));
+    let SlackStreamStartError::Unclosed { append, handle, .. } = err else {
+        panic!("expected a recoverable open stream");
+    };
+    assert!(matches!(
+        append,
+        GatewayError::RateLimited {
+            retry_after_secs: Some(7)
+        }
+    ));
+    assert_eq!(handle.ts(), "7.02");
+    assert_eq!(handle.streamed_content(), "secret");
+    assert!(format!("{req:?}").contains("max_chunk_bytes: 6"));
+    assert!(!format!("{req:?}").contains("secret"));
+    assert!(format!("{handle:?}").contains("stopped: false"));
+    assert!(!format!("{handle:?}").contains("secret"));
+    handle
+}
+
+#[tokio::test]
+async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_start() {
     for unified in [false, true] {
         let server = MockServer::start().await;
         let adapter = test_slack_adapter(server.uri());
@@ -203,31 +229,7 @@ async fn failed_start_cleanup_returns_the_live_handle_without_repeating_the_star
         } else {
             adapter.start_stream(&req).await.unwrap_err()
         };
-        assert!(err.source().unwrap().to_string().contains("retry after 7s"));
-        let diagnostic = format!("{err:?}");
-        assert_eq!(diagnostic, err.to_string());
-        assert!(diagnostic.contains("stop_failed"));
-        assert!(!diagnostic.contains("secret"));
-        let SlackStreamStartError::Unclosed {
-            append, mut handle, ..
-        } = err
-        else {
-            panic!("expected a recoverable open stream");
-        };
-        assert!(matches!(
-            append,
-            GatewayError::RateLimited {
-                retry_after_secs: Some(7)
-            }
-        ));
-        assert_eq!(handle.ts(), "7.02");
-        assert_eq!(handle.streamed_content(), "secret");
-        let request_debug = format!("{req:?}");
-        assert!(request_debug.contains("max_chunk_bytes: 6"));
-        assert!(!request_debug.contains("secret"));
-        let handle_debug = format!("{handle:?}");
-        assert!(handle_debug.contains("stopped: false"));
-        assert!(!handle_debug.contains("secret"));
+        let mut handle = assert_unclosed_start_error(&req, err);
         server.verify().await;
         server.reset().await;
         mount_json_posts(&server, &[("/chat.stopStream", stop, json!({"ok":true}))]).await;
@@ -341,6 +343,8 @@ fn stop_block_limit_counts_the_json_array_and_string_delimiters() {
     assert_eq!(validate_stop_blocks(Some(&exact)).unwrap(), Some(&exact));
     let too_long = json!(["x".repeat(65_533)]);
     assert!(validate_stop_blocks(Some(&too_long)).is_err());
+    let mut counter = BoundedByteCounter { remaining: 1 };
+    assert!(std::io::Write::flush(&mut counter).is_ok());
 }
 
 #[test]
@@ -377,34 +381,20 @@ fn capability_error_classification_excludes_channel_not_found() {
 #[tokio::test]
 async fn bounded_capability_cache_evicts_lowest_channel_without_poisoning_adapter() {
     let cache = NativeStreamCapabilityCache::default();
-    cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C2", 2)
-        .await;
-    cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C1", 2)
-        .await;
-    // Repeating C2 at capacity must not evict the lowest ID, C1.
-    cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C2", 2)
-        .await;
-    assert!(cache.is_unsupported("C1").await);
-    assert!(cache.is_unsupported("C2").await);
-
-    // Overflow evicts the lowest ID without poisoning unrelated channels.
-    cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C3", 2)
-        .await;
-    assert!(!cache.is_unsupported("C1").await);
-    assert!(cache.is_unsupported("C2").await);
-    assert!(cache.is_unsupported("C3").await);
-    assert!(!cache.is_unsupported("C999").await);
-
+    let ch = CapabilityFallbackScope::Channel;
+    cache.record_unsupported_with_cap(ch, "C0", 0).await;
+    assert!(!cache.is_unsupported("C0").await);
+    for id in ["C2", "C1", "C2"] {
+        cache.record_unsupported_with_cap(ch, id, 2).await;
+    }
+    assert!(cache.is_unsupported("C1").await && cache.is_unsupported("C2").await);
+    cache.record_unsupported_with_cap(ch, "C3", 2).await;
+    assert!(!cache.is_unsupported("C1").await && cache.is_unsupported("C2").await);
+    assert!(cache.is_unsupported("C3").await && !cache.is_unsupported("C999").await);
     cache
         .record_unsupported_with_cap(CapabilityFallbackScope::Adapter, "C1", 2)
         .await;
-    cache
-        .record_unsupported_with_cap(CapabilityFallbackScope::Channel, "C4", 2)
-        .await;
+    cache.record_unsupported_with_cap(ch, "C4", 2).await;
     assert!(cache.is_unsupported("C999").await);
     cache.reset().await;
     assert!(!cache.is_unsupported("C999").await);

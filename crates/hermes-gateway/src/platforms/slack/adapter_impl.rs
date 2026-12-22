@@ -7,7 +7,12 @@ use super::*;
 #[cfg(test)]
 mod edge_tests;
 mod native_stream;
-pub use native_stream::*;
+pub use native_stream::{
+    SlackNativeStreamHandle, SlackStartStreamRequest, SlackStopStreamOptions, SlackStreamMode,
+    SlackStreamSession, SlackStreamStartError, SlackStreamState, SlackStreamSummary,
+    SLACK_STREAM_DEFAULT_CHUNK_BYTES, SLACK_STREAM_DEFAULT_MAX_TOTAL_BYTES,
+    SLACK_STREAM_MAX_CHUNK_BYTES,
+};
 #[cfg(test)]
 mod title_hooks_tests;
 pub(super) mod views_and_meta;
@@ -509,7 +514,7 @@ impl SlackAdapter {
         if !result.ok {
             return Err(slack_api_error(
                 method,
-                result.error.as_deref().unwrap_or("unknown"),
+                result.error.as_deref().map(str::trim).unwrap_or("unknown"),
             ));
         }
 
