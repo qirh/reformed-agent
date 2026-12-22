@@ -6,20 +6,17 @@ use super::native_stream_tests::{mount_json_posts, test_slack_adapter};
 use super::*;
 use crate::platforms::slack::{BlockKitMessage, MAX_MESSAGE_LENGTH};
 
-#[tokio::test]
-async fn stop_stream_retry_with_exact_delivered_prefix_skips_empty_chunk() {
-    let server = MockServer::start().await;
-    let adapter = test_slack_adapter(server.uri());
+async fn mount_partial_stop_stream(server: &MockServer) {
     let start_ok = json!({"ok": true, "ts": "1.0"});
     let ok = json!({"ok": true});
     mount_json_posts(
-        &server,
+        server,
         &[
             ("/chat.startStream", json!({"channel": "C1"}), start_ok),
             (
                 "/chat.appendStream",
                 json!({"channel": "C1", "ts": "1.0", "markdown_text": "ab"}),
-                ok.clone(),
+                ok,
             ),
         ],
     )
@@ -32,8 +29,15 @@ async fn stop_stream_retry_with_exact_delivered_prefix_skips_empty_chunk() {
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
         .expect(1)
-        .mount(&server)
+        .mount(server)
         .await;
+}
+
+#[tokio::test]
+async fn stop_stream_retry_with_exact_delivered_prefix_skips_empty_chunk() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    mount_partial_stop_stream(&server).await;
     let req = SlackStartStreamRequest::new("C1").with_max_chunk_bytes(2);
     let mut handle = adapter.start_stream(&req).await.expect("start");
     let first = SlackStopStreamOptions::new().with_final_text("abcd");
@@ -44,7 +48,7 @@ async fn stop_stream_retry_with_exact_delivered_prefix_skips_empty_chunk() {
         &[(
             "/chat.stopStream",
             json!({"channel": "C1", "ts": "1.0"}),
-            ok,
+            json!({"ok": true}),
         )],
     )
     .await;
@@ -60,6 +64,29 @@ async fn stop_stream_retry_with_exact_delivered_prefix_skips_empty_chunk() {
             handle.is_stopped()
         ),
         (1, "ab", true)
+    );
+}
+
+#[tokio::test]
+async fn call_api_normalizes_blank_error_codes_to_unknown() {
+    let server = MockServer::start().await;
+    let adapter = test_slack_adapter(server.uri());
+    mount_json_posts(
+        &server,
+        &[(
+            "/reactions.add",
+            json!({"channel": "C1"}),
+            json!({"ok": false, "error": "   "}),
+        )],
+    )
+    .await;
+    let err = adapter
+        .call_api("reactions.add", &json!({"channel": "C1"}))
+        .await
+        .expect_err("blank error");
+    assert!(
+        err.to_string().contains("reactions.add error: unknown"),
+        "{err}"
     );
 }
 

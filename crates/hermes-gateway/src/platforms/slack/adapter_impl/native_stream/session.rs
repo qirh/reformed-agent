@@ -427,18 +427,11 @@ impl<'adapter> SlackStreamSession<'adapter> {
         }
     }
 
-    fn can_coalesce_fallback_finish(&self, final_delta: &str) -> bool {
-        !self.pending_buffer.is_empty()
-            && !final_delta.is_empty()
-            && self.pending_buffer.len().saturating_add(final_delta.len()) <= self.chunk_limit_bytes
-    }
-
     async fn finish_backend(
         &mut self,
         final_delta: &str,
         blocks: Option<Value>,
     ) -> Result<(), GatewayError> {
-        let can_coalesce = self.can_coalesce_fallback_finish(final_delta);
         let flush_native = self.should_flush_native_before_stop(final_delta);
         match &mut self.backend {
             SessionBackend::Native(handle) => {
@@ -466,8 +459,6 @@ impl<'adapter> SlackStreamSession<'adapter> {
                     self.adapter,
                     fallback,
                     &mut self.pending_buffer,
-                    self.chunk_limit_bytes,
-                    can_coalesce,
                     final_delta,
                     blocks.as_ref(),
                 )
@@ -524,15 +515,17 @@ async fn finish_fallback_backend(
     adapter: &SlackAdapter,
     fallback: &mut FallbackStreamState,
     pending_buffer: &mut String,
-    chunk_limit_bytes: usize,
-    can_coalesce: bool,
     final_delta: &str,
     blocks: Option<&Value>,
 ) -> Result<(), GatewayError> {
+    let limit = fallback.message_limit_bytes;
     let start = fallback
         .accumulated
         .len()
         .saturating_add(pending_buffer.len());
+    let can_coalesce = !pending_buffer.is_empty()
+        && !final_delta.is_empty()
+        && pending_buffer.len().saturating_add(final_delta.len()) <= limit;
     if can_coalesce {
         let combined = format!("{pending_buffer}{final_delta}");
         fallback.deliver_chunk(adapter, &combined).await?;
@@ -540,13 +533,13 @@ async fn finish_fallback_backend(
         pending_buffer.clear();
     } else {
         if !pending_buffer.is_empty() {
-            for chunk in split_message(pending_buffer, chunk_limit_bytes) {
+            for chunk in split_message(pending_buffer, limit) {
                 fallback.deliver_chunk(adapter, &chunk).await?;
                 pending_buffer.drain(..chunk.len());
             }
         }
         if !final_delta.is_empty() {
-            for chunk in split_message(final_delta, chunk_limit_bytes) {
+            for chunk in split_message(final_delta, limit) {
                 fallback.deliver_chunk(adapter, &chunk).await?;
                 fallback.stop_start.get_or_insert(start);
             }
