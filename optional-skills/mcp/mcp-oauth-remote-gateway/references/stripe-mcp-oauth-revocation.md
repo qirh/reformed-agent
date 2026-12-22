@@ -52,7 +52,7 @@ Generate the key in Stripe Dashboard → Developers → API keys → **Restricte
 Grant least-privilege scopes for what the bot actually does:
 - account reads: **read** on Charges, Customers, Subscriptions, Coupons/Promotion codes
 - refunds / writes: add the corresponding **write** scopes
-Then `/reload mcp` (full restart only if the breaker is tripped, per pitfall 7).
+Restart the gateway to reconnect the server, then verify its tools. A messaging `/reload mcp` only records a request.
 
 ## Decision rule
 For ANY unattended remote-gateway MCP server that keeps getting its session revoked

@@ -90,8 +90,8 @@ function reloadMcp(mode: string, ctx: SlashRunCtx) {
         if (r.status === 'reloaded') {
           ctx.transcript.sys(
             params.always
-              ? 'MCP servers reloaded · future /reload mcp will run without confirmation'
-              : 'MCP servers reloaded'
+              ? 'MCP tools refreshed · future /reload mcp will run without confirmation'
+              : 'MCP tools refreshed'
           )
 
           return
@@ -153,7 +153,7 @@ export const opsCommands: SlashCommand[] = [
   },
 
   {
-    help: 'reload the environment, MCP servers or installed skills',
+    help: 'reload the environment, refresh MCP tools or rescan installed skills',
     name: 'reload',
     usage: '/reload [mcp|skills]',
     run: (arg, ctx) => {

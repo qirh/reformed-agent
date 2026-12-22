@@ -189,11 +189,12 @@ describe('watchDisplayConfig failures', () => {
     }
   })
 
-  it('reloads once a change on a gateway that reports no server revision', async () => {
+  it.each([undefined, 'refused', 'reloaded'])('reports only confirmed refreshes without revisions (%s)', async status => {
     vi.useFakeTimers()
 
     let mtime = 1
-    const reload = vi.fn().mockResolvedValue({})
+    const activity = vi.spyOn(turnController, 'pushActivity').mockImplementation(() => {})
+    const reload = vi.fn().mockResolvedValue({ status })
 
     const gw = { request: vi.fn((method, params) => {
       if (method === 'reload.mcp') {
@@ -210,7 +211,14 @@ describe('watchDisplayConfig failures', () => {
       mtime = 2
       await vi.advanceTimersByTimeAsync(30000)
       expect(reload).toHaveBeenCalledTimes(1)
+
+      if (status === 'reloaded') {
+        expect(activity).toHaveBeenCalledExactlyOnceWith('MCP tools refreshed after config change')
+      } else {
+        expect(activity).not.toHaveBeenCalled()
+      }
     } finally {
+      activity.mockRestore()
       stop()
       vi.useRealTimers()
     }

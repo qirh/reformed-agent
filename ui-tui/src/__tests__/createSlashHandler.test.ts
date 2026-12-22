@@ -458,6 +458,17 @@ describe('createSlashHandler', () => {
     expect(rpc).toHaveBeenCalledExactlyOnceWith('reload.mcp', { session_id: null })
   })
 
+  it.each([
+    ['/reload mcp now', 'MCP tools refreshed'],
+    ['/reload mcp always', 'MCP tools refreshed · future /reload mcp will run without confirmation']
+  ])('reports a confirmed tool refresh for %s', async (command, message) => {
+    const rpc = vi.fn().mockResolvedValue({ status: 'reloaded' })
+    const ctx = buildCtx({ gateway: { ...buildGateway(), rpc } })
+
+    createSlashHandler(ctx)(command)
+    await vi.waitFor(() => expect(ctx.transcript.sys).toHaveBeenCalledExactlyOnceWith(message))
+  })
+
   it('reports a refused MCP reload without claiming success', async () => {
     const rpc = vi.fn().mockResolvedValue({ message: 'Server is busy', status: 'refused' })
     const ctx = buildCtx({ gateway: { ...buildGateway(), rpc } })

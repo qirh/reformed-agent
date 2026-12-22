@@ -202,8 +202,8 @@ export function watchDisplayConfig(
         servers.applied = revision
         servers.refused = undefined
 
-        if (active) {
-          turnController.pushActivity('MCP reloaded after config change')
+        if (active && reply.status === 'reloaded') {
+          turnController.pushActivity('MCP tools refreshed after config change')
         }
       } else {
         const failures = (refused?.failures ?? 0) + 1
