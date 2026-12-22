@@ -81,25 +81,26 @@ impl Default for ChronosConfig {
 impl ChronosConfig {
     pub fn load() -> Self {
         let yaml = load_config_yaml();
-        let provider = env_or_yaml("HERMES_CRON_PROVIDER", &yaml, &["cron", "provider"]);
+        let yaml_ref = yaml.as_ref();
+        let provider = env_or_yaml("HERMES_CRON_PROVIDER", yaml_ref, &["cron", "provider"]);
         let portal_url = env_or_yaml_raw(
             "HERMES_CHRONOS_PORTAL_URL",
-            &yaml,
+            yaml_ref,
             &["cron", "chronos", "portal_url"],
         );
         let callback_url = env_or_yaml(
             "HERMES_CHRONOS_CALLBACK_URL",
-            &yaml,
+            yaml_ref,
             &["cron", "chronos", "callback_url"],
         );
         let expected_audience = env_or_yaml(
             "HERMES_CHRONOS_EXPECTED_AUDIENCE",
-            &yaml,
+            yaml_ref,
             &["cron", "chronos", "expected_audience"],
         );
         let nas_jwks_url = env_or_yaml_raw(
             "HERMES_CHRONOS_NAS_JWKS_URL",
-            &yaml,
+            yaml_ref,
             &["cron", "chronos", "nas_jwks_url"],
         );
 
@@ -111,13 +112,13 @@ impl ChronosConfig {
             nas_jwks_url,
             token_leeway_seconds: env_or_yaml_u64(
                 "HERMES_CHRONOS_TOKEN_LEEWAY_SECONDS",
-                &yaml,
+                yaml_ref,
                 &["cron", "chronos", "token_leeway_seconds"],
                 DEFAULT_LEEWAY_SECONDS,
             ),
             request_timeout_seconds: env_or_yaml_u64(
                 "HERMES_CHRONOS_REQUEST_TIMEOUT_SECONDS",
-                &yaml,
+                yaml_ref,
                 &["cron", "chronos", "request_timeout_seconds"],
                 DEFAULT_TIMEOUT_SECONDS,
             ),
@@ -156,28 +157,30 @@ fn load_config_yaml() -> Option<Value> {
     hermes_config::load_effective_config_yaml_value(&hermes_config::config_path())
 }
 
-fn yaml_lookup<'a>(root: &'a Option<Value>, path: &[&str]) -> Option<&'a Value> {
-    path.iter()
-        .try_fold(root.as_ref()?, |cursor, key| cursor.get(*key))
+fn yaml_lookup<'a>(root: Option<&'a Value>, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(root?, |cursor, key| cursor.get(*key))
 }
 
-fn yaml_string(root: &Option<Value>, path: &[&str]) -> Option<String> {
+fn yaml_string(root: Option<&Value>, path: &[&str]) -> Option<String> {
     match yaml_lookup(root, path)? {
-        Value::String(value) => (!value.trim().is_empty()).then(|| value.trim().to_string()),
+        Value::String(value) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
         Value::Number(value) => Some(value.to_string()),
         Value::Bool(value) => Some(value.to_string()),
         _ => None,
     }
 }
 
-fn yaml_raw_string(root: &Option<Value>, path: &[&str]) -> Option<String> {
+fn yaml_raw_string(root: Option<&Value>, path: &[&str]) -> Option<String> {
     match yaml_lookup(root, path)? {
         Value::String(value) if !value.trim().is_empty() => Some(value.clone()),
         _ => None,
     }
 }
 
-fn env_or_yaml_raw(env: &str, yaml: &Option<Value>, path: &[&str]) -> String {
+fn env_or_yaml_raw(env: &str, yaml: Option<&Value>, path: &[&str]) -> String {
     std::env::var(env)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -185,7 +188,7 @@ fn env_or_yaml_raw(env: &str, yaml: &Option<Value>, path: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn env_or_yaml(env: &str, yaml: &Option<Value>, path: &[&str]) -> String {
+fn env_or_yaml(env: &str, yaml: Option<&Value>, path: &[&str]) -> String {
     std::env::var(env)
         .ok()
         .map(|value| value.trim().to_string())
@@ -194,7 +197,7 @@ fn env_or_yaml(env: &str, yaml: &Option<Value>, path: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn env_or_yaml_u64(env: &str, yaml: &Option<Value>, path: &[&str], default: u64) -> u64 {
+fn env_or_yaml_u64(env: &str, yaml: Option<&Value>, path: &[&str], default: u64) -> u64 {
     env_or_yaml(env, yaml, path)
         .parse::<u64>()
         .ok()
@@ -479,10 +482,10 @@ struct ChronosArmedJob {
 
 #[cfg(test)]
 async fn decoding_key_for_token(
-    kid: &Option<String>,
+    kid: Option<&str>,
     jwks_or_key: &str,
 ) -> Result<jsonwebtoken::DecodingKey, CronError> {
-    jwt::decoding_key_for_token_with_alg(kid, jwks_or_key, None).await
+    jwt::decoding_key_for_token_with_alg(kid, jwks_or_key, jsonwebtoken::Algorithm::RS256).await
 }
 
 #[cfg(all(test, unix))]
@@ -680,7 +683,7 @@ cron:
             (None, "fixture PEM".into(), "Chronos PEM key invalid:"),
         ];
         for (kid, source, diagnostic) in cases {
-            let Err(error) = decoding_key_for_token(&kid.map(str::to_string), &source).await else {
+            let Err(error) = decoding_key_for_token(kid, &source).await else {
                 panic!("unexpectedly accepted {source}");
             };
             assert!(

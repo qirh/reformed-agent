@@ -26,12 +26,17 @@ fn symlink_metadata_opt(path: &Path) -> Result<Option<std::fs::Metadata>, Sugges
     }
 }
 
-fn read_regular_bounded(path: &Path, meta: &std::fs::Metadata) -> Result<String, SuggestionError> {
+pub(super) fn read_regular_bounded(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<String, SuggestionError> {
     ensure_regular_bounded(path, meta)?;
-    read_opened_bounded(path, meta, std::fs::File::open(path)?)
+    let (file, _) = hermes_config::open_regular_file_no_follow(path, path)
+        .map_err(|err| SuggestionError::Corrupted(err.to_string()))?;
+    read_opened_bounded(path, meta, file)
 }
 
-fn read_opened_bounded(
+pub(super) fn read_opened_bounded(
     path: &Path,
     meta: &std::fs::Metadata,
     file: std::fs::File,
@@ -42,37 +47,20 @@ fn read_opened_bounded(
     read_bounded_utf8(file, path, MAX_SUGGESTIONS_FILE_BYTES)
 }
 
-fn read_bounded_utf8(
+pub(super) fn read_bounded_utf8(
     reader: impl std::io::Read,
     path: &Path,
     max_bytes: u64,
 ) -> Result<String, SuggestionError> {
+    use std::io::Read;
     let cap = max_bytes.saturating_add(1);
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(reader, cap), &mut buf)?;
+    reader.take(cap).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         return Err(oversized_suggestions_error(path));
     }
     String::from_utf8(buf)
         .map_err(|err| SuggestionError::Corrupted(format!("suggestions store is not UTF-8: {err}")))
-}
-
-#[cfg(all(test, unix))]
-pub(super) fn read_opened_bounded_for_test(
-    path: &Path,
-    meta: &std::fs::Metadata,
-    file: std::fs::File,
-) -> Result<String, SuggestionError> {
-    read_opened_bounded(path, meta, file)
-}
-
-#[cfg(test)]
-pub(super) fn read_bounded_utf8_for_test(
-    reader: impl std::io::Read,
-    path: &Path,
-    max_bytes: u64,
-) -> Result<String, SuggestionError> {
-    read_bounded_utf8(reader, path, max_bytes)
 }
 
 fn ensure_regular_bounded(path: &Path, meta: &std::fs::Metadata) -> Result<(), SuggestionError> {

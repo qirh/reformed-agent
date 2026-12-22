@@ -444,7 +444,8 @@ mod tests {
         assert!(saved.contains("suggestions"));
         let mode = std::fs::metadata(&real).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let folder = std::fs::metadata(store.path().parent().unwrap()).unwrap();
+        let folder = std::fs::metadata(store.path().parent().expect("store parent"))
+            .expect("store parent metadata");
         assert_eq!(folder.permissions().mode() & 0o777, 0o700);
     }
 
@@ -624,7 +625,6 @@ mod tests {
             .any(|record| record.status == SuggestionStatus::Dismissed));
     }
 
-    #[cfg(test)]
     mod sec_tests {
         include!("suggestions_sec_tests.rs");
     }

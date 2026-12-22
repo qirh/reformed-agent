@@ -120,7 +120,7 @@ fn opened_handle_must_be_the_checked_regular_file() {
     let meta = std::fs::symlink_metadata(&checked).expect("metadata");
 
     let file = std::fs::File::open(&swapped).expect("open swapped");
-    let err = io::read_opened_bounded_for_test(&checked, &meta, file)
+    let err = io::read_opened_bounded(&checked, &meta, file)
         .expect_err("a different file must be rejected");
     assert!(
         matches!(err, SuggestionError::Corrupted(ref message) if message.contains("changed during open")),
@@ -128,15 +128,21 @@ fn opened_handle_must_be_the_checked_regular_file() {
     );
 
     let folder = std::fs::File::open(dir.path()).expect("open folder");
-    let err = io::read_opened_bounded_for_test(&checked, &meta, folder)
+    let err = io::read_opened_bounded(&checked, &meta, folder)
         .expect_err("a folder handle must be rejected");
     assert!(
         matches!(err, SuggestionError::Corrupted(ref message) if message.contains("not a regular file")),
         "{err}"
     );
 
+    let link = dir.path().join("raced-link.json");
+    std::os::unix::fs::symlink(&checked, &link).expect("symlink");
+    let err = io::read_regular_bounded(&link, &meta)
+        .expect_err("open_regular_file_no_follow must refuse a symlink swap");
+    assert!(matches!(err, SuggestionError::Corrupted(_)), "{err}");
+
     let file = std::fs::File::open(&checked).expect("open checked");
-    let raw = io::read_opened_bounded_for_test(&checked, &meta, file).expect("same file reads");
+    let raw = io::read_opened_bounded(&checked, &meta, file).expect("same file reads");
     assert_eq!(raw, "{}");
 }
 
@@ -162,10 +168,10 @@ fn load_rejects_directory_io_error_and_stream_overflow() {
         .is_none());
 
     let source = dir.path().join("source.json");
-    let raw = io::read_bounded_utf8_for_test(std::io::Cursor::new(b"1234"), &source, 4)
+    let raw = io::read_bounded_utf8(std::io::Cursor::new(b"1234"), &source, 4)
         .expect("stream at cap reads");
     assert_eq!(raw, "1234");
-    let err = io::read_bounded_utf8_for_test(std::io::Cursor::new(b"12345"), &source, 4)
+    let err = io::read_bounded_utf8(std::io::Cursor::new(b"12345"), &source, 4)
         .expect_err("stream over cap must fail");
     assert!(
         matches!(err, SuggestionError::Corrupted(ref message) if message.contains("exceeds")),
