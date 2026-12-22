@@ -116,10 +116,18 @@ fn non_matching_tools_are_excluded_and_individual_field_weights_score_and_rank()
 #[test]
 fn prompt_words_inside_other_names_do_not_displace_a_whole_name_component() {
     let registry = Arc::new(ToolRegistry::new());
-    for name in ["mcp_linear_create_issue", "mcp_weather_forecast"] {
+    for name in [
+        "mcp_linear_create_issue",
+        "mcp_weather_forecast",
+        "mcp_get_1",
+        "mcp_get_2",
+        "mcp_get_12",
+    ] {
         add_mcp_tool(&registry, name, "", JsonSchema::new("object"));
     }
     for (query, expected) in [
+        ("get 2", "mcp_get_2"),
+        ("mcp 2", "mcp_get_2"),
         ("What is the weather in Paris?", "mcp_weather_forecast"),
         ("Create a weather issue", "mcp_linear_create_issue"),
         (

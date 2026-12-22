@@ -310,10 +310,14 @@ pub fn query_tokens(query: &str, registered: impl Fn(&str) -> bool) -> Vec<Strin
             }
         }
     }
-    // Retain single-character queries, but ignore stray ASCII initials or
-    // digits alongside a more specific term. A single CJK character is useful.
-    if tokens.iter().any(|t| t.len() > 1 && t != "mcp") {
-        tokens.retain(|t| t.len() > 1 && t != "mcp");
+    if tokens.len() > 1 {
+        tokens.retain(|t| t != "mcp");
+    }
+    // A digit can distinguish numbered tools in a free-text query. Once a
+    // registered name is present, stray digits and initials add only noise.
+    if tokens.iter().any(|t| t.len() > 1) {
+        let named = tokens.iter().any(|t| t.starts_with("mcp_"));
+        tokens.retain(|t| t.len() > 1 || (!named && t.as_bytes()[0].is_ascii_digit()));
     }
     tokens
 }

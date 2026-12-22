@@ -174,6 +174,8 @@ async fn qualified_near_misses_find_relevant_tools_without_matching_the_prefix()
     }
     let empty = gateway(&registry, json!({"action":"search", "query":"mcp_*"})).await;
     assert_eq!(empty["total"], 0);
+    let numbered = gateway(&registry, json!({"action":"search", "query":"mcp 1"})).await;
+    assert_eq!(numbered["total"], 0);
 }
 
 #[tokio::test]
@@ -652,6 +654,12 @@ fn search_terms_preserve_identifiers_and_non_ascii_characters() {
         ["账", "mcp_账_query"]
     );
     assert_eq!(query_tokens("a A 1"), ["a", "1"]);
+    assert_eq!(query_tokens("mcp 1"), ["1"]);
+    assert_eq!(query_tokens("get 2"), ["get", "2"]);
+    assert_eq!(query_tokens("MCP get 0"), ["get", "0"]);
+    assert_eq!(query_tokens("get_2"), ["get", "2"]);
+    assert_eq!(query_tokens("mcp_get_2"), ["get", "2"]);
+    assert_eq!(query_tokens("get a record"), ["get", "record"]);
     assert_eq!(
         query_tokens("name_scope - 12 name"),
         ["name", "scope", "12"]
