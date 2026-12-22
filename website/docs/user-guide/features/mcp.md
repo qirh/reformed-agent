@@ -285,13 +285,13 @@ The refresh is lock-protected so rapid-fire notifications from the same server d
 
 ### Reloading
 
-If you change MCP config, use:
+Restart the CLI after changing the MCP server configuration. To refresh the current session's list of tools from the servers already connected, run:
 
 ```text
 /reload mcp
 ```
 
-This reloads MCP servers from config and refreshes the available tool list. For runtime tool changes pushed by the server itself, see [Dynamic Tool Discovery](#dynamic-tool-discovery) above.
+For changes that a server reports itself, see [Dynamic Tool Discovery](#dynamic-tool-discovery).
 
 ### Toolsets
 

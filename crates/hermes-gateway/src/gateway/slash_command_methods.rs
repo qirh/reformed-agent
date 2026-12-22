@@ -1149,7 +1149,7 @@ impl Gateway {
                 self.send_message(
                     &incoming.platform,
                     &incoming.chat_id,
-                    &format!("🔄 MCP registry reloaded (generation {}).", current),
+                    &format!("MCP reload requested (generation {current})."),
                     None,
                 )
                 .await?;

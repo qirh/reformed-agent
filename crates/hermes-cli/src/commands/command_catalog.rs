@@ -33,8 +33,8 @@ fn mask_secret_value(secret: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Help line for `/reload` and its subcommands.
-const RELOAD_HELP: &str =
-    "Reload .env and config (bare), MCP servers (`mcp`) or the skills list (`skills`)";
+const RELOAD_HELP: &str = "Reload .env and config (bare), refresh registered tools (`mcp`) or \
+    rescan installed skills (`skills`). Restart the CLI to reconnect MCP servers.";
 
 /// All supported slash commands and their descriptions.
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[

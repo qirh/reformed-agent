@@ -1018,7 +1018,7 @@ fn format_mcp_reload_summary(refresh: &crate::app::AgentToolSnapshotRefresh) -> 
     } else {
         out.push_str("\nNo tool changes detected.");
     }
-    out.push_str("\nConnector renegotiation still requires a process restart.");
+    out.push_str("\nRestart the CLI to reconnect MCP servers.");
     out
 }
 

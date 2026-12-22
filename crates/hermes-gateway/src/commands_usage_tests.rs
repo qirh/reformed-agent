@@ -79,7 +79,8 @@ fn reload_subcommands_dispatch_and_unknown_or_bare_print_usage() {
         assert!(
             matches!(
                 handle_command(input),
-                GatewayCommandResult::Reply(text) if text == RELOAD_USAGE
+                GatewayCommandResult::Reply(text)
+                    if text == RELOAD_USAGE && text.contains("without reconnecting servers")
             ),
             "{input:?}"
         );

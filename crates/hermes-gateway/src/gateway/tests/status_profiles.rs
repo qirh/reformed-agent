@@ -1424,6 +1424,10 @@ async fn gateway_reload_mcp_and_status_reflect_runtime_state() {
         is_dm: true,
     };
     assert!(gw.route_message(&reload).await.is_ok());
+    assert_eq!(
+        sent.lock().unwrap().last().unwrap().1,
+        "MCP reload requested (generation 1)."
+    );
 
     let status = IncomingMessage {
         platform: "test".into(),

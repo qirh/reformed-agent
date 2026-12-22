@@ -77,7 +77,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | `/cron` | Manage scheduled tasks (list, add/create, edit, pause, resume, run, remove) |
 | `/curator` | Background skill maintenance — `status`, `run`, `pin`, `archive`. See [Curator](/user-guide/features/curator). |
 | `/kanban <action>` | Drive the multi-profile, multi-project collaboration board without leaving chat. Full `hermes kanban` surface is available: `/kanban list`, `/kanban show t_abc`, `/kanban create "title" --assignee X`, `/kanban comment t_abc "text"`, `/kanban unblock t_abc`, `/kanban dispatch`, etc. Multi-board support included: `/kanban boards list`, `/kanban boards create <slug>`, `/kanban boards switch <slug>`, `/kanban --board <slug> <action>`. See [Kanban slash command](/user-guide/features/kanban#kanban-slash-command). |
-| `/reload [mcp\|skills]` | Bare `/reload` reloads `.env` and config into the running session (picks up new API keys without restarting). `/reload mcp` reloads MCP servers from config.yaml; `/reload skills` re-scans the skills directory for newly installed or removed skills. The retired `/reload-mcp` and `/reload-skills` now only print a one-line hint naming the new spelling. |
+| `/reload [mcp\|skills]` | Bare `/reload` reloads the environment and configuration. `/reload mcp` refreshes the session's list of registered tools. Restart the CLI to reconnect MCP servers. `/reload skills` rescans installed skills. The retired `/reload-mcp` and `/reload-skills` only show the new spelling. |
 | `/plugins` | List installed plugins and their status |
 
 ### Info
@@ -203,7 +203,7 @@ The messaging gateway supports the following built-in commands inside Telegram, 
 | `/footer [on\|off\|status]` | Toggle the runtime-metadata footer on final replies (shows model, tool counts, timing). |
 | `/curator [status\|run\|pin\|archive]` | Background skill maintenance controls. |
 | `/kanban <action>` | Drive the multi-profile, multi-project collaboration board from chat — identical argument surface to the CLI. Bypasses the running-agent guard, so `/kanban unblock t_abc`, `/kanban comment t_abc "…"`, `/kanban list --mine`, `/kanban boards switch <slug>`, etc. work mid-turn. `/kanban create …` auto-subscribes the originating chat to the new task's terminal events. See [Kanban slash command](/user-guide/features/kanban#kanban-slash-command). |
-| `/reload mcp\|skills` | Reload MCP servers from config (`mcp`) or re-scan installed skills (`skills`). Bare `/reload` lists the subcommands. |
+| `/reload mcp\|skills` | The gateway records a reload request (`mcp`) or rescans installed skills (`skills`). The request does not reconnect servers. Bare `/reload` lists the subcommands. |
 | `/yolo` | Toggle YOLO mode — skip all dangerous command approval prompts. |
 | `/commands [page]` | Browse all commands and skills (paginated). |
 | `/approve [session\|always]` | Approve and execute a pending dangerous command. `session` approves for this session only; `always` adds to permanent allowlist. |

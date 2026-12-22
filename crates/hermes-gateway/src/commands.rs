@@ -519,13 +519,13 @@ const RETIRED_COMMANDS: &[(&str, &str)] = &[
 const RELOAD_COMMAND: CommandInfo = CommandInfo {
     name: "/reload",
     aliases: &[],
-    description: "Reload MCP servers (mcp) or the skills list (skills)",
+    description: "Request an MCP reload (mcp) or rescan installed skills (skills)",
     usage: "/reload <mcp|skills>",
 };
 
 /// Usage line for `/reload` without a known subcommand.
 pub const RELOAD_USAGE: &str = "Usage: /reload <mcp|skills>\n\
-/reload mcp: Reload MCP servers from config\n\
+/reload mcp: Record a reload request without reconnecting servers\n\
 /reload skills: Rescan the skills directory for newly installed or removed skills";
 
 /// The one line every surface answers a retired command name with, else None.

@@ -63,6 +63,8 @@
         let usage = latest_ui_assistant_text(&app);
         assert_eq!(usage.lines().next(), Some("Usage: /reload [mcp|skills]"));
         assert!(usage.contains(".env and config"));
+        assert!(usage.contains("refresh registered tools"));
+        assert!(usage.contains("Restart the CLI to reconnect MCP servers."));
         assert_eq!(app.pending_system_note_count(), 0);
     }
 
@@ -344,6 +346,7 @@
         let out = latest_ui_assistant_text(&app);
         assert!(out.contains("MCP reload complete"));
         assert!(out.contains("Added: mcp_srv_ping"));
+        assert!(out.contains("Restart the CLI to reconnect MCP servers."));
     }
 
     #[cfg(unix)]
