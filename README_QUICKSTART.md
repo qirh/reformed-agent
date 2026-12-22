@@ -112,6 +112,10 @@ foreground, use the following command.
 reformed gateway run
 ```
 
+To connect an API client, configure
+[gateway API access](website/docs/reference/cli-commands.md#gateway-api-access).
+Setting `API_SERVER_KEY` alone has no effect. The profile must reference it.
+
 ## Migrate from Hermes Agent
 
 This is for an upstream Hermes Agent profile under `~/.hermes`. To preview
