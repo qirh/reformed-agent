@@ -145,7 +145,7 @@ fn url_resolves_to_loopback_host(url: &Url) -> bool {
         return match ip {
             IpAddr::V4(v4) => v4.is_loopback(),
             IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_loopback)
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
             }
         };
     }

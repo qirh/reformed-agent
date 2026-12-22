@@ -73,7 +73,7 @@ fn summary_url_resolves_to_loopback(url: &Url) -> bool {
     };
     if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return v6.parse::<Ipv6Addr>().ok().is_some_and(|ip| {
-            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(Ipv4Addr::is_loopback)
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         });
     }
     if let Ok(v4) = host.parse::<Ipv4Addr>() {
