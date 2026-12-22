@@ -309,6 +309,30 @@ fn a_profile_choice_names_the_earlier_home_when_it_exists() {
 
 #[cfg(unix)]
 #[test]
+fn unreadable_settings_do_not_switch_to_the_earlier_profile() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_clean_home(|user_home| {
+        let own = user_home.join(DEFAULT_HOME_DIR);
+        with_data(&own);
+        with_data(&user_home.join(EARLIER_HOME_DIR));
+        let permissions = own.metadata().unwrap().permissions();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = own.join("config.yaml").symlink_metadata();
+        let selected = select_home_at_start();
+        std::fs::set_permissions(&own, permissions).unwrap();
+
+        // A privileged test process can still read its own fixture.
+        if let Err(error) = probe {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        selected.unwrap();
+        assert_eq!(hermes_home(), own);
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn a_dangling_settings_entry_prevents_silent_profile_switches() {
     with_clean_home(|user_home| {
         let own = user_home.join(DEFAULT_HOME_DIR);
