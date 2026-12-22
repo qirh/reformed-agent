@@ -182,12 +182,28 @@ pub struct RatatuiColors {
 impl RatatuiColors {
     /// Pick the more legible ink for the selection fill, independent of the canvas.
     pub(crate) fn selection_style(&self) -> Style {
+        let prefer_platinum = |r, g, b| {
+            let fill = luminance(r, g, b) + 0.05;
+            (luminance(229, 228, 226) + 0.05) / fill > fill / 0.05
+        };
         let light_ink = match self.status_bar_strong {
-            Color::Rgb(r, g, b) => {
-                let fill = luminance(r, g, b) + 0.05;
-                (luminance(229, 228, 226) + 0.05) / fill > fill / 0.05
+            Color::Rgb(r, g, b) => prefer_platinum(r, g, b),
+            Color::Indexed(index @ 16..=231) => {
+                let levels = [0, 95, 135, 175, 215, 255];
+                let cube = usize::from(index - 16);
+                prefer_platinum(levels[cube / 36], levels[cube / 6 % 6], levels[cube % 6])
             }
-            Color::Black | Color::Indexed(0) => true,
+            Color::Indexed(index @ 232..=255) => {
+                let grey = 8 + 10 * (index - 232);
+                prefer_platinum(grey, grey, grey)
+            }
+            // Terminals can remap the first 16 slots. Assume the standard ANSI colours.
+            Color::Black
+            | Color::Red
+            | Color::Blue
+            | Color::Magenta
+            | Color::LightBlue
+            | Color::Indexed(0 | 1 | 4 | 5 | 12) => true,
             _ => false,
         };
         let ink = if light_ink {

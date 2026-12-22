@@ -66,8 +66,21 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
         (Color::Rgb(0, 94, 184), platinum),
         (Color::Rgb(255, 211, 42), black),
         (Color::Black, platinum),
+        (Color::Blue, platinum),
+        (Color::Red, platinum),
+        (Color::Magenta, platinum),
+        (Color::Yellow, black),
         (Color::Indexed(0), platinum),
         (Color::Indexed(7), black),
+        (Color::Indexed(12), platinum),
+        (Color::Indexed(16), platinum),
+        (Color::Indexed(21), platinum),
+        (Color::Indexed(46), black),
+        (Color::Indexed(196), black),
+        (Color::Indexed(231), black),
+        (Color::Indexed(232), platinum),
+        (Color::Indexed(240), platinum),
+        (Color::Indexed(255), black),
     ] {
         colors.background = fill;
         colors.status_bar_strong = fill;
