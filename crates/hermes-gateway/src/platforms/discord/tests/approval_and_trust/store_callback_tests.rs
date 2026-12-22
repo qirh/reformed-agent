@@ -431,6 +431,12 @@ fn prompt_store_checks_blank_ids_and_binding_before_expiry() {
         verify(&mut store, ttl, &wrong_ch, &policy),
         Err(DiscordApprovalCallbackRejection::ChannelMismatch)
     );
+    let mut blank_msg_ch = valid_p2.clone();
+    blank_msg_ch.message_channel_id = Some("   ".into());
+    assert_eq!(
+        verify(&mut store, now, &blank_msg_ch, &policy),
+        Err(DiscordApprovalCallbackRejection::ChannelMismatch)
+    );
     assert_eq!(store.len(), 1);
     assert_eq!(
         verify(&mut store, ttl, &valid_p2, &policy),

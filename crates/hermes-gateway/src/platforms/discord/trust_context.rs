@@ -270,7 +270,7 @@ pub fn discord_format_quoted_context(
     );
     let rendered = if trust.is_unverified() {
         let body = format_unverified_body(&content, quoted.has_attachments)?;
-        format!("[Unverified quoted message from {label}]\n{UNVERIFIED_QUOTE_NOTE}\n{body}")
+        format!("[Unverified quoted message from {label}]\n{UNVERIFIED_QUOTE_NOTE}\n  | {body}")
     } else {
         format!("[Quoted message from {label}]\n{content}")
     };

@@ -353,10 +353,10 @@ fn verify_channel_binding(
     if channel_id != prompt.channel_id {
         return Err(DiscordApprovalCallbackRejection::ChannelMismatch);
     }
-    if normalized_opt(interaction.message_channel_id.as_deref())
-        .is_some_and(|msg_channel| msg_channel != prompt.channel_id)
-    {
-        return Err(DiscordApprovalCallbackRejection::ChannelMismatch);
+    if let Some(msg_channel) = interaction.message_channel_id.as_deref() {
+        if msg_channel.trim() != prompt.channel_id {
+            return Err(DiscordApprovalCallbackRejection::ChannelMismatch);
+        }
     }
     let expected_guild = match prompt.guild_id.as_deref() {
         Some(id) => Some(
