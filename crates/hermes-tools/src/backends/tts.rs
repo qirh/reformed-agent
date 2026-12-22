@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -690,8 +691,8 @@ fn truncate_tts_text<'a>(text: &'a str, provider: &str, tts_config: &Value) -> C
 /// the `provider` argument. Defaults to `openai` when no API keys hint at a
 /// preferred provider.
 pub struct MultiTtsBackend {
-    remote_client: Result<Client, String>,
-    loopback_client: Result<Client, String>,
+    remote_client: OnceLock<Result<Client, String>>,
+    loopback_client: OnceLock<Result<Client, String>>,
     elevenlabs_key: Option<String>,
     elevenlabs_base_url: String,
     openai_base_url: String,
@@ -705,23 +706,13 @@ pub struct MultiTtsBackend {
 impl MultiTtsBackend {
     pub fn new() -> Self {
         let http_limits = http_guard::TtsHttpLimits::default();
-        let remote_client = http_guard::build_tts_http_client(
-            false,
-            http_limits.connect_timeout,
-            http_limits.request_timeout,
-        );
-        let loopback_client = http_guard::build_tts_http_client(
-            true,
-            http_limits.connect_timeout,
-            http_limits.request_timeout,
-        );
         let minimax_available = std::env::var("MINIMAX_API_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .is_some();
         Self {
-            remote_client,
-            loopback_client,
+            remote_client: OnceLock::new(),
+            loopback_client: OnceLock::new(),
             elevenlabs_key: std::env::var("ELEVENLABS_API_KEY").ok(),
             elevenlabs_base_url: "https://api.elevenlabs.io/v1".to_string(),
             openai_base_url: std::env::var("OPENAI_BASE_URL")
@@ -744,16 +735,8 @@ impl MultiTtsBackend {
 
     #[cfg(test)]
     fn with_http_limits(mut self, http_limits: http_guard::TtsHttpLimits) -> Self {
-        self.remote_client = http_guard::build_tts_http_client(
-            false,
-            http_limits.connect_timeout,
-            http_limits.request_timeout,
-        );
-        self.loopback_client = http_guard::build_tts_http_client(
-            true,
-            http_limits.connect_timeout,
-            http_limits.request_timeout,
-        );
+        self.remote_client = OnceLock::new();
+        self.loopback_client = OnceLock::new();
         self.http_limits = http_limits;
         self
     }
@@ -765,14 +748,20 @@ impl MultiTtsBackend {
     }
 
     fn select_http_client(&self, is_loopback: bool) -> Result<&Client, ToolError> {
-        let client = if is_loopback {
+        let cell = if is_loopback {
             &self.loopback_client
         } else {
             &self.remote_client
         };
-        client
-            .as_ref()
-            .map_err(|e| ToolError::ExecutionFailed(e.clone()))
+        cell.get_or_init(|| {
+            http_guard::build_tts_http_client(
+                is_loopback,
+                self.http_limits.connect_timeout,
+                self.http_limits.request_timeout,
+            )
+        })
+        .as_ref()
+        .map_err(|e| ToolError::ExecutionFailed(e.clone()))
     }
 
     async fn elevenlabs_tts(

@@ -520,3 +520,15 @@ async fn a_command_killed_by_a_signal_reports_exit_code_minus_one() {
         .expect_err("a killed command must error");
     assert!(error.to_string().contains("exited with code -1"), "{error}");
 }
+
+#[test]
+fn multi_tts_backend_initializes_http_clients_lazily() {
+    let backend = MultiTtsBackend::new();
+    assert!(backend.remote_client.get().is_none());
+    assert!(backend.loopback_client.get().is_none());
+    assert!(backend.select_http_client(false).is_ok());
+    assert!(backend.remote_client.get().is_some());
+    assert!(backend.loopback_client.get().is_none());
+    assert!(backend.select_http_client(true).is_ok());
+    assert!(backend.loopback_client.get().is_some());
+}

@@ -235,8 +235,8 @@ async fn http_audio_caps_timeout_and_client_setup_errors_are_enforced() {
         let _ = h.await;
     }
     let mut b = MultiTtsBackend::new();
-    b.remote_client = Err("r".into());
-    b.loopback_client = Err("l".into());
+    b.remote_client = OnceLock::from(Err("r".into()));
+    b.loopback_client = OnceLock::from(Err("l".into()));
     b.elevenlabs_key = None;
     assert!(b.select_http_client(false).is_err() && b.select_http_client(true).is_err());
     assert!(b.elevenlabs_tts("hi", "v", None).await.is_err());
