@@ -1,10 +1,15 @@
 //! Evidence-grounded system integration diagnostics for release, protocols, replay, handoff, provider, and provenance checks.
 
 use std::fs;
+#[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(test)]
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub mod a2a;
 
 use hermes_core::AgentError;
 use serde::{Deserialize, Serialize};
@@ -735,6 +740,11 @@ pub fn build_agent_card() -> Value {
             "provenanceVerification": true
         },
         "interfaces": {
+            "a2a": {
+                "transport": "jsonrpc-2.0",
+                "endpoint": a2a::A2A_PATH,
+                "methods": ["message/send", "tasks/get", "tasks/cancel"]
+            },
             "mcp": {"transport": "stdio", "command": "reformed mcp serve"},
             "acp": {"transport": "stdio", "command": "reformed acp start"},
             "replay": {"command": "/raw trace verify"},
@@ -744,13 +754,19 @@ pub fn build_agent_card() -> Value {
         "wellKnown": {
             "agentCard": AGENT_CARD_PATH,
             "alternateCard": AGENT_CARD_ALT_PATH,
+            "a2a": a2a::A2A_PATH,
             "health": "/healthz"
         }
     })
 }
 
 fn serve_agent_card(host: &str, port: u16, once: bool) -> Result<(), AgentError> {
-    let bind_addr = format!("{host}:{port}");
+    let auth_token = std::env::var("HERMES_A2A_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    a2a::validate_a2a_bind(host, auth_token.as_deref())?;
+    let bind_addr = a2a::format_bind_addr(host, port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|err| AgentError::Io(format!("bind agent card server {bind_addr}: {err}")))?;
     let addr = listener
@@ -760,48 +776,26 @@ fn serve_agent_card(host: &str, port: u16, once: bool) -> Result<(), AgentError>
         "Agent card server listening on http://{}{}",
         addr, AGENT_CARD_PATH
     );
-    serve_agent_card_listener(&listener, once.then_some(1))
+    if auth_token.is_none() {
+        serve_agent_card_listener(&listener, once.then_some(1))
+    } else {
+        let state = a2a::A2aServerState::new(auth_token);
+        a2a::serve_listener(&listener, once.then_some(1), &state)
+    }
 }
 
 fn serve_agent_card_listener(
     listener: &TcpListener,
     max_requests: Option<usize>,
 ) -> Result<(), AgentError> {
-    for (served, incoming) in (1usize..).zip(listener.incoming()) {
-        let mut stream = incoming
-            .map_err(|err| AgentError::Io(format!("accept agent-card connection: {err}")))?;
-        handle_agent_card_stream(&mut stream)?;
-        if max_requests.is_some_and(|limit| served >= limit) {
-            break;
-        }
-    }
-    Ok(())
+    let state = a2a::A2aServerState::default();
+    a2a::serve_listener(listener, max_requests, &state)
 }
 
+#[cfg(test)]
 fn handle_agent_card_stream(stream: &mut TcpStream) -> Result<(), AgentError> {
-    let mut buf = [0_u8; 4096];
-    let n = stream
-        .read(&mut buf)
-        .map_err(|err| AgentError::Io(format!("read agent-card request: {err}")))?;
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let path = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let (status, content_type, body) = agent_card_response_for_path(path);
-    let reason = if status == 200 { "OK" } else { "Not Found" };
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream
-        .write_all(response.as_bytes())
-        .map_err(|err| AgentError::Io(format!("write agent-card response: {err}")))?;
-    stream
-        .flush()
-        .map_err(|err| AgentError::Io(format!("flush agent-card response: {err}")))?;
-    Ok(())
+    let state = a2a::A2aServerState::default();
+    a2a::handle_stream(stream, &state)
 }
 
 fn agent_card_response_for_path(path: &str) -> (u16, &'static str, String) {
