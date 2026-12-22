@@ -561,6 +561,33 @@ fn full_search_accepts_an_exact_batch_and_rejects_one_byte_less() {
 }
 
 #[test]
+fn index_marks_a_missing_nested_schema_even_when_every_label_fits() {
+    let parameters = json!({
+        "type": "object",
+        "properties": {"filter": {
+            "type": "object",
+            "properties": {"code": {"type": "string", "description": "x".repeat(2000)}},
+            "required": ["code"]
+        }},
+        "required": ["filter"]
+    });
+    let schema = serde_json::from_value(parameters.clone()).unwrap();
+    let tool = tool_schema("mcp_docs_find", "Find", schema);
+    let result = search(vec![&tool], "", 1, SearchDetail::Auto, 512).unwrap();
+    assert!(result.len() <= 512);
+    let index: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(index["detail"], "index");
+    let card = &index["tools"][0];
+    assert_eq!(card["summary"], "Find");
+    assert_eq!(card["parameter_names"], json!(["filter"]));
+    assert_eq!(card["required"], json!(["filter"]));
+    assert_eq!(card["truncated"], true);
+    let inspected = inspect(vec![&tool], std::slice::from_ref(&tool.name), 512).unwrap();
+    let complete: Value = serde_json::from_str(&inspected).unwrap();
+    assert_eq!(complete["tools"][0]["parameters"], parameters);
+}
+
+#[test]
 fn json_size_counts_escaped_bytes_and_never_treats_invalid_keys_as_free() {
     let sample = ["账\n", "a\"b", "\\", ""];
     assert_eq!(

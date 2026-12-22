@@ -133,6 +133,8 @@ The model then sees one `mcp` tool with 3 actions.
 - `{"action": "inspect", "tool": "mcp_github_create_issue"}` retrieves the full description and input schema. Use `tools` for up to 10 names. The response lists missing or unavailable names separately.
 - `{"action": "call", "tool": "mcp_github_create_issue", "arguments": {...}}` uses the same policy, secret refusal, masking, raw output controls and size limit as a direct call.
 
+Index cards leave out the input schema. When `truncated` is true, inspect the tool before choosing arguments. A short parameter name can hide a nested object with required fields.
+
 If a full search or inspection exceeds the result limit, request one tool at a time. A single definition can exceed the limit so you can retrieve the entire schema. The gateway rejects oversized batches before sending any definitions.
 
 The tool list then stays byte-identical whichever servers connect in time, fail or send `tools/list_changed`, so the provider's prompt cache keeps hitting. The gateway reaches only the MCP tools direct mode would list for the CLI: `tools_config.disabled`, `agent.disabled_toolsets` and custom `platform_toolsets` apply, `/tools enable|disable` and `/reload` update its reach, and disabling `mcp` itself leaves it nothing to reach. A tool policy allowlist must allow `mcp` as well as the MCP tools. The mode covers the servers in `config.yaml`; servers an ACP client passes keep direct mode. Hooks and progress lines name the `mcp` tool, not the MCP tool it calls.

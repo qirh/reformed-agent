@@ -24,7 +24,7 @@ const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 50;
 const MAX_INSPECT: usize = 10;
 /// Preview length used only in `detail: "index"` cards; `truncated: true`
-/// tells the caller to use `action: "inspect"` for the full verbatim text.
+/// tells the caller to inspect the complete description and input schema.
 const INDEX_SUMMARY_CHARS: usize = 160;
 
 /// The MCP tool names the gateway may search, inspect and call now.
@@ -385,8 +385,8 @@ fn index_card(schema: &ToolSchema) -> Value {
     let required = schema.parameters.required.as_deref().unwrap_or(&[]);
     let params = preview_names(keys.iter().copied());
     let needed = preview_names(required.iter().map(String::as_str));
-    let truncated =
-        chars.next().is_some() || params.len() != keys.len() || needed.len() != required.len();
+    let omits_schema_details = schema.parameters != JsonSchema::new("object");
+    let truncated = chars.next().is_some() || omits_schema_details;
     let schema_bytes = serialized_json_bytes(&schema.parameters);
     json!({
         "name": schema.name,
