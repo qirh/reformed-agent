@@ -22,7 +22,7 @@ async fn the_launch_page_holds_no_credential_and_allows_only_its_script() {
     let ticket = served.ticket(false);
     let page = served.call("GET", "/launch", &[]).await;
     assert_eq!(page.status, 200);
-    page.assert_hardened();
+    page.assert_hardened("no-referrer");
     assert_eq!(page.header("content-type").as_deref(), Some(HTML));
     let policy = page.header("content-security-policy").unwrap();
     assert!(
@@ -32,6 +32,8 @@ async fn the_launch_page_holds_no_credential_and_allows_only_its_script() {
     assert!(policy.contains("form-action 'none'"), "{policy}");
     assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
     assert!(page.body.contains("fetch('/launch/redeem'"));
+    assert!(page.body.contains("history.replaceState(null, '', '/')"));
+    assert!(page.body.contains("location.reload()"));
     assert!(!page.body.contains(&ticket));
     served.stop().await;
 }
@@ -64,7 +66,9 @@ async fn assert_status_page_escapes_config() {
                   platforms:\n  \"<b>chat</b>\":\n    enabled: true\n  webhook:\n    enabled: false\n";
     let page = status_page(config, running).await;
     assert_eq!(page.status, 200, "{}", page.body);
-    page.assert_strict();
+    page.assert_strict_with("same-origin");
+    // A meta referrer policy would override the header for the sign-out POST.
+    assert!(!page.body.contains("name=\"referrer\""));
     assert_eq!(page.header("content-type").as_deref(), Some(HTML));
     assert!(page.body.contains("running (PID 4242)"), "{}", page.body);
     assert!(page.body.contains(env!("CARGO_PKG_VERSION")));

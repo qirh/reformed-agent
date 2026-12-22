@@ -280,13 +280,19 @@ fn row_address(field: &str) -> Option<(IpAddr, u16)> {
 pub fn handoff_page(title: &str, status: &str, script: &str) -> (String, String) {
     let nonce = random_token();
     let script = script.replace("__BASE_PATH__", "\"\"");
+    let style = include_str!("../page.css");
     let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
-         <title>{title}</title><p id=\"status\">{status}</p><script nonce=\"{nonce}\">{script}</script>"
+        "<!doctype html><html lang=\"en-AU\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title>\
+         <style nonce=\"{nonce}\">{style}</style></head><body><main>\
+         <p id=\"status\" role=\"status\">{status}</p>\
+         <noscript>Enable JavaScript to open this link.</noscript></main>\
+         <script nonce=\"{nonce}\">{script}</script></body></html>"
     );
     let policy = format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; \
-         base-uri 'none'; form-action 'none'"
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
+         connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     );
     (html, policy)
 }

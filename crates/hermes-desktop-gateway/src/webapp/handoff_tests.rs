@@ -233,6 +233,13 @@ fn handoff_pages_carry_no_credential_and_a_nonce_policy() {
         .nth(1)
         .and_then(|r| r.split('\'').next())
         .unwrap();
-    assert!(html.contains(&format!("nonce=\"{nonce}\"")));
+    assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
+    assert!(html.contains(&format!("<style nonce=\"{nonce}\">")));
+    assert!(policy.contains(&format!("style-src 'nonce-{nonce}'")));
+    assert!(!policy.contains("unsafe-inline"));
+    assert!(html.contains(include_str!("../page.css")));
+    assert!(html.contains("<html lang=\"en-AU\">"));
+    assert!(html.contains("name=\"viewport\""));
+    assert!(html.contains("role=\"status\">Opening</p>"));
     assert!(policy.contains("frame-ancestors 'none'"));
 }

@@ -116,15 +116,12 @@ impl Reply {
     }
 
     /// The headers every response carries, refusals included.
-    fn assert_hardened(&self) {
+    fn assert_hardened(&self, referrer: &str) {
         assert_eq!(
             self.header("x-content-type-options").as_deref(),
             Some("nosniff")
         );
-        assert_eq!(
-            self.header("referrer-policy").as_deref(),
-            Some("no-referrer")
-        );
+        assert_eq!(self.header("referrer-policy").as_deref(), Some(referrer));
         assert_eq!(self.header("cache-control").as_deref(), Some("no-store"));
         assert!(
             !self.head.to_ascii_lowercase().contains("access-control-"),
@@ -135,7 +132,11 @@ impl Reply {
 
     /// [`Reply::assert_hardened`] with the strict policy (every page but the launch page).
     fn assert_strict(&self) {
-        self.assert_hardened();
+        self.assert_strict_with("no-referrer");
+    }
+
+    fn assert_strict_with(&self, referrer: &str) {
+        self.assert_hardened(referrer);
         assert_eq!(
             self.header("content-security-policy").as_deref(),
             Some(POLICY)

@@ -49,7 +49,10 @@ const GENERATION: u64 = 1;
 const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; \
                       form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const HTML: &str = "text/html; charset=utf-8";
-const STYLESHEET: &str = include_str!("static/dashboard.css");
+const STYLESHEET: &str = concat!(
+    include_str!("../page.css"),
+    include_str!("static/dashboard.css")
+);
 /// Every template, each named `*.html` so minijinja escapes what it renders.
 const TEMPLATES: [(&str, &str); 3] = [
     ("base.html", include_str!("templates/base.html")),
@@ -61,7 +64,8 @@ const TEMPLATES: [(&str, &str); 3] = [
 /// address. The cookie it earns is `HttpOnly`, so no script ever holds a credential.
 const LAUNCH_SCRIPT: &str = r#"
 const params = new URLSearchParams(location.hash.slice(1));
-history.replaceState(null, '', location.pathname);
+// Leave /launch so a fresh link in this tab loads a new document even after failure.
+history.replaceState(null, '', '/');
 const ticket = params.get('ticket') || '';
 const fail = () => {
   document.getElementById('status').textContent =
@@ -71,7 +75,7 @@ if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
   fail();
 } else {
   fetch('/launch/redeem', {method: 'POST', credentials: 'same-origin', headers: {'X-Dashboard-Ticket': ticket}})
-    .then(response => { if (!response.ok) throw new Error(); location.replace('/'); })
+    .then(response => { if (!response.ok) throw new Error(); location.reload(); })
     .catch(fail);
 }
 "#;
@@ -208,16 +212,24 @@ fn plain(status: StatusCode) -> Response {
         .into_response()
 }
 
-/// The policy, `nosniff`, no referrer and no caching on every response, refusals included.
+/// Refuse caching and cross-origin referrers on every response, refusals included.
 async fn hardened(request: Request, next: Next) -> Response {
+    let status_page = request.uri().path() == "/";
     let mut response = next.run(request).await;
+    // A native form POST under no-referrer sends Origin: null. Only the signed-in
+    // status page has a form, and sign out requires this listener's exact origin.
+    let referrer = if status_page && response.status() == StatusCode::OK {
+        "same-origin"
+    } else {
+        "no-referrer"
+    };
     let headers = response.headers_mut();
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static(POLICY));
     for (name, value) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::REFERRER_POLICY, "no-referrer"),
+        (header::REFERRER_POLICY, referrer),
         (header::CACHE_CONTROL, "no-store"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
