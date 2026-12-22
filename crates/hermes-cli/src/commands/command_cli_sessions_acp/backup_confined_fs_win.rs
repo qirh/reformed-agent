@@ -303,7 +303,8 @@ fn mark_delete_on_close(file: &File) -> io::Result<()> {
 
 /// `info` must be the structure that `class` names.
 fn set_disposition<T>(file: &File, class: i32, info: &T) -> io::Result<()> {
-    let (info, size) = (std::ptr::from_ref(info).cast(), size_of::<T>() as u32);
+    let size = std::mem::size_of_val(info) as u32;
+    let info = std::ptr::from_ref(info).cast();
     // SAFETY: `file` is a valid open handle and `info` points to `size` readable bytes.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let ok = unsafe { SetFileInformationByHandle(file.as_raw_handle() as _, class, info, size) };

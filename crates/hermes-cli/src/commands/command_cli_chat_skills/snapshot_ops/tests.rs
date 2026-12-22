@@ -206,7 +206,9 @@ fn snapshot_rolls_back_replacements_and_new_paths_after_a_late_publish_error() {
         files: ["a", "b/new", "c"].map(PathBuf::from).into(),
     };
     // The staged copy of c vanished after preflight.
-    let error = commit_staged_snapshot(&stage, &skills, &staged).expect_err("missing source");
+    let error =
+        commit_staged_snapshot(&stage, &skills, &staged, |from, to| fs::hard_link(from, to))
+            .expect_err("missing source");
     assert!(
         error.to_string().contains("Failed to extract archive"),
         "{error}"
@@ -219,6 +221,37 @@ fn snapshot_rolls_back_replacements_and_new_paths_after_a_late_publish_error() {
     }
     assert!(!skills.join("b").exists());
     assert_eq!(fs::read_dir(&skills).expect("skills").count(), 2);
+}
+
+#[test]
+fn snapshot_restores_file_identity_when_link_creation_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let skills = dir.path().join("skills");
+    let stage = dir.path().join("stage");
+    fs::create_dir(&skills).unwrap();
+    fs::create_dir(&stage).unwrap();
+    for name in ["a", "b"] {
+        fs::write(skills.join(name), name).unwrap();
+        fs::hard_link(skills.join(name), dir.path().join(name)).unwrap();
+    }
+    fs::write(stage.join("a"), "replacement").unwrap();
+    let staged = StagedSnapshot {
+        dirs: BTreeSet::new(),
+        files: ["a", "b"].map(PathBuf::from).into(),
+    };
+    // The first replacement succeeds. The second staged file has disappeared.
+    let err = commit_staged_snapshot(&stage, &skills, &staged, |_, _| {
+        Err(ErrorKind::Unsupported.into())
+    })
+    .unwrap_err();
+    assert!(!err.to_string().contains("Rollback failed"), "{err}");
+    assert!(!stage.join("a").exists());
+    for name in ["a", "b"] {
+        assert_eq!(fs::read_to_string(skills.join(name)).unwrap(), name);
+        fs::write(dir.path().join(name), "linked").unwrap();
+        assert_eq!(fs::read_to_string(skills.join(name)).unwrap(), "linked");
+    }
+    assert_eq!(fs::read_dir(skills).unwrap().count(), 2);
 }
 
 #[cfg(target_os = "linux")]
