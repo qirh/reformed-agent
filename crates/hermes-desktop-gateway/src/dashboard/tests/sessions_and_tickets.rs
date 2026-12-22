@@ -137,6 +137,12 @@ async fn dashboards_on_different_ports_sign_in_and_out_independently() {
     let second = Served::start(PLAIN_CONFIG, stopped).await;
     let cookies = format!("{}; {}", first.sign_in().await, second.sign_in().await);
     let headers = [("Cookie", cookies.as_str())];
+    let origin = second.origin();
+    let refused = first
+        .call("POST", "/logout", &[headers[0], ("Origin", &origin)])
+        .await;
+    assert_eq!(refused.status, 403);
+    assert!(refused.header("set-cookie").is_none());
     for server in [&first, &second] {
         assert_eq!(server.call("GET", "/", &headers).await.status, 200);
     }
