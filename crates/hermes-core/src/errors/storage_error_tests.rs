@@ -43,6 +43,8 @@ fn raw_os_error_classifiers_handle_unix_and_windows_codes_without_cross_platform
         (UNIX_ENOSPC, Some(StorageFailureKind::DiskFull)),
         (UNIX_EDQUOT, Some(StorageFailureKind::DiskFull)),
         (UNIX_EROFS, Some(StorageFailureKind::ReadOnly)),
+        (UNIX_EIO, Some(StorageFailureKind::Unavailable)),
+        (UNIX_ENXIO, Some(StorageFailureKind::Unavailable)),
         (WINDOWS_ERROR_HANDLE_DISK_FULL, None),
         (WINDOWS_ERROR_DISK_FULL, None),
         (WINDOWS_ERROR_DISK_QUOTA_EXCEEDED, None),
@@ -66,9 +68,31 @@ fn raw_os_error_classifiers_handle_unix_and_windows_codes_without_cross_platform
             WINDOWS_ERROR_DISK_QUOTA_EXCEEDED,
             Some(StorageFailureKind::DiskFull),
         ),
+        (
+            WINDOWS_ERROR_WRITE_PROTECT,
+            Some(StorageFailureKind::ReadOnly),
+        ),
+        (
+            WINDOWS_ERROR_SHARING_VIOLATION,
+            Some(StorageFailureKind::Locked),
+        ),
+        (
+            WINDOWS_ERROR_LOCK_VIOLATION,
+            Some(StorageFailureKind::Locked),
+        ),
+        (
+            WINDOWS_ERROR_NOT_READY,
+            Some(StorageFailureKind::Unavailable),
+        ),
+        (
+            WINDOWS_ERROR_IO_DEVICE,
+            Some(StorageFailureKind::Unavailable),
+        ),
         (UNIX_ENOSPC, None),
         (UNIX_EDQUOT, None),
         (UNIX_EROFS, None),
+        (UNIX_EIO, None),
+        (UNIX_ENXIO, None),
         (2, None),
     ];
     for (code, expected) in windows_cases {
@@ -81,12 +105,14 @@ fn raw_os_error_classifiers_handle_unix_and_windows_codes_without_cross_platform
 }
 
 #[test]
-fn classify_io_error_detects_platform_codes_error_kinds_and_text_fallbacks() {
+fn classify_io_error_detects_platform_codes() {
     #[cfg(unix)]
     let os_cases = [
         (libc::ENOSPC, Some(StorageFailureKind::DiskFull)),
         (libc::EDQUOT, Some(StorageFailureKind::DiskFull)),
         (libc::EROFS, Some(StorageFailureKind::ReadOnly)),
+        (libc::EIO, Some(StorageFailureKind::Unavailable)),
+        (libc::ENXIO, Some(StorageFailureKind::Unavailable)),
         (libc::ENOENT, None),
     ];
     #[cfg(windows)]
@@ -100,65 +126,112 @@ fn classify_io_error_detects_platform_codes_error_kinds_and_text_fallbacks() {
             WINDOWS_ERROR_DISK_QUOTA_EXCEEDED,
             Some(StorageFailureKind::DiskFull),
         ),
+        (
+            WINDOWS_ERROR_WRITE_PROTECT,
+            Some(StorageFailureKind::ReadOnly),
+        ),
+        (
+            WINDOWS_ERROR_SHARING_VIOLATION,
+            Some(StorageFailureKind::Locked),
+        ),
+        (
+            WINDOWS_ERROR_LOCK_VIOLATION,
+            Some(StorageFailureKind::Locked),
+        ),
+        (
+            WINDOWS_ERROR_NOT_READY,
+            Some(StorageFailureKind::Unavailable),
+        ),
+        (
+            WINDOWS_ERROR_IO_DEVICE,
+            Some(StorageFailureKind::Unavailable),
+        ),
         (2, None),
     ];
+    #[cfg(not(any(unix, windows)))]
+    let os_cases: [(i32, Option<StorageFailureKind>); 0] = [];
     for (code, expected) in os_cases {
         #[cfg(unix)]
         assert_eq!(classify_unix_os_error(code), expected);
         let err = io::Error::from_raw_os_error(code);
-        assert_eq!(
-            classify_io_error(&err),
-            expected,
-            "platform raw OS error {code} mismatch"
-        );
+        assert_eq!(classify_io_error(&err), expected, "os code {code}");
     }
-
-    let quota = io::Error::new(io::ErrorKind::QuotaExceeded, "opaque write failure");
-    assert_eq!(
-        classify_io_error(&quota),
-        Some(StorageFailureKind::DiskFull)
-    );
-    let storage_full = io::Error::new(io::ErrorKind::StorageFull, "opaque write failure");
-    assert_eq!(
-        classify_io_error(&storage_full),
-        Some(StorageFailureKind::DiskFull)
-    );
-    let read_only = io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "opaque ro failure");
-    assert_eq!(
-        classify_io_error(&read_only),
-        Some(StorageFailureKind::ReadOnly)
-    );
-    let locked = io::Error::other("SQLITE_BUSY: database is locked");
-    assert_eq!(classify_io_error(&locked), Some(StorageFailureKind::Locked));
-    let unrelated = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
-    assert_eq!(classify_io_error(&unrelated), None);
 }
 
 #[test]
-fn classify_error_text_matches_storage_causes_and_precedence() {
+fn classify_io_error_detects_error_kinds_and_skips_non_storage_fallback() {
+    for (kind, msg, expected) in [
+        (
+            io::ErrorKind::QuotaExceeded,
+            "opaque",
+            Some(StorageFailureKind::DiskFull),
+        ),
+        (
+            io::ErrorKind::StorageFull,
+            "opaque",
+            Some(StorageFailureKind::DiskFull),
+        ),
+        (
+            io::ErrorKind::ReadOnlyFilesystem,
+            "opaque",
+            Some(StorageFailureKind::ReadOnly),
+        ),
+        (
+            io::ErrorKind::Other,
+            "SQLITE_BUSY: database is locked",
+            Some(StorageFailureKind::Locked),
+        ),
+        (io::ErrorKind::PermissionDenied, "permission denied", None),
+        (
+            io::ErrorKind::NotFound,
+            "/tmp/test_erofs/config.yaml: not found",
+            None,
+        ),
+        (
+            io::ErrorKind::AlreadyExists,
+            "disk_full target already exists",
+            None,
+        ),
+        (
+            io::ErrorKind::InvalidInput,
+            "check_disk_full: invalid input",
+            None,
+        ),
+    ] {
+        let err = io::Error::new(kind, msg);
+        assert_eq!(classify_io_error(&err), expected, "kind={kind:?} msg={msg}");
+    }
+}
+
+#[test]
+fn classify_error_text_matches_disk_full_phrases_and_precedence() {
+    for text in [
+        "No space left on device",
+        "No space left on disk",
+        "Disk full",
+        "There is not enough space on the disk.",
+        "Disk quota exceeded",
+        "Disc quota exceeded",
+        "The requested file operation failed because the storage quota was exceeded.",
+        "SQLITE_FULL: database error",
+        "write failed: ENOSPC",
+        "quota violation (EDQUOT)",
+        "database or disk is full",
+        "DISK_FULL on volume",
+        "unsuccessfully retried; disk is full",
+        "disk i/o error: database or disk is full",
+    ] {
+        assert_eq!(
+            classify_error_text(text),
+            Some(StorageFailureKind::DiskFull),
+            "expected DiskFull for {text}"
+        );
+    }
+}
+
+#[test]
+fn classify_error_text_matches_read_only_locked_and_unavailable() {
     let cases = [
-        ("No space left on device", StorageFailureKind::DiskFull),
-        ("No space left on disk", StorageFailureKind::DiskFull),
-        ("Disk full", StorageFailureKind::DiskFull),
-        (
-            "There is not enough space on the disk.",
-            StorageFailureKind::DiskFull,
-        ),
-        ("Disk quota exceeded", StorageFailureKind::DiskFull),
-        ("Disc quota exceeded", StorageFailureKind::DiskFull),
-        ("SQLITE_FULL: database error", StorageFailureKind::DiskFull),
-        ("write failed: ENOSPC", StorageFailureKind::DiskFull),
-        ("quota violation (EDQUOT)", StorageFailureKind::DiskFull),
-        ("database or disk is full", StorageFailureKind::DiskFull),
-        ("DISK_FULL on volume", StorageFailureKind::DiskFull),
-        (
-            "unsuccessfully retried; disk is full",
-            StorageFailureKind::DiskFull,
-        ),
-        (
-            "disk i/o error: database or disk is full",
-            StorageFailureKind::DiskFull,
-        ),
         ("Read-only file system", StorageFailureKind::ReadOnly),
         (
             "read-only filesystem or storage medium",
@@ -178,11 +251,7 @@ fn classify_error_text_matches_storage_causes_and_precedence() {
         ("Device not configured", StorageFailureKind::Unavailable),
     ];
     for (text, expected) in cases {
-        assert_eq!(
-            classify_error_text(text),
-            Some(expected),
-            "expected {expected:?} for text: {text}"
-        );
+        assert_eq!(classify_error_text(text), Some(expected), "text: {text}");
     }
 }
 

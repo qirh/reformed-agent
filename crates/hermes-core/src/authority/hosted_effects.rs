@@ -21,6 +21,9 @@ use tokio::time::Instant;
 /// Maximum number of detailed unconfirmed effect records retained per lease.
 pub const MAX_UNCONFIRMED_RECORDS: usize = 256;
 
+const MAX_LEASE_TTL: Duration = Duration::from_secs(86_400 * 365 * 10);
+const DRAINING_BIT: usize = 1 << (usize::BITS - 1);
+
 const DEFAULT_UNCONFIRMED_DROP_REASON: &str = "hosted effect guard dropped before confirmation";
 const DEFAULT_UNCONFIRMED_REASON: &str = "hosted effect ended without confirmation";
 const UNKNOWN_EFFECT_ID: &str = "<unknown>";
@@ -103,28 +106,53 @@ pub enum HostedEffectError {
 #[derive(Debug)]
 struct LeaseState {
     deadline: Instant,
-    draining: AtomicBool,
     tainted: AtomicBool,
-    in_flight: AtomicUsize,
+    /// High bit (`DRAINING_BIT`) marks draining; remaining bits hold the active in-flight count.
+    flight_state: AtomicUsize,
     drain_notify: Notify,
     unconfirmed: Mutex<Vec<UnconfirmedEffect>>,
 }
 
 impl LeaseState {
+    fn try_acquire_in_flight(&self) -> bool {
+        self.flight_state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                if (state & DRAINING_BIT) != 0 {
+                    None
+                } else {
+                    Some(state + 1)
+                }
+            })
+            .is_ok()
+    }
+
     fn release_in_flight(&self) {
-        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let prev = self.flight_state.fetch_sub(1, Ordering::SeqCst);
+        if (prev & !DRAINING_BIT) == 1 {
             self.drain_notify.notify_waiters();
         }
     }
 
     fn record_unconfirmed(&self, effect_id: String, reason: String) {
-        let _ = self.unconfirmed.lock().map(|mut records| {
+        if let Ok(mut records) = self.unconfirmed.lock() {
             if records.len() < MAX_UNCONFIRMED_RECORDS {
                 records.push(UnconfirmedEffect { effect_id, reason });
             }
-            records.len()
-        });
+        }
         self.tainted.store(true, Ordering::Release);
+    }
+}
+
+struct TaintOnUnwind<'a> {
+    tainted: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for TaintOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tainted.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -147,7 +175,9 @@ impl HostedEffectLease {
     /// Creates a new lease expiring after `ttl` on Tokio's monotonic clock.
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
-        Self::with_deadline(Instant::now() + ttl)
+        let now = Instant::now();
+        let bounded = ttl.min(MAX_LEASE_TTL);
+        Self::with_deadline(now.checked_add(bounded).unwrap_or(now))
     }
 
     /// Creates a new lease with an explicit monotonic `deadline`.
@@ -156,9 +186,8 @@ impl HostedEffectLease {
         Self {
             inner: Arc::new(LeaseState {
                 deadline,
-                draining: AtomicBool::new(false),
                 tainted: AtomicBool::new(false),
-                in_flight: AtomicUsize::new(0),
+                flight_state: AtomicUsize::new(0),
                 drain_notify: Notify::new(),
                 unconfirmed: Mutex::new(Vec::new()),
             }),
@@ -210,13 +239,13 @@ impl HostedEffectLease {
     /// Returns `true` once draining has begun.
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        self.inner.draining.load(Ordering::Acquire)
+        (self.inner.flight_state.load(Ordering::Acquire) & DRAINING_BIT) != 0
     }
 
     /// Returns the number of currently active in-flight hosted effect guards.
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.inner.in_flight.load(Ordering::Acquire)
+        self.inner.flight_state.load(Ordering::Acquire) & !DRAINING_BIT
     }
 
     /// Returns `true` if any hosted effect on this lease ended without confirmation.
@@ -258,7 +287,9 @@ impl HostedEffectLease {
 
     /// Transitions the lease to draining so no further hosted effects are admitted.
     pub fn begin_drain(&self) {
-        self.inner.draining.store(true, Ordering::SeqCst);
+        self.inner
+            .flight_state
+            .fetch_or(DRAINING_BIT, Ordering::SeqCst);
     }
 
     /// Marks the lease as draining and waits until all active in-flight guards settle.
@@ -268,7 +299,7 @@ impl HostedEffectLease {
             let notified = self.inner.drain_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.inner.in_flight.load(Ordering::SeqCst) == 0 {
+            if (self.inner.flight_state.load(Ordering::SeqCst) & !DRAINING_BIT) == 0 {
                 return;
             }
             notified.await;
@@ -282,20 +313,24 @@ impl HostedEffectLease {
         effect_id: impl Into<String>,
         reason: impl Into<String>,
     ) -> HostedEffectError {
-        // Caller-provided conversions can unwind before the details are recorded.
-        self.inner.tainted.store(true, Ordering::Release);
+        // Set taint on unwind if caller-provided conversions panic before recording details.
+        let mut unwind_guard = TaintOnUnwind {
+            tainted: &self.inner.tainted,
+            armed: true,
+        };
         let effect_id = normalize_or_default(&effect_id.into(), UNNAMED_EFFECT_ID);
         let reason = normalize_or_default(&reason.into(), DEFAULT_UNCONFIRMED_REASON);
         self.inner
             .record_unconfirmed(effect_id.clone(), reason.clone());
+        unwind_guard.armed = false;
         HostedEffectError::Unconfirmed { effect_id, reason }
     }
 
     /// Acquires an RAII guard for a single hosted side effect.
     ///
-    /// Refuses new side effects when the lease is draining (`Draining`), when its
-    /// deadline has passed (`DeadlineExceeded`), a previous outcome is unconfirmed
-    /// or `effect_id` is empty.
+    /// Refuses new side effects when `effect_id` is empty, a previous outcome is
+    /// unconfirmed (`Unconfirmed`), the lease is draining (`Draining`), or its
+    /// deadline has passed (`DeadlineExceeded`).
     pub fn begin_effect(
         &self,
         effect_id: impl Into<String>,
@@ -306,18 +341,13 @@ impl HostedEffectLease {
             return Err(HostedEffectError::InvalidEffectId);
         }
         let effect_id = trimmed.to_owned();
-        self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
-        if self.inner.draining.load(Ordering::SeqCst) {
-            self.inner.release_in_flight();
+        self.ensure_untainted()?;
+        if !self.inner.try_acquire_in_flight() {
             return Err(HostedEffectError::Draining);
         }
         if self.is_expired() {
             self.inner.release_in_flight();
             return Err(HostedEffectError::DeadlineExceeded);
-        }
-        if let Err(error) = self.ensure_untainted() {
-            self.inner.release_in_flight();
-            return Err(error);
         }
         Ok(HostedEffectGuard {
             inner: Arc::clone(&self.inner),

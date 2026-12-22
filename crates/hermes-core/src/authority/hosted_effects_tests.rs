@@ -14,13 +14,15 @@ fn reason_conversion_panic_releases_guard_and_blocks_replay() {
     }
     for bad_id in [true, false] {
         let direct = HostedEffectLease::new(Duration::from_secs(30));
-        assert!(std::panic::catch_unwind(|| {
+        let worker_lease = direct.clone();
+        assert!(std::thread::spawn(move || {
             if bad_id {
-                direct.mark_unconfirmed(BadReason, "timeout")
+                worker_lease.mark_unconfirmed(BadReason, "timeout")
             } else {
-                direct.mark_unconfirmed("charge", BadReason)
+                worker_lease.mark_unconfirmed("charge", BadReason)
             }
         })
+        .join()
         .is_err());
         assert!(matches!(
             direct.begin_effect("charge"),
@@ -29,7 +31,11 @@ fn reason_conversion_panic_releases_guard_and_blocks_replay() {
     }
     let lease = HostedEffectLease::new(Duration::from_secs(30));
     let guard = lease.begin_effect("charge").expect("first admission");
-    assert!(std::panic::catch_unwind(move || guard.mark_unconfirmed(BadReason)).is_err());
+    assert!(
+        std::thread::spawn(move || guard.mark_unconfirmed(BadReason))
+            .join()
+            .is_err()
+    );
     assert_eq!(lease.in_flight(), 0);
     assert!(matches!(
         lease.begin_effect("charge"),
@@ -321,6 +327,18 @@ async fn deadline_expiry_refuses_new_effects_and_drain_precedence_holds() {
             .expect_err("draining lease must report draining"),
         HostedEffectError::Draining
     );
+    let _ = short.mark_unconfirmed("mcp:tainted-after-drain", "dropped");
+    assert_eq!(
+        short
+            .begin_effect("mcp:retry-after-taint")
+            .expect_err("unconfirmed taint must outrank draining and deadline"),
+        HostedEffectError::Unconfirmed {
+            effect_id: "mcp:tainted-after-drain".to_owned(),
+            reason: "dropped".to_owned(),
+        }
+    );
+    let max_ttl = HostedEffectLease::new(Duration::MAX);
+    assert!(!max_ttl.is_expired());
 }
 
 #[tokio::test]

@@ -13,6 +13,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// Unix `ENOSPC` (No space left on device).
+#[cfg(unix)]
+pub const UNIX_ENOSPC: i32 = libc::ENOSPC;
+/// Linux `ENOSPC` for callers decoding Unix diagnostics on other platforms.
+#[cfg(not(unix))]
 pub const UNIX_ENOSPC: i32 = 28;
 /// Native Unix `EDQUOT` (Disk quota exceeded).
 #[cfg(unix)]
@@ -21,11 +25,37 @@ pub const UNIX_EDQUOT: i32 = libc::EDQUOT;
 #[cfg(not(unix))]
 pub const UNIX_EDQUOT: i32 = 122;
 /// Unix `EROFS` (Read-only file system).
+#[cfg(unix)]
+pub const UNIX_EROFS: i32 = libc::EROFS;
+/// Linux `EROFS` for callers decoding Unix diagnostics on other platforms.
+#[cfg(not(unix))]
 pub const UNIX_EROFS: i32 = 30;
+/// Unix `EIO` (Input/output error).
+#[cfg(unix)]
+pub const UNIX_EIO: i32 = libc::EIO;
+/// Linux `EIO` for callers decoding Unix diagnostics on other platforms.
+#[cfg(not(unix))]
+pub const UNIX_EIO: i32 = 5;
+/// Unix `ENXIO` (No such device or address).
+#[cfg(unix)]
+pub const UNIX_ENXIO: i32 = libc::ENXIO;
+/// Linux `ENXIO` for callers decoding Unix diagnostics on other platforms.
+#[cfg(not(unix))]
+pub const UNIX_ENXIO: i32 = 6;
+/// Windows `ERROR_WRITE_PROTECT` (The media is write protected).
+pub const WINDOWS_ERROR_WRITE_PROTECT: i32 = 19;
+/// Windows `ERROR_NOT_READY` (The device is not ready).
+pub const WINDOWS_ERROR_NOT_READY: i32 = 21;
+/// Windows `ERROR_SHARING_VIOLATION`.
+pub const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+/// Windows `ERROR_LOCK_VIOLATION`.
+pub const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
 /// Windows `ERROR_HANDLE_DISK_FULL` (The disk is full).
 pub const WINDOWS_ERROR_HANDLE_DISK_FULL: i32 = 39;
 /// Windows `ERROR_DISK_FULL` (There is not enough space on the disk).
 pub const WINDOWS_ERROR_DISK_FULL: i32 = 112;
+/// Windows `ERROR_IO_DEVICE` (I/O device error).
+pub const WINDOWS_ERROR_IO_DEVICE: i32 = 1117;
 /// Windows `ERROR_DISK_QUOTA_EXCEEDED` (Disk quota exceeded).
 pub const WINDOWS_ERROR_DISK_QUOTA_EXCEEDED: i32 = 1295;
 
@@ -38,6 +68,7 @@ const DISK_FULL_PHRASES: &[&str] = &[
     "not enough space on the disk",
     "disk quota exceeded",
     "disc quota exceeded",
+    "storage quota was exceeded",
     "sqlite_full",
     "enospc",
     "edquot",
@@ -121,6 +152,7 @@ pub const fn classify_unix_os_error(code: i32) -> Option<StorageFailureKind> {
     match code {
         UNIX_ENOSPC | UNIX_EDQUOT => Some(StorageFailureKind::DiskFull),
         UNIX_EROFS => Some(StorageFailureKind::ReadOnly),
+        UNIX_EIO | UNIX_ENXIO => Some(StorageFailureKind::Unavailable),
         _ => None,
     }
 }
@@ -132,17 +164,18 @@ pub const fn classify_windows_os_error(code: i32) -> Option<StorageFailureKind> 
         WINDOWS_ERROR_HANDLE_DISK_FULL
         | WINDOWS_ERROR_DISK_FULL
         | WINDOWS_ERROR_DISK_QUOTA_EXCEEDED => Some(StorageFailureKind::DiskFull),
+        WINDOWS_ERROR_WRITE_PROTECT => Some(StorageFailureKind::ReadOnly),
+        WINDOWS_ERROR_SHARING_VIOLATION | WINDOWS_ERROR_LOCK_VIOLATION => {
+            Some(StorageFailureKind::Locked)
+        }
+        WINDOWS_ERROR_NOT_READY | WINDOWS_ERROR_IO_DEVICE => Some(StorageFailureKind::Unavailable),
         _ => None,
     }
 }
 
 #[cfg(unix)]
 const fn classify_platform_os_error(code: i32) -> Option<StorageFailureKind> {
-    match code {
-        libc::ENOSPC | libc::EDQUOT => Some(StorageFailureKind::DiskFull),
-        libc::EROFS => Some(StorageFailureKind::ReadOnly),
-        _ => None,
-    }
+    classify_unix_os_error(code)
 }
 
 #[cfg(windows)]
@@ -187,10 +220,6 @@ fn contains_any_phrase(haystack: &str, phrases: &[&str]) -> bool {
         .any(|phrase| contains_ascii_phrase(haystack, phrase))
 }
 
-fn is_disk_full_text(lower: &str) -> bool {
-    contains_any_phrase(lower, DISK_FULL_PHRASES)
-}
-
 /// Classifies a storage error message string into a [`StorageFailureKind`].
 #[must_use]
 pub fn classify_error_text(message: &str) -> Option<StorageFailureKind> {
@@ -198,7 +227,7 @@ pub fn classify_error_text(message: &str) -> Option<StorageFailureKind> {
     if lower.is_empty() {
         return None;
     }
-    if is_disk_full_text(&lower) {
+    if contains_any_phrase(&lower, DISK_FULL_PHRASES) {
         return Some(StorageFailureKind::DiskFull);
     }
     if contains_any_phrase(&lower, READ_ONLY_PHRASES) {
@@ -222,6 +251,15 @@ pub fn classify_io_error(err: &io::Error) -> Option<StorageFailureKind> {
     }
     if let Some(kind) = classify_io_error_kind(err.kind()) {
         return Some(kind);
+    }
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::PermissionDenied
+    ) {
+        return None;
     }
     classify_error_text(&err.to_string())
 }
