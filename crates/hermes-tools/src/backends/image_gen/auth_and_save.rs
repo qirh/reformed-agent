@@ -99,6 +99,7 @@ fn save_openrouter_compat_data_uri(
     )
 }
 
+#[cfg(test)]
 async fn save_openrouter_compat_remote_image(
     _client: &Client,
     image_url: &str,
