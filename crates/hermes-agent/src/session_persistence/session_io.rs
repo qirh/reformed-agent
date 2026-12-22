@@ -732,11 +732,15 @@ impl SessionPersistence {
         message: Option<&Message>,
     ) -> rusqlite::Result<bool> {
         // Validate every field before replacing a row, even after the first mismatch.
-        let mut stored = [None; 6];
+        let mut stored = [None; 7];
         for (offset, value) in stored.iter_mut().enumerate() {
             let index = offset + 1;
             let cell = row.get_ref(index)?;
-            *value = match cell.as_str_or_null() {
+            let text = match index {
+                1 | 7 => cell.as_str().map(Some), // role and created_at are required
+                _ => cell.as_str_or_null(),
+            };
+            *value = match text {
                 Ok(text) => text,
                 Err(error) => {
                     // Report where to repair the record without exposing its contents.
@@ -763,7 +767,9 @@ impl SessionPersistence {
             calls.as_deref(),
             message.reasoning_content.as_deref(),
         ];
-        Ok(stored == expected)
+        // Paging needs a readable timestamp, but the caller supplies no replacement time.
+        let [fields @ .., _created_at] = stored;
+        Ok(fields == expected)
     }
 
     /// Return `(matched_prefix_len, first_diverged_active_row_id)` in `id` order.
@@ -773,7 +779,7 @@ impl SessionPersistence {
         messages: &[Message],
     ) -> rusqlite::Result<(usize, Option<i64>)> {
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, tool_call_id, name, tool_calls, reasoning_content
+            "SELECT id, role, content, tool_call_id, name, tool_calls, reasoning_content, created_at
              FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id",
         )?;
         let mut rows = stmt.query([session_id])?;

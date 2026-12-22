@@ -385,6 +385,36 @@ fn incremental_flush_validates_the_entire_active_tail_before_deleting() {
 }
 
 #[test]
+fn incremental_flush_rejects_unreadable_timestamps_before_retaining_rows() {
+    let (_dir, store, conn) = setup_store();
+    let messages = [Message::user("original")];
+    save(&store, "time", &messages).unwrap();
+    let page = || store.load_transcript_page_backward("time", None, 1);
+    let time = page().unwrap().messages.remove(0).created_at;
+    let ids = active_ids(&conn, "time");
+    let id = ids[0];
+    for bad in ["x'ff'", "CAST(x'ff' AS TEXT)"] {
+        let sql = format!("UPDATE messages SET created_at = {bad} WHERE id = ?1");
+        assert_eq!(conn.execute(&sql, [id]).unwrap(), 1);
+        assert!(page().is_err());
+        reset_audit(&conn);
+        let error = save(&store, "time", &messages).unwrap_err().to_string();
+        assert!(error.contains(&format!("message {id}, column created_at")));
+        assert_eq!(audit_counts(&conn), (0, 0));
+        assert_eq!(active_ids(&conn, "time"), ids);
+    }
+    conn.execute(
+        "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+        rusqlite::params![time, id],
+    )
+    .unwrap();
+    save(&store, "time", &messages).unwrap();
+    assert_eq!(page().unwrap().messages[0].created_at, time);
+    assert_eq!(audit_counts(&conn), (0, 0));
+    assert_fts_integrity(&conn);
+}
+
+#[test]
 fn incremental_flush_propagates_read_and_delete_errors() {
     let (_dir, store, conn) = setup_store();
     let initial = vec![Message::user("alpha"), Message::assistant("bravo")];
