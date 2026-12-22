@@ -180,42 +180,50 @@ pub struct RatatuiColors {
 }
 
 impl RatatuiColors {
-    /// Pick the more legible ink for the selection fill, independent of the canvas.
+    /// Preserve the chosen fill if either ink reaches 4.5:1 on it.
     pub(crate) fn selection_style(&self) -> Style {
-        let prefer_platinum = |r, g, b| prefers_platinum(luminance(r, g, b));
-        let light_ink = match self.status_bar_strong {
-            Color::Rgb(r, g, b) => prefer_platinum(r, g, b),
+        let ink = match self.status_bar_strong {
+            Color::Rgb(r, g, b) => selection_ink(luminance(r, g, b)),
             Color::Indexed(index @ 16..=231) => {
                 let levels = [0, 95, 135, 175, 215, 255];
                 let cube = usize::from(index - 16);
-                prefer_platinum(levels[cube / 36], levels[cube / 6 % 6], levels[cube % 6])
+                selection_ink(luminance(
+                    levels[cube / 36],
+                    levels[cube / 6 % 6],
+                    levels[cube % 6],
+                ))
             }
             Color::Indexed(index @ 232..=255) => {
                 let grey = 8 + 10 * (index - 232);
-                prefer_platinum(grey, grey, grey)
+                selection_ink(luminance(grey, grey, grey))
             }
-            // Terminals can remap the first 16 slots. Assume the standard ANSI colours.
+            // The first 16 slots are remappable. Bright blue can fail with either ink.
+            Color::LightBlue | Color::Indexed(12) | Color::Reset => None,
             Color::Black
             | Color::Red
             | Color::Blue
             | Color::Magenta
-            | Color::LightBlue
-            | Color::Indexed(0 | 1 | 4 | 5 | 12) => true,
-            _ => false,
+            | Color::Indexed(0 | 1 | 4 | 5) => Some(PLATINUM),
+            _ => Some(BLACK),
         };
-        let ink = if light_ink {
-            Color::Rgb(229, 228, 226)
-        } else {
-            Color::Rgb(0, 0, 0)
-        };
-        Style::default().fg(ink).bg(self.status_bar_strong)
+        match ink {
+            Some(text) => Style::default().fg(text).bg(self.status_bar_strong),
+            None => Style::default().fg(PLATINUM).bg(Color::Rgb(102, 2, 60)),
+        }
     }
 }
 
-fn prefers_platinum(fill: f64) -> bool {
-    // Black and platinum have equal contrast at this luminance. Prefer black on a tie.
-    let crossover = ((luminance(229, 228, 226) + 0.05) * 0.05).sqrt() - 0.05;
-    fill < crossover
+const BLACK: Color = Color::Rgb(0, 0, 0);
+const PLATINUM: Color = Color::Rgb(229, 228, 226);
+
+fn selection_ink(fill: f64) -> Option<Color> {
+    if fill >= 4.5 * 0.05 - 0.05 {
+        Some(BLACK)
+    } else if fill <= (luminance(229, 228, 226) + 0.05) / 4.5 - 0.05 {
+        Some(PLATINUM)
+    } else {
+        None
+    }
 }
 
 fn luminance(r: u8, g: u8, b: u8) -> f64 {

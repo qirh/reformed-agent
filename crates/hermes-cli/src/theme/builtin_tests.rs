@@ -55,15 +55,13 @@ fn palette_contrast_matches_reference_srgb_ratios() {
 }
 
 #[test]
-fn selection_ink_changes_at_equal_contrast() {
-    let platinum = super::luminance(229, 228, 226);
-    let tie = (0.05 * (platinum + 0.05)).sqrt() - 0.05;
-    let black_contrast = (tie + 0.05) / 0.05;
-    let platinum_contrast = (platinum + 0.05) / (tie + 0.05);
-    assert!((black_contrast - platinum_contrast).abs() < 1e-12);
-    assert!(super::prefers_platinum(tie.next_down()));
-    assert!(!super::prefers_platinum(tie));
-    assert!(!super::prefers_platinum(tie.next_up()));
+fn selection_ink_keeps_the_fill_at_the_contrast_boundaries() {
+    let dark = (super::luminance(229, 228, 226) + 0.05) / 4.5 - 0.05;
+    let light: f64 = 4.5 * 0.05 - 0.05;
+    assert_eq!(super::selection_ink(dark), Some(super::PLATINUM));
+    assert_eq!(super::selection_ink(dark.next_up()), None);
+    assert_eq!(super::selection_ink(light.next_down()), None);
+    assert_eq!(super::selection_ink(light), Some(super::BLACK));
 }
 
 #[test]

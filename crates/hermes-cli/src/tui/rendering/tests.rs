@@ -127,7 +127,6 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
         (Color::Yellow, black),
         (Color::Indexed(0), platinum),
         (Color::Indexed(7), black),
-        (Color::Indexed(12), platinum),
         (Color::Indexed(16), platinum),
         (Color::Indexed(21), platinum),
         (Color::Indexed(46), black),
@@ -135,7 +134,7 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
         (Color::Indexed(231), black),
         (Color::Indexed(232), platinum),
         (Color::Indexed(240), platinum),
-        (Color::Indexed(242), platinum),
+        (Color::Indexed(241), platinum),
         (Color::Indexed(243), black),
         (Color::Indexed(255), black),
     ] {
@@ -163,6 +162,25 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
             .find(|cell| cell.symbol() == "/")
             .expect("selected command");
         assert_eq!((command.fg, command.bg), (text, fill));
+    }
+}
+
+#[test]
+fn palette_selection_uses_a_readable_fill_when_neither_ink_is_legible() {
+    let mut colors = crate::theme::light_theme().colors.to_ratatui_colors();
+    for fill in [
+        Color::Reset,
+        Color::LightBlue,
+        Color::Indexed(12),
+        Color::Indexed(242),
+        Color::Rgb(85, 85, 255),
+        Color::Rgb(103, 103, 103),
+        Color::Rgb(116, 116, 116),
+    ] {
+        colors.status_bar_strong = fill;
+        let style = colors.selection_style();
+        assert_eq!(style.bg, Some(Color::Rgb(102, 2, 60)), "{fill:?}");
+        assert_eq!(style.fg, Some(Color::Rgb(229, 228, 226)), "{fill:?}");
     }
 }
 
