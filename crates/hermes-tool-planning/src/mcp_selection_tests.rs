@@ -170,6 +170,54 @@ fn snapshot_registry(reg: &ToolRegistry) -> Vec<ToolSchema> {
 }
 
 #[test]
+fn query_budgets_only_narrow_explicitly_configured_direct_queries() {
+    use crate::mcp_selection::resolve_query_tool_schemas;
+
+    let (mut cfg, reg, originals) = large_description_fixture(false);
+    let baseline = resolve_platform_tool_schemas(&cfg, "cli", &reg);
+    let query = Some("operational");
+    assert_eq!(resolve_query_tool_schemas(&cfg, &reg, query), baseline);
+    let saved = serde_json::to_value(&cfg.tools_config).unwrap();
+    assert!(saved.get("mcp_query_max_tools").is_none());
+    assert!(saved.get("mcp_query_max_bytes").is_none());
+    for key in ["mcp_query_max_tools", "mcp_query_max_bytes"] {
+        cfg.tools_config = serde_json::from_value(json!({(key): 1})).unwrap();
+        assert_eq!(resolve_query_tool_schemas(&cfg, &reg, None), baseline);
+        let schemas = resolve_query_tool_schemas(&cfg, &reg, query);
+        let mut expected = baseline.clone();
+        expected.retain(|s| !originals.contains_key(&s.name) || s.name == "mcp_srv0_action_00");
+        assert_eq!(schemas, expected, "{key}");
+    }
+    let (mut gateway, registry, _) = large_description_fixture(true);
+    gateway.tools_config = cfg.tools_config;
+    assert_eq!(
+        resolve_query_tool_schemas(&gateway, &registry, query),
+        resolve_platform_tool_schemas(&gateway, "cli", &registry)
+    );
+}
+
+#[test]
+fn query_pins_cannot_restore_disabled_tools_or_expand_the_platform() {
+    use crate::mcp_selection::resolve_query_tool_schemas;
+
+    let (mut cfg, reg, originals) = large_description_fixture(false);
+    cfg.tools_config = serde_json::from_value(json!({
+        "enabled": [" mcp_srv0_action_02 ", "mcp_srv0_action_03"],
+        "disabled": ["mcp_srv0_action_03"],
+        "mcp_query_max_tools": 0
+    }))
+    .unwrap();
+    let schemas = resolve_query_tool_schemas(&cfg, &reg, Some("operational"));
+    let selected: Vec<_> = schemas
+        .into_iter()
+        .filter(|s| originals.contains_key(&s.name))
+        .collect();
+    assert_eq!(selected, [originals["mcp_srv0_action_02"].clone()]);
+    cfg.platform_toolsets.insert("cli".into(), Vec::new());
+    assert!(resolve_query_tool_schemas(&cfg, &reg, Some("operational")).is_empty());
+}
+
+#[test]
 fn lossless_selection_preserves_guidance_suffixes_builtins_and_registry() {
     let (cfg, reg, originals) = large_description_fixture(false);
     let before_registry = snapshot_registry(&reg);

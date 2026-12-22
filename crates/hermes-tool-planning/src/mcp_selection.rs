@@ -19,6 +19,34 @@ use hermes_tools::ToolRegistry;
 
 use crate::resolve_platform_tool_schemas;
 
+/// Narrow direct MCP tools only for a query with an explicit budget.
+#[must_use]
+pub fn resolve_query_tool_schemas(
+    config: &GatewayConfig,
+    registry: &Arc<ToolRegistry>,
+    query: Option<&str>,
+) -> Vec<ToolSchema> {
+    let tools = &config.tools_config;
+    let max_tools = tools.mcp_query_max_tools;
+    let soft_max_bytes = tools.mcp_query_max_bytes;
+    let Some(query) = query.filter(|_| max_tools.is_some() || soft_max_bytes.is_some()) else {
+        return resolve_platform_tool_schemas(config, "cli", registry);
+    };
+    // The resolver applies the platform and disabled lists before pins.
+    let pinned_tools = tools
+        .enabled
+        .iter()
+        .map(|name| name.trim().to_owned())
+        .collect();
+    let request = McpSelectionRequest {
+        query,
+        pinned_tools: &pinned_tools,
+        max_tools,
+        soft_max_bytes,
+    };
+    select_platform_tool_schemas(config, "cli", registry, &request).schemas
+}
+
 /// Inputs for lossless MCP tool selection over a platform's allowed tools.
 #[derive(Debug, Clone, Copy)]
 pub struct McpSelectionRequest<'a> {
