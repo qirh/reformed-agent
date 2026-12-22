@@ -1,4 +1,4 @@
-name: CI timing study
+name: ARM64 release cache study
 
 on:
   workflow_dispatch:
@@ -7,212 +7,152 @@ permissions:
   contents: read
 
 jobs:
-  coverage:
+  macos-build:
     if: github.ref == 'refs/heads/ryan/ci-timing-probes'
-    runs-on: ubuntu-latest
-    timeout-minutes: 105
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ['off', 'cold']
     env:
+      MODE: ${{ matrix.mode }}
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HERMES_NO_BROWSER: "1"
-      LLVM_PROFILE_FILE_NAME: reformed-agent-%p-%b.profraw
-    steps:
+    steps: &release_steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: 992ea082294cbccc0d187e067ad221d5cc139e4b
-      - name: Fetch upstream parity reference
-        run: |
-          git remote add upstream https://github.com/NousResearch/hermes-agent.git || true
-          git fetch --no-tags --depth=1 upstream \
-            "+$(tr -d '[:space:]' < docs/parity/upstream-reference.txt):refs/remotes/upstream/parity-reference"
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install
-          rustup component add llvm-tools
-      - name: Install cargo-llvm-cov and cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        with:
-          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.150
-          fallback: none
-      - name: Cache cargo
+          rustup target add aarch64-apple-darwin
+      - name: Restore the current dependency cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: macos-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install a virtual display and mold linker
-        run: |
-          retry_apt() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 "$@"; then
-                return 0
-              fi
-              echo "::warning::apt-get $1 failed (attempt $attempt/3)" >&2
-              if (( attempt < 3 )); then sleep "$((attempt * 5))"; fi
-            done
-            return 1
-          }
-          retry_apt update -qq
-          retry_apt install -y -qq --no-install-recommends xvfb libegl1 libgl1-mesa-dri libxkbcommon-x11-0 mesa-vulkan-drivers mold clang
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Set up LLVM timers
+      - name: Install pinned compiler cache
+        if: env.MODE != 'off'
         shell: bash
         run: |
           set -euo pipefail
-          rustc -vV
-          cargo llvm-cov --version
-          cargo nextest --version
-          nproc
-          df -h .
+          cd "$RUNNER_TEMP"
+          name=sccache-v0.22.0-aarch64-apple-darwin
+          curl -fsSL --retry 3 --max-time 90 "https://github.com/mozilla/sccache/releases/download/v0.22.0/$name.tar.gz" -o compiler.tar.gz
+          echo '6dc66b4708994e0fae454f290ec010cb54eb3e1d409580c1c4bd5e99aad0d2ab  compiler.tar.gz' | shasum -a 256 -c -
+          mkdir compiler
+          tar -xf compiler.tar.gz --strip-components 1 -C compiler "$name/sccache"
+          compiler/sccache --version
+      - name: Download compiler cache for this revision only
+        if: env.MODE == 'warm'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compiler-objects
+      - name: Build and check the release
+        shell: bash
+        run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = 992ea082294cbccc0d187e067ad221d5cc139e4b
-          real="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
-          "$real/llvm-profdata" merge --help | grep -E 'num-threads|failure-mode'
-          "$real/llvm-cov" export --help | grep 'num-threads'
-          dir="$RUNNER_TEMP/report-timing"
-          mkdir "$dir"
-          cat > "$dir/llvm-profdata" <<'TIMER'
-          #!/usr/bin/env bash
-          set -eu
-          tool=${0##*/}
-          case "$tool:$1" in
-            llvm-profdata:merge|llvm-cov:export) ;;
-            *) exec "$REAL_LLVM/$tool" "$@" ;;
-          esac
-          printf '%s\0' "$@" > "$RUN_BASE.$tool.argv"
-          if [[ "$tool" == llvm-profdata && "$RUN_BASE" == */original ]]; then
-            find "$PWD/target/llvm-cov-target" -maxdepth 1 -name '*.profraw' -type f -printf '%p\t%s\t%T@\t%i\n' | LC_ALL=C sort > "$RUN_BASE.at-merge"
-          fi
-          t0=$(date +%s%N)
-          rc=0
-          "$REAL_LLVM/$tool" "$@" || rc=$?
-          t1=$(date +%s%N)
-          printf '%s\t%d\t%d\n' "$tool" "$((t1-t0))" "$rc" >> "$RUN_BASE.times"
-          exit "$rc"
-          TIMER
-          chmod 700 "$dir/llvm-profdata"
-          install -m 700 "$dir/llvm-profdata" "$dir/llvm-cov"
-          {
-            echo "REAL_LLVM=$real"
-            echo "LLVM_PROFDATA=$dir/llvm-profdata"
-            echo "LLVM_COV=$dir/llvm-cov"
-            echo "RUN_BASE=$dir/original"
-          } >> "$GITHUB_ENV"
-      - name: Run the tests with line coverage
-        shell: bash
-        env:
-          REFORMED_TEST_REQUIRE_DISPLAY: '1'
-          REFORMED_TEST_REQUIRE_ENGINE: '1'
-        run: |
-          xvfb-run -a cargo llvm-cov nextest --locked --workspace --no-fail-fast --lcov --output-path coverage-rust.lcov \
-            2>&1 | tee "$RUNNER_TEMP/reformed-coverage.log"
-      - name: Verify every profile and replay the same report
-        shell: bash
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          dir="$RUNNER_TEMP/report-timing"
-          cd "$GITHUB_WORKSPACE"
-          target="$PWD/target/llvm-cov-target"
-          test -d "$target"
-          inventory() {
-            find "$target" -maxdepth 1 -name '*.profraw' -type f -printf '%p\t%s\t%T@\t%i\n' | sort > "$dir/current"
-          }
-          digest_inputs() {
-            xargs -d '\n' sha256sum < "$dir/all" | sha256sum | cut -d' ' -f1
-          }
-          difference() {
-            local from="$1" to="$2" label="$3"
-            local diff="$dir/$label.diff"
-            comm -23 "$from" "$to" > "$diff"
-            echo "DELTA $label $(wc -l < "$diff")"
-            head -15 "$diff" | cut -c1-175
-          }
-          inputs() {
-            local lists=("$target"/*-profraw-list)
-            test "${#lists[@]}" -eq 1
-            sort < "${lists[0]}" > "$dir/merged"
-          }
-          phase() {
-            local tag="$1"
-            test "$(wc -l < "$dir/$tag.times")" -eq 2
-            awk -v tag="$tag" '{printf "PHASE %s %s %.6f %s\n",tag,$1,$2/1e9,$3; if($3!=0)exit 1; found[$1]++}END{if(found["llvm-profdata"]!=1||found["llvm-cov"]!=1)exit 1}' "$dir/$tag.times"
-            for file in "$dir/$tag".*.argv; do
-              tr '\0' '\n' < "$file" | grep -E '^--?num-threads=' || true
-            done
-          }
-          phase original
-          inputs
-          cp "$dir/merged" "$dir/first-merge"
-          inventory
-          cut -f1 "$dir/original.at-merge" | sort > "$dir/start"
-          cut -f1 "$dir/current" | sort > "$dir/all"
-          difference "$dir/start" "$dir/merged" unlisted-at-start
-          difference "$dir/all" "$dir/start" after-start
-          difference "$dir/merged" "$dir/all" disappeared
-          difference "$dir/all" "$dir/merged" unlisted-at-end
-          difference "$dir/current" "$dir/original.at-merge" created-or-changed
-          sha256sum coverage-rust.lcov
-          original_ok=true
-          if ! cmp -s "$dir/current" "$dir/original.at-merge" || ! cmp -s "$dir/all" "$dir/merged"; then
-            original_ok=false
-          fi
-          for attempt in 1 2 3; do
-            inventory
-            cp "$dir/current" "$dir/original.files"
-            cut -f1 "$dir/current" | sort > "$dir/all"
-            awk -F '\t' '{s+=$2;if(!$2)empty++}END{print "INPUT",NR,"profiles",s,"bytes",empty+0,"empty"; if(NR<100)exit 1}' "$dir/current"
-            input_hash=$(digest_inputs)
-            inventory
-            if cmp -s "$dir/current" "$dir/original.files"; then break; fi
-            echo "UNSTABLE $attempt"
-            difference "$dir/current" "$dir/original.files" changed-during-check
-            original_ok=false
-          done
-          cmp "$dir/current" "$dir/original.files"
-          echo "RAW $input_hash"
-          test -s coverage-rust.lcov
-          test "$(tail -n 1 coverage-rust.lcov)" = end_of_record
-          grep -c '^SF:' coverage-rust.lcov
-          df -h .
-          trial() {
-            local tag="$1" merge="$2" export_threads="$3"
-            local out="$dir/$tag.lcov" log="$dir/$tag.log"
-            export RUN_BASE="$dir/$tag"
-            unset LLVM_PROFDATA_FLAGS LLVM_COV_FLAGS
-            if [[ "$merge" != auto ]]; then export LLVM_PROFDATA_FLAGS="--num-threads=$merge"; fi
-            if [[ "$export_threads" != auto ]]; then export LLVM_COV_FLAGS="--num-threads=$export_threads"; fi
-            local start finish
-            start=$(date +%s%N)
-            cargo llvm-cov report --lcov --output-path "$out" 2>&1 | tee "$log"
-            finish=$(date +%s%N)
-            echo "TOTAL $tag $merge $export_threads $((finish-start))"
-            phase "$tag"
-            inputs
-            difference "$dir/all" "$dir/merged" "unlisted-$tag"
-            cmp "$dir/all" "$dir/merged"
-            inventory
-            cmp "$dir/original.files" "$dir/current"
-            if grep -Ei 'warning:|error:|invalid instrumentation|malformed instrumentation|LLVM Profile Error|corrupt.*prof(raw|ile)|dropping .*prof(raw|ile)' "$log" | cut -c1-190; then return 5; fi
-            test -s "$out"
-            if [[ "$tag" == auto-a ]]; then
-              echo "FIRST_STABLE $original_ok"
-              if cmp -s coverage-rust.lcov "$out"; then
-                echo "FIRST_EXACT true"
-              else
-                echo "FIRST_EXACT false"
-                diff -U0 coverage-rust.lcov "$out" | head -21 | cut -c1-125 || true
-              fi
+          rustc -vV
+          xcodebuild -version
+          xcrun --show-sdk-version
+          shasum -a 256 Cargo.lock
+          echo "MODE $MODE"
+          REAL_CC=$(command -v cc)
+          REAL_CLANG=$(command -v clang)
+          export REAL_CC REAL_CLANG
+          export CAPTURE="$RUNNER_TEMP/trace"
+          mkdir "$CAPTURE"
+          cat > "$CAPTURE/cc" <<'PY'
+          #!/usr/bin/env python3
+          import os, pathlib, subprocess, sys, time
+
+          args = sys.argv[1:]
+          driver = pathlib.Path(sys.argv[0]).name.upper()
+          real = os.environ["REAL_" + driver]
+          out = pathlib.Path(args[args.index("-o")+1]).name if "-o" in args else ""
+          label = out if out.startswith("reformed") else "other"
+          t0 = time.monotonic_ns()
+          rc = subprocess.call([real, *args])
+          t1 = time.monotonic_ns()
+          with (pathlib.Path(os.environ["CAPTURE"]) / "timings").open("a") as f:
+              print("DRIVER", driver, label, t0, t1, (t1-t0)/1e9, rc, file=f)
+          sys.exit(rc if rc >= 0 else 128 - rc)
+          PY
+          chmod 700 "$CAPTURE/cc"
+          ln "$CAPTURE/cc" "$CAPTURE/clang"
+          export PATH="$CAPTURE:$PATH"
+          if [[ "$MODE" != off ]]; then
+            export SCCACHE_DIR="$RUNNER_TEMP/rust-objects"
+            export RUSTC_WRAPPER="$RUNNER_TEMP/compiler/sccache"
+            mkdir -p "$SCCACHE_DIR"
+            if [[ "$MODE" == warm ]]; then
+              shasum -a 256 -c objects.sha256
+              tar -xf objects.tar -C "$SCCACHE_DIR"
             fi
-            cmp "$dir/auto-a.lcov" "$out"
-            echo "EXACT $tag $(wc -l < "$dir/merged") $(sha256sum "$out" | cut -d' ' -f1)"
-          }
-          trial auto-a auto auto
-          for t in 1 2 4 8; do trial "a-$t" "$t" "$t"; done
-          for t in 8 4 2 1; do trial "b-$t" "$t" "$t"; done
-          trial auto-b auto auto
-          test "$(digest_inputs)" = "$input_hash"
-          inventory
-          cmp "$dir/current" "$dir/original.files"
-          echo "UNCHANGED $input_hash"
+            "$RUSTC_WRAPPER" --start-server
+            "$RUSTC_WRAPPER" --zero-stats
+          fi
+          python3 -u - <<'PY' 2>&1 | tee "$CAPTURE/build.log"
+          import subprocess, sys, time
+          t0 = time.monotonic_ns()
+          print("BUILD_BEGIN", t0)
+          rc = subprocess.call(["cargo", "build", "--locked", "--release", "--target", "aarch64-apple-darwin", "-p", "hermes-cli", "--timings"])
+          t1 = time.monotonic_ns()
+          print("BUILD_END", t1, (t1-t0)/1e9, rc)
+          sys.exit(rc)
+          PY
+          if [[ -s "$CAPTURE/timings" ]]; then
+            grep ' reformed' "$CAPTURE/timings" || tail -2 "$CAPTURE/timings"
+            wc -l "$CAPTURE/timings"
+          fi
+          grep -c 'Compiling ' "$CAPTURE/build.log" || true
+          if [[ "$MODE" != off ]]; then
+            "$RUSTC_WRAPPER" --show-stats
+            "$RUSTC_WRAPPER" --stop-server
+          fi
+          binary=target/aarch64-apple-darwin/release/reformed
+          file "$binary"
+          shasum -a 256 "$binary"
+          lipo "$binary" -verify_arch arm64
+          "$binary" --version
+      - name: Pack the cold compiler cache
+        if: env.MODE == 'cold'
+        shell: bash
+        run: |
+          tar -cf objects.tar -C "$RUNNER_TEMP/rust-objects" .
+          shasum -a 256 objects.tar > objects.sha256
+          stat -f 'CACHE_BYTES %z' objects.tar
+      - name: Retain the compiler cache only for this test
+        if: env.MODE == 'cold'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler-objects
+          path: |
+            objects.tar
+            objects.sha256
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Keep the Cargo unit times
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timings-${{ env.MODE }}
+          path: target/cargo-timings/cargo-timing*.html
+          retention-days: 1
+          if-no-files-found: error
+
+  cached-release:
+    if: github.ref == 'refs/heads/ryan/ci-timing-probes'
+    needs: macos-build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MODE: warm
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps: *release_steps
