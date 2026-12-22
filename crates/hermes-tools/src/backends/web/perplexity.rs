@@ -92,10 +92,15 @@ impl WebSearchBackend for PerplexitySearchBackend {
             ToolError::ExecutionFailed("Perplexity search requires PERPLEXITY_API_KEY".into())
         })?;
         let limit = num_results.clamp(1, MAX_RESULTS);
-        let mut response = self
-            .client
-            .post(search_endpoint(&self.base_url)?)
-            .bearer_auth(key)
+        let endpoint = search_endpoint(&self.base_url)?;
+        let mut req = self.client.post(endpoint.clone()).bearer_auth(key);
+        if endpoint
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("api.perplexity.ai"))
+        {
+            req = req.header("X-Pplx-Integration", "reformed-agent");
+        }
+        let mut response = req
             .json(&json!({
                 "query": query,
                 "max_results": limit,
