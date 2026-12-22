@@ -392,6 +392,8 @@ mod tests {
         let auth = BearerTokenAuth::new("test-token-123");
         let token = auth.get_token().await.unwrap();
         assert_eq!(token, "test-token-123");
+        auth.token_rejected(&token).await;
+        assert_eq!(auth.get_token().await.unwrap(), token);
     }
 
     #[tokio::test]
