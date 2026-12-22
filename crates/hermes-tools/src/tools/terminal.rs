@@ -437,12 +437,12 @@ fn format_command_output_for_command(command: &str, output: &CommandOutput) -> S
             result.push_str("\n--- STDERR ---\n");
         }
         let clean = redact_terminal_output_text(&strip_ansi(&output.stderr));
-        normalizer::warn_if_hidden_failure(command, output.exit_code, &clean, &mut result);
         result.push_str(&normalizer::normalize_terminal_stream(
             &clean,
             output.exit_code,
             compressed,
         ));
+        normalizer::warn_if_hidden_failure(command, output.exit_code, &clean, &mut result);
     }
     if output.exit_code != 0 {
         result.push_str(&format!("\n[exit code: {}]", output.exit_code));
@@ -1681,9 +1681,11 @@ mod tests {
         use crate::tools::terminal_normalizer::HIDDEN_TEST_FAILURE_BANNER;
 
         let summary = "test result: FAILED. 0 passed; 1 failed; 0 ignored";
+        let already_warned = format!("{HIDDEN_TEST_FAILURE_BANNER}\n{summary}");
         for (stdout, stderr) in [
             (summary, ""),
             ("", summary),
+            ("", already_warned.as_str()),
             ("preamble", summary),
             (summary, summary),
         ] {

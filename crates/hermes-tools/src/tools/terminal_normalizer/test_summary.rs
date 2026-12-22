@@ -248,8 +248,13 @@ fn skip_flags<'a>(exe: &str, mut words: &'a [String]) -> &'a [String] {
         if tok == "--" {
             return rest;
         }
-        if (exe == "command" && matches!(tok, "-v" | "-V"))
-            || (exe == "node" && matches!(tok, "-e" | "--eval" | "-p" | "--print"))
+        if (exe == "command" && matches!(tok, "-v" | "-V" | "-pv" | "-pV" | "-vp" | "-Vp"))
+            || (exe == "node"
+                && (matches!(
+                    tok,
+                    "-" | "-e" | "-p" | "-pe" | "-ep" | "--eval" | "--print"
+                ) || tok.starts_with("--eval=")
+                    || tok.starts_with("--print=")))
         {
             return &[];
         }
@@ -356,7 +361,7 @@ fn classify_python(args: &[String]) -> u8 {
                 _ => 0,
             };
         }
-        if tok == "-c" || !tok.starts_with('-') {
+        if tok == "-" || tok == "--" || tok.starts_with("-c") || !tok.starts_with('-') {
             return 0;
         }
         if PYTHON_VALUE_OPTS.contains(&tok) {

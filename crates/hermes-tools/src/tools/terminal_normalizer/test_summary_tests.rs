@@ -226,10 +226,25 @@ fn node_option_values_are_not_the_test_script() {
         0,
         "Tests: 1 failed",
     ));
-    for flag in ["-e", "--eval", "-p", "--print"] {
+}
+
+#[test]
+fn eval_stdin_and_lookup_flags_do_not_trigger_runner_detection() {
+    let js_cmds = "node -e jest|node --eval jest|node --eval=1 jest|\
+        node -p vitest|node --print vitest|node --print=1 vitest|\
+        node -pe jest|node -ep jest|node - jest";
+    for cmd in js_cmds.split('|') {
         assert!(
-            !detect_hidden_test_failure(&format!("node {flag} jest"), 0, "Tests: 1 failed"),
-            "eval flag {flag}"
+            !detect_hidden_test_failure(cmd, 0, "Tests: 1 failed"),
+            "{cmd}"
+        );
+    }
+    let py_cmds = "python3 -c'print(1)' -m pytest|python3 -- -m pytest|\
+        python3 - -m pytest|command -pv pytest|command -pV pytest";
+    for cmd in py_cmds.split('|') {
+        assert!(
+            !detect_hidden_test_failure(cmd, 0, "=== 1 failed in 0.1s ==="),
+            "{cmd}"
         );
     }
 }
