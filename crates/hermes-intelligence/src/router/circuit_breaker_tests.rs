@@ -260,6 +260,8 @@ fn rate_limited_probe_releases_its_slot_and_keeps_retry_after() {
         breaker.record_rate_limit("provider", delay, until),
         escalated
     );
+    breaker.record_success("provider");
+    assert_eq!(breaker.state("provider", until), escalated);
 }
 
 #[test]
@@ -357,10 +359,6 @@ fn eviction_protects_needs_attention_and_half_open_over_open() {
 
     let mut open_vs_half = small_breaker(1, 10, 2, 2);
     open_vs_half.record_failure("probing", t0);
-    assert_eq!(
-        open_vs_half.admit("probing", t1),
-        AdmissionDecision::HalfOpenProbe { probe_index: 0 }
-    );
     open_vs_half.record_rate_limit("open-victim", Duration::from_secs(60), t1);
     open_vs_half.record_rate_limit("third", Duration::from_secs(60), t1);
     assert_eq!(open_vs_half.state("open-victim", t1), CircuitState::Closed);

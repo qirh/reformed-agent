@@ -139,6 +139,8 @@ impl SmartModelRouter {
     /// Checks both provider-level keys (`model.provider`) and model-level keys
     /// (`provider_model_key(&model.provider, &model.name)`) when tracked in
     /// `breaker`, failing over automatically to the next healthy candidate.
+    /// Callers should report the outcome back to `breaker` on the admitted keys
+    /// (or clear them via [`ProviderCircuitBreaker::reset`]).
     pub fn select_healthy_model(
         &self,
         prompt: &str,

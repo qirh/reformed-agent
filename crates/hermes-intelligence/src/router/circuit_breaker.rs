@@ -169,10 +169,15 @@ impl ProviderCircuitBreaker {
     }
 
     /// Record a successful call for `key`, resetting its circuit to `Closed`.
+    ///
+    /// Keys escalated to `NeedsAttention` stay latched until [`Self::reset`].
     pub fn record_success(&mut self, key: &str) {
         let normalized = normalize_key(key);
         let touch = self.bump_seq();
         if let Some(entry) = self.entries.get_mut(&normalized) {
+            if matches!(entry.state, CircuitState::NeedsAttention { .. }) {
+                return;
+            }
             entry.state = CircuitState::Closed;
             entry.consecutive_failures = 0;
             entry.failed_probes = 0;
@@ -190,7 +195,7 @@ impl ProviderCircuitBreaker {
     pub fn record_failure(&mut self, key: &str, now: Instant) -> CircuitState {
         let normalized = normalize_key(key);
         let config = self.config;
-        let entry = self.get_or_insert_entry(normalized);
+        let entry = self.get_or_insert_entry(normalized, now);
         record_failure_entry(entry, config, now)
     }
 
@@ -206,7 +211,7 @@ impl ProviderCircuitBreaker {
     ) -> CircuitState {
         let normalized = normalize_key(key);
         let requested_until = clamped_until(now, retry_after);
-        let entry = self.get_or_insert_entry(normalized);
+        let entry = self.get_or_insert_entry(normalized, now);
         let until = match entry.state {
             CircuitState::Open { until: existing } => existing.max(requested_until),
             CircuitState::NeedsAttention { .. } => return entry.state,
@@ -259,10 +264,10 @@ impl ProviderCircuitBreaker {
         }
     }
 
-    fn get_or_insert_entry(&mut self, normalized: String) -> &mut BreakerEntry {
+    fn get_or_insert_entry(&mut self, normalized: String, now: Instant) -> &mut BreakerEntry {
         let touch = self.bump_seq();
         if !self.entries.contains_key(&normalized) {
-            self.evict_if_full();
+            self.evict_if_full(now);
         }
         let entry = self.entries.entry(normalized).or_insert(BreakerEntry {
             state: CircuitState::Closed,
@@ -275,16 +280,18 @@ impl ProviderCircuitBreaker {
         entry
     }
 
-    fn evict_if_full(&mut self) {
+    fn evict_if_full(&mut self, now: Instant) {
         if self.entries.len() < self.config.max_tracked_keys {
             return;
         }
         let victim = self
             .entries
             .iter()
-            .min_by_key(|(_, entry)| (eviction_tier(entry.state), entry.last_touch))
+            .min_by_key(|(_, entry)| (eviction_tier(effective_state(entry, now)), entry.last_touch))
             .map(|(k, _)| k.clone());
-        let _ = victim.and_then(|key| self.entries.remove(&key));
+        if let Some(key) = victim {
+            self.entries.remove(&key);
+        }
     }
 
     fn bump_seq(&mut self) -> u64 {
