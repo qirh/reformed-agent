@@ -65,22 +65,20 @@ pub(super) fn run(
     if stopping(inbox) {
         return Ok(Reply::Stop);
     }
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(async {
-            let (reader, writer) = pipe().await?;
-            let mut child = command
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .stdout(writer)
-                .spawn()?;
-            drop(command);
-            let result = collect(&mut child, reader, inbox, limit, deadline).await;
-            let _ = child.kill();
-            let _ = child.wait();
-            result
-        })
+        .build()?;
+    let (reader, writer) = runtime.block_on(pipe())?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(writer)
+        .spawn()?;
+    drop(command);
+    let result = runtime.block_on(collect(&mut child, reader, inbox, limit, deadline));
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 async fn collect(
