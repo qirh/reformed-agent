@@ -12,14 +12,17 @@ pub(super) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        if has_reparse_attribute(meta.file_attributes()) {
+            return true;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink()
+}
+
+#[cfg(any(windows, test))]
+fn has_reparse_attribute(attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// Normalizes `path` by canonicalizing its longest existing ancestor and re-appending
@@ -108,9 +111,9 @@ pub(super) fn build_excluded_dirs(
 
 fn is_excluded_dir(candidate: &Path, excluded: &[PathBuf]) -> bool {
     let norm = normalize_path_with_ancestor(candidate);
-    excluded.iter().any(|ex| {
-        candidate == ex || candidate.starts_with(ex) || norm == *ex || norm.starts_with(ex)
-    })
+    excluded
+        .iter()
+        .any(|ex| candidate.starts_with(ex) || norm.starts_with(ex))
 }
 
 fn should_skip_walk_entry(name: &str) -> bool {
@@ -203,4 +206,24 @@ fn visit_walk_file(state: &mut WalkState<'_>, rel_path: &Path) -> Result<(), Che
         });
     }
     Ok(())
+}
+
+#[test]
+fn reparse_detection_ignores_unrelated_windows_attributes() {
+    assert!(!has_reparse_attribute(0x10));
+    assert!(has_reparse_attribute(0x410));
+}
+
+#[test]
+fn exclusions_apply_to_the_normalized_directory_and_descendants() {
+    let temp = tempfile::tempdir().expect("workspace");
+    let root = fs::canonicalize(temp.path()).expect("root");
+    let hidden = root.join("hidden");
+    fs::create_dir(&hidden).expect("excluded dir");
+    let excluded = std::slice::from_ref(&hidden);
+    assert!(is_excluded_dir(&hidden, excluded));
+    assert!(is_excluded_dir(&hidden.join("next"), excluded));
+    fs::create_dir(root.join("other")).expect("sibling");
+    assert!(is_excluded_dir(&root.join("other/../hidden"), excluded));
+    assert!(!is_excluded_dir(&root.join("hidden-copy"), excluded));
 }

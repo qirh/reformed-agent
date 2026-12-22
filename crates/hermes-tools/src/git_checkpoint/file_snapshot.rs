@@ -46,20 +46,29 @@ pub struct FileSnapshotStore {
     retention: FileSnapshotRetention,
 }
 
+struct StoreLock(std::fs::File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // A forked child can retain a duplicate descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 impl FileSnapshotStore {
     // Hold across blob staging, manifest publication and retention, even across sessions.
-    fn lock_store(&self) -> Result<std::fs::File, CheckpointError> {
+    fn lock_store(&self) -> Result<StoreLock, CheckpointError> {
         store_io::ensure_private_dir(&self.snapshot_root)?;
         let path = self.snapshot_root.join(".store.lock");
         let file = match std::fs::File::create_new(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                super::fs_ops::open_regular_nofollow(&path, ".store.lock")?.ok_or(err)?
-            }
-            Err(err) => return Err(err.into()),
+            Err(err) => store_io::on_collision(err, |collision| {
+                super::fs_ops::open_regular_nofollow(&path, ".store.lock")?
+                    .ok_or(CheckpointError::Io(collision))
+            })?,
         };
         file.try_lock().map_err(std::io::Error::from)?;
-        Ok(file)
+        Ok(StoreLock(file))
     }
 
     /// Creates a snapshot store for `workspace_root` persisting blobs and manifests

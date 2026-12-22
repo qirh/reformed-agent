@@ -66,7 +66,12 @@ fn captures_plain_folder_and_diffs_added_modified_and_deleted_files() {
     write_ws(workspace.path(), "notes.txt", "version-1\n");
     write_ws(workspace.path(), "nested/data.txt", "orig-data\n");
 
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis();
     let snap1 = capture_ws(&store, "sess-1", "turn-01");
+    assert!(u128::from(snap1.created_at_ms) >= started);
     assert_eq!(snap1.schema_version, FILE_SNAPSHOT_SCHEMA_VERSION);
     assert_eq!(snap1.ref_name(), "file-snapshot/sess-1/turn-01");
     assert!(snap1.complete && snap1.complete_workspace);
@@ -99,6 +104,27 @@ fn captures_plain_folder_and_diffs_added_modified_and_deleted_files() {
             },
         ]
     );
+}
+
+#[test]
+fn capture_diff_and_restore_accept_exact_file_and_byte_limits() {
+    let (workspace, _snapshots, store) = make_store(CheckpointLimits {
+        max_files: 1,
+        max_file_bytes: 3,
+        max_total_bytes: 3,
+        ..CheckpointLimits::default()
+    });
+    write_ws(workspace.path(), "a", "old");
+    capture_ws(&store, "limits", "before");
+    write_ws(workspace.path(), "a", "new");
+    capture_ws(&store, "limits", "after");
+    let diff = store
+        .diff_snapshots("limits", "before", "after")
+        .expect("diff");
+    assert_eq!(diff.len(), 1);
+    let result = confirm_restore(&store, "limits", "before", None);
+    assert_eq!(read_ws(workspace.path(), "a"), "old");
+    assert!(result.undo_snapshot_id.starts_with("undo-000003-"));
 }
 
 #[test]
@@ -201,6 +227,8 @@ fn store_lock_excludes_other_publishers_and_collectors() {
         CheckpointLimits::default(),
     );
     let lock = store.lock_store().expect("lock");
+    #[cfg(unix)]
+    let _inherited = lock.0.try_clone().expect("inherited descriptor");
     assert!(peer.gc_unreferenced_blobs().is_err());
     assert!(peer.prune_session("peer", &[]).is_err());
     assert!(peer
@@ -265,6 +293,11 @@ fn explicit_path_scope_tracks_absent_files_and_preserves_unrelated_files() {
         Err(CheckpointError::InvalidPath(_))
     ));
     let outcome = confirm_restore(&store, "sess-exp", "t1", None);
+    let undo = store
+        .load_snapshot("sess-exp", &outcome.undo_snapshot_id)
+        .expect("undo");
+    assert!(!undo.complete_workspace);
+    assert!(!undo.entry_map().contains_key("unrelated.txt"));
     assert_eq!(outcome.restored_paths, vec!["tracked.txt".to_owned()]);
     assert_eq!(outcome.deleted_paths, vec!["future.txt".to_owned()]);
     assert_eq!(read_ws(workspace.path(), "tracked.txt"), "v1\n");
@@ -288,7 +321,12 @@ fn subset_restore_paths_and_noop_restore_preserve_untouched_files() {
         .is_empty());
 
     let subset = [PathBuf::from("a.txt")];
-    confirm_restore(&store, "sess-sub", "t1", Some(&subset));
+    let result = confirm_restore(&store, "sess-sub", "t1", Some(&subset));
+    let undo = store
+        .load_snapshot("sess-sub", &result.undo_snapshot_id)
+        .expect("undo");
+    assert!(!undo.complete_workspace);
+    assert_eq!(undo.entries.len(), 1);
     assert_eq!(read_ws(workspace.path(), "a.txt"), "a1\n");
     assert_eq!(read_ws(workspace.path(), "b.txt"), "b2\n");
 

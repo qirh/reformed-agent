@@ -64,6 +64,20 @@ fn deduplicates_identical_blobs_across_turns_and_sessions() {
 }
 
 #[test]
+fn zero_limits_disable_both_retention_budgets() {
+    let (workspace, _snapshots, store) = make_store(CheckpointLimits::default());
+    let store = store.with_retention(FileSnapshotRetention {
+        max_snapshots: 0,
+        max_retained_bytes: 0,
+    });
+    for id in ["one", "two"] {
+        write_ws(workspace.path(), "note", id);
+        capture_ws(&store, "session", id);
+    }
+    assert_eq!(store.list_snapshots("session").expect("retained").len(), 2);
+}
+
+#[test]
 fn prunes_by_max_snapshot_count_and_collects_unreferenced_blobs() {
     let limits = CheckpointLimits {
         max_retained_turns: 2,

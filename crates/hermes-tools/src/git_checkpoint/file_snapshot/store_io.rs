@@ -68,6 +68,18 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<(), CheckpointError> {
     Ok(())
 }
 
+/// Reopen an existing entry only when creation failed because it already exists.
+pub(super) fn on_collision<T>(
+    error: std::io::Error,
+    reopen: impl FnOnce(std::io::Error) -> Result<T, CheckpointError>,
+) -> Result<T, CheckpointError> {
+    if error.kind() == ErrorKind::AlreadyExists {
+        reopen(error)
+    } else {
+        Err(error.into())
+    }
+}
+
 pub(super) fn create_single_private_dir(level: &Path) -> Result<(), CheckpointError> {
     #[cfg(unix)]
     let builder = {
@@ -83,11 +95,10 @@ pub(super) fn create_single_private_dir(level: &Path) -> Result<(), CheckpointEr
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or(Ok(()), sync_dir_durable),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+        Err(err) => on_collision(err, |_| {
             let meta = fs::symlink_metadata(level)?;
             require_real_dir_meta(level, &meta)
-        }
-        Err(err) => Err(CheckpointError::Io(err)),
+        }),
     }
 }
 

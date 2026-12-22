@@ -300,10 +300,12 @@ fn rejects_manifest_tampering_and_invalid_digests() {
         store.load_snapshot("sess-m", "missing"),
         Err(CheckpointError::ProvenanceMismatch(_))
     ));
-    assert!(matches!(
-        validate_sha256_hex("NOT-HEX"),
-        Err(CheckpointError::ProvenanceMismatch(_))
-    ));
+    for invalid in ["NOT-HEX", "abcd", &"A".repeat(64)] {
+        assert!(matches!(
+            validate_sha256_hex(invalid),
+            Err(CheckpointError::ProvenanceMismatch(_))
+        ));
+    }
 
     let (_, mpath) = manifest_location(snapshots.path(), "sess-m", "t1").expect("mloc");
     assert_manifest_rejected(&mpath, b"{bad", &store);

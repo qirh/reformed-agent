@@ -102,6 +102,13 @@ fn caps_manifest_reads_and_rejects_unsafe_manifest_entry_paths() {
         ));
     }
 
+    // Padding a valid manifest up to the limit is allowed.
+    assert_eq!(MAX_MANIFEST_BYTES, 4_194_304);
+    let mut padded = serde_json::to_vec(&snap).expect("json");
+    padded.resize(MAX_MANIFEST_BYTES as usize, b' ');
+    fs::write(&mpath, padded).expect("manifest at limit");
+    assert_eq!(store.load_snapshot("sess-cap", "t1").expect("at cap"), snap);
+
     // Oversized manifest (> MAX_MANIFEST_BYTES) is rejected on both load and GC.
     let oversize = vec![b' '; (MAX_MANIFEST_BYTES + 1) as usize];
     fs::write(&mpath, &oversize).expect("write oversized manifest");
@@ -113,6 +120,49 @@ fn caps_manifest_reads_and_rejects_unsafe_manifest_entry_paths() {
         store.gc_unreferenced_blobs(),
         Err(CheckpointError::BudgetExceeded { .. })
     ));
+}
+
+#[test]
+fn manifest_paths_reject_unsafe_names_before_workspace_access() {
+    for path in ["", "/child", "dir/", "a\nb", "a\\b"] {
+        assert!(matches!(
+            super::walk::validate_manifest_entry_path(path),
+            Err(CheckpointError::ProvenanceMismatch(message)) if message.starts_with("unsafe path in snapshot manifest:")
+        ));
+    }
+    for path in [".GiT/config", "a:b", "tail.", "tail ", "a//b", "a/./b"] {
+        assert!(matches!(
+            super::walk::validate_manifest_entry_path(path),
+            Err(CheckpointError::ProvenanceMismatch(_))
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_rejects_a_socket_before_opening_it() {
+    let workspace = TempDir::new().expect("workspace");
+    let _socket =
+        std::os::unix::net::UnixListener::bind(workspace.path().join("sock")).expect("socket");
+    let deadline = std::time::Instant::now() + CheckpointLimits::default().command_timeout;
+    assert!(matches!(
+        super::walk::collect_workspace_files(workspace.path(), &[], 1, deadline),
+        Err(CheckpointError::SymlinkOrSpecialFile(path)) if path == "sock"
+    ));
+}
+
+#[test]
+fn creation_errors_other_than_collisions_do_not_reopen_an_entry() {
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let result = super::store_io::on_collision(denied.into(), |_| Ok(()));
+    assert!(matches!(result, Err(CheckpointError::Io(error)) if error.kind() == denied));
+}
+
+#[test]
+fn a_relative_store_stops_at_the_current_directory() {
+    let dir = PathBuf::from(format!(".snapshot-test-{}", uuid::Uuid::new_v4()));
+    super::store_io::ensure_private_dir(&dir).expect("relative store");
+    fs::remove_dir(dir).expect("empty store");
 }
 
 #[test]

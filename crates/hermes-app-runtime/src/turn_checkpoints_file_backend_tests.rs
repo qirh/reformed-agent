@@ -224,6 +224,7 @@ fn non_git_drift_protection_matches_expected_tree_and_preserves_external_edits()
 fn non_git_pending_recovery_handles_clean_diverged_and_warm_partial_states() {
     let (workspace, _journals, mut coord, t1, t2) = setup_two_turns("sess-rec");
     let pending = pending_notes_journal("sess-rec", &t1, &t2);
+    coord.limits.max_files = pending.effective_paths.len();
 
     bind_pending_journal_for_test(&coord, &pending);
     assert_eq!(
@@ -279,6 +280,50 @@ fn non_git_cold_start_pending_recovery_rolls_back_partial_write() {
             restored_paths: vec!["notes.txt".to_owned()],
         })
     );
+    assert_eq!(read_text(workspace.path(), "notes.txt"), "v2\n");
+}
+
+#[test]
+fn invalid_file_operations_leave_the_workspace_and_history_unchanged() {
+    let (workspace, _journals, coord, t1, mut t2) = setup_two_turns("invalid");
+    let outside = [PathBuf::from("../outside")];
+    let guard = super::file_backend::RevertGuard {
+        expected_current_tree_oid: None,
+        confirmation_fingerprint: Some("stale"),
+    };
+    assert!(coord.capture_backend_record("t3", &outside, &[]).is_err());
+    assert!(coord
+        .plan_file_snapshot_revert("t1", Some(&outside))
+        .is_err());
+    assert!(coord
+        .preflight_revert_guard(&t1.record, &guard, Some(&outside))
+        .is_err());
+    assert!(matches!(
+        coord.restore_backend_record(&t1.record, "t2", &guard, false, &[]),
+        Err(hermes_tools::git_checkpoint::CheckpointError::WorkspaceDiverged)
+    ));
+    t2.record.turn_id = "missing".into();
+    assert!(coord.diff_backend_records(&t1.record, &t2.record).is_err());
+    assert_eq!(coord.entries().len(), 2);
+    assert_eq!(read_text(workspace.path(), "notes.txt"), "v2\n");
+}
+
+#[test]
+fn pending_rollback_leaves_files_alone_when_the_store_is_busy() {
+    let (workspace, _journals, coord, t1, t2) = setup_two_turns("busy");
+    let pending = pending_notes_journal("busy", &t1, &t2);
+    write_text(workspace.path(), "notes.txt", "v1\n");
+    let lock = fs::File::open(coord.snapshot_store_dir().join(".store.lock")).expect("lock file");
+    lock.try_lock().expect("hold store lock");
+    assert!(matches!(
+        coord.rollback_pending_backend(&pending, coord.entries()),
+        Err(TurnCheckpointError::Checkpoint(_))
+    ));
+    assert_eq!(read_text(workspace.path(), "notes.txt"), "v1\n");
+    lock.unlock().expect("release store lock");
+    coord
+        .rollback_pending_backend(&pending, coord.entries())
+        .expect("retry");
     assert_eq!(read_text(workspace.path(), "notes.txt"), "v2\n");
 }
 
@@ -383,6 +428,17 @@ fn rejects_file_snapshot_only_ops_on_git_turns_and_mixed_backend_diffs() {
     assert!(matches!(
         coord.diff_backend_records(&coord.entries()[0].record, &fake_file.record),
         Err(TurnCheckpointError::JournalOwnershipMismatch(_))
+    ));
+
+    // Losing Git metadata must not silently switch an existing history to file snapshots.
+    fs::rename(
+        git_repo.path().join(".git"),
+        journals.path().join("moved-git"),
+    )
+    .expect("move Git metadata");
+    assert!(matches!(
+        coord.capture_backend_record("g2", &[], &[]),
+        Err(TurnCheckpointError::Checkpoint(_))
     ));
 }
 

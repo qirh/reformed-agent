@@ -153,12 +153,12 @@ fn sweep_single_blob(path: &Path, live: &BTreeSet<String>) -> Result<Option<u64>
 fn finalize_swept_prefix_dir(
     prefix_path: &Path,
     removed: usize,
-    remaining: usize,
+    has_remaining: bool,
 ) -> Result<(), CheckpointError> {
     if removed > 0 {
         sync_dir_durable(prefix_path)?;
     }
-    if remaining == 0 {
+    if !has_remaining {
         let _ = fs::remove_dir(prefix_path);
     }
     Ok(())
@@ -171,7 +171,7 @@ fn sweep_blob_prefix_dir(
 ) -> Result<(usize, u64), CheckpointError> {
     let mut removed = 0usize;
     let mut bytes = 0u64;
-    let mut remaining = 0usize;
+    let mut has_remaining = false;
     for item in fs::read_dir(prefix_path)? {
         check_deadline(deadline)?;
         match sweep_single_blob(&item?.path(), live)? {
@@ -179,9 +179,20 @@ fn sweep_blob_prefix_dir(
                 removed += 1;
                 bytes = bytes.saturating_add(len);
             }
-            None => remaining += 1,
+            None => has_remaining = true,
         }
     }
-    finalize_swept_prefix_dir(prefix_path, removed, remaining)?;
+    finalize_swept_prefix_dir(prefix_path, removed, has_remaining)?;
     Ok((removed, bytes))
+}
+
+#[test]
+fn missing_prefix_is_a_sync_error_only_after_deletions() {
+    let root = tempfile::tempdir().expect("snapshot root");
+    let missing = root.path().join("ab");
+    finalize_swept_prefix_dir(&missing, 0, false).expect("no deletions to sync");
+    assert!(matches!(
+        finalize_swept_prefix_dir(&missing, 1, false),
+        Err(CheckpointError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound
+    ));
 }

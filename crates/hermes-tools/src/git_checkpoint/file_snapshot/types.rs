@@ -219,6 +219,13 @@ fn diff_status_tag(status: DiffStatus) -> &'static [u8] {
     }
 }
 
+#[test]
+fn restore_status_tags_are_distinct_and_nul_terminated() {
+    assert_eq!(diff_status_tag(DiffStatus::Added), b"added\0");
+    assert_eq!(diff_status_tag(DiffStatus::Modified), b"modified\0");
+    assert_eq!(diff_status_tag(DiffStatus::Deleted), b"deleted\0");
+}
+
 /// Computes the deterministic SHA-256 confirmation fingerprint for a restore plan.
 #[must_use]
 pub(super) fn compute_confirmation_fingerprint(
