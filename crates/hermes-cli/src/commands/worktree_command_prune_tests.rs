@@ -158,9 +158,10 @@ fn prune_helpers_refuse_missing_admin_uncontained_and_dirty_removals() {
     let missing_admin = worktree_command_prune::not_made_here(&[], &root, Some("main"));
     assert_eq!(missing_admin, Some("not made by /worktree new"));
 
-    let dirty = new_tree(&root, "dirty");
     let outside = tmp.path().join("outside");
     std::fs::create_dir(&outside).expect("mkdir outside");
+    assert!(!contained(&root, &outside), "no worktree directory yet");
+    let dirty = new_tree(&root, "dirty");
     let uncontained = worktree_command_prune::remove(&root, &outside, "outside", "main");
     assert_eq!(
         uncontained.expect("uncontained kept"),
