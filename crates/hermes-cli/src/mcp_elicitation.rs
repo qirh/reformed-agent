@@ -12,27 +12,42 @@ use hermes_mcp::{
 };
 use serde_json::{Map, Value};
 
+use crate::cli::QueryOutput;
+use crate::commands::ChatOutput;
 use crate::terminal_input::{say, LineReader, Reading};
 
 /// The callback for a session where a person at this terminal can answer,
 /// else `None`, so that MCP clients do not declare elicitation.
 pub(crate) fn terminal_elicitation_callback(
-    allow_prompt: bool,
+    output: ChatOutput,
     query_mode: bool,
     stdin_is_terminal: bool,
     stderr_is_terminal: bool,
 ) -> Option<ElicitationCallback> {
-    (allow_prompt && query_mode && stdin_is_terminal && stderr_is_terminal)
+    (output.allow_mcp_prompt
+        && output.format == QueryOutput::Text
+        && query_mode
+        && stdin_is_terminal
+        && stderr_is_terminal)
         .then(|| prompt_callback(LineReader::stdin(), terminal_output))
 }
 
 #[test]
 fn only_an_interactive_terminal_gets_a_callback() {
-    assert!(terminal_elicitation_callback(false, true, true, true).is_none());
-    assert!(terminal_elicitation_callback(true, false, true, true).is_none());
-    assert!(terminal_elicitation_callback(true, true, false, true).is_none());
-    assert!(terminal_elicitation_callback(true, true, true, false).is_none());
-    assert!(terminal_elicitation_callback(true, true, true, true).is_some());
+    let output = ChatOutput {
+        format: QueryOutput::Text,
+        allow_mcp_prompt: true,
+    };
+    let plain = QueryOutput::Text.into();
+    assert!(terminal_elicitation_callback(plain, true, true, true).is_none());
+    assert!(terminal_elicitation_callback(output, false, true, true).is_none());
+    assert!(terminal_elicitation_callback(output, true, false, true).is_none());
+    assert!(terminal_elicitation_callback(output, true, true, false).is_none());
+    assert!(terminal_elicitation_callback(output, true, true, true).is_some());
+    for format in [QueryOutput::Json, QueryOutput::Ndjson] {
+        let structured = ChatOutput { format, ..output };
+        assert!(terminal_elicitation_callback(structured, true, true, true).is_none());
+    }
     drop(terminal_output());
 }
 
