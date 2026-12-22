@@ -1,7 +1,7 @@
 //! The release signature (`cosign`), the `SHA256SUMS` list, and running a helper
 //! program under a time limit.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -30,37 +30,67 @@ const PROBE_ENV_ALLOWLIST: [&str; 9] = [
     "LC_ALL",
 ];
 
-/// Additional cloud credential variables removed from `cosign verify-blob` beyond
-/// `hermes_core::subprocess_env` and Sigstore trust-root prefixes.
-const EXTRA_VERIFY_SECRET_KEYS: [&str; 3] = [
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
+/// Additional proxy and TLS variables forwarded to `cosign verify-blob` beyond
+/// [`PROBE_ENV_ALLOWLIST`]. All other variables, including credentials,
+/// Sigstore/TUF trust-root overrides, loader hooks, and non-UTF-8 keys, are
+/// cleared via `env_clear()`.
+const VERIFY_ENV_EXTRA_ALLOWLIST: [&str; 10] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 
+fn key_matches(key: &str, allowed: &str, is_windows: bool) -> bool {
+    key == allowed || (is_windows && key.eq_ignore_ascii_case(allowed))
+}
+
 fn is_probe_env_allowed(key: &str, is_windows: bool) -> bool {
-    let matches_key =
-        |allowed: &str| key == allowed || (is_windows && key.eq_ignore_ascii_case(allowed));
     PROBE_ENV_ALLOWLIST
         .iter()
-        .any(|allowed| matches_key(allowed))
-        || (is_windows && matches_key("PATHEXT"))
+        .any(|allowed| key_matches(key, allowed, is_windows))
+        || (is_windows && key_matches(key, "PATHEXT", true))
+}
+
+fn is_verify_env_allowed(key: &str, is_windows: bool) -> bool {
+    is_probe_env_allowed(key, is_windows)
+        || VERIFY_ENV_EXTRA_ALLOWLIST
+            .iter()
+            .any(|allowed| key_matches(key, allowed, is_windows))
+}
+
+fn filter_env_vars<I, F>(vars: I, allow: F) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+    F: Fn(&str) -> bool,
+{
+    let mut allowed = Vec::new();
+    for (key, value) in vars {
+        if key.to_str().is_some_and(&allow) {
+            allowed.push((key, value));
+        }
+    }
+    allowed
 }
 
 fn minimal_probe_env_from<I>(vars: I, is_windows: bool) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let mut allowed = Vec::new();
-    for (key, value) in vars {
-        if key
-            .to_str()
-            .is_some_and(|name| is_probe_env_allowed(name, is_windows))
-        {
-            allowed.push((key, value));
-        }
-    }
-    allowed
+    filter_env_vars(vars, |name| is_probe_env_allowed(name, is_windows))
+}
+
+fn verify_env_from<I>(vars: I, is_windows: bool) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    filter_env_vars(vars, |name| is_verify_env_allowed(name, is_windows))
 }
 
 /// Clears a probe subprocess environment and restores only minimal system variables.
@@ -133,7 +163,7 @@ where
     match tokio::time::timeout_at(deadline, collect_bounded_output(child, max_bytes)).await {
         Ok(result) => result,
         Err(_) => {
-            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
             Err(expired())
         }
     }
@@ -277,33 +307,14 @@ pub(super) async fn signature(
     )))
 }
 
-/// Variable prefixes through which cosign takes its trust root, flags and transparency log.
-const TRUST_ROOT_PREFIXES: [&str; 3] = ["COSIGN_", "SIGSTORE_", "TUF_"];
-
-fn should_remove_from_verify_env(name: &OsStr) -> bool {
-    let bytes = name.as_encoded_bytes();
-    let strip_secret = name.to_str().is_some_and(|key| {
-        EXTRA_VERIFY_SECRET_KEYS
-            .iter()
-            .any(|secret| key.eq_ignore_ascii_case(secret))
-            || hermes_core::subprocess_env::should_strip_subprocess_env_key(key, false)
-    });
-    strip_secret
-        || TRUST_ROOT_PREFIXES.iter().any(|prefix| {
-            bytes
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-        })
-}
-
-/// Strips trust-root overrides and inherited credentials before `cosign verify-blob`,
-/// while keeping proxy and TLS variables needed for online verification and pointing
-/// `TUF_ROOT` at `cache`, so it starts from its embedded root whatever `$HOME` holds.
+/// Clears inherited environment variables before `cosign verify-blob` and
+/// restores only minimal system, proxy, and TLS variables whilst pinning
+/// `TUF_ROOT` to `cache`, so cosign starts from its embedded root whatever
+/// `$HOME` holds.
 fn confine(command: &mut tokio::process::Command, cache: &Path) {
-    for (name, _) in std::env::vars_os() {
-        if should_remove_from_verify_env(&name) {
-            command.env_remove(name);
-        }
+    command.env_clear();
+    for (key, value) in verify_env_from(std::env::vars_os(), cfg!(windows)) {
+        command.env(key, value);
     }
     command.env("TUF_ROOT", cache);
 }

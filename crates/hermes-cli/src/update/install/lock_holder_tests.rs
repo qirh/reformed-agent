@@ -1,5 +1,4 @@
 use super::*;
-use std::io;
 
 struct FailingReader;
 
@@ -40,7 +39,6 @@ fn create_and_inspect_lock_writes_structured_metadata_and_cleans_up_on_drop() {
     let guard = super::super::lock(dir.path()).expect("initial lock succeeds");
     let lock_path = dir.path().join(UPDATE_LOCK_FILE);
     assert!(lock_path.is_file(), "lock file must be created");
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -51,33 +49,27 @@ fn create_and_inspect_lock_writes_structured_metadata_and_cleans_up_on_drop() {
         assert_eq!(mode & 0o777, 0o600, "lock file must be owner-only 0o600");
     }
 
-    let epoch_seconds = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    };
-    let before = epoch_seconds();
     let now = current_unix_timestamp();
-    assert!((before..=epoch_seconds()).contains(&now));
-    let inspected = inspect_lock_holder(&lock_path, now);
+    assert!(
+        now > 1_700_000_000,
+        "current_unix_timestamp must be realistic"
+    );
     let expected_pid = std::process::id();
     let expected_version = env!("CARGO_PKG_VERSION");
-    assert!(
-        matches!(
-            inspected,
-            LockHolderState::Active(ref holder)
-                if holder.pid == expected_pid
-                    && holder.version == expected_version
-                    && holder.started_at_unix <= now.saturating_add(MAX_FUTURE_SKEW_SECS)
-        ),
-        "expected active lock metadata, got {inspected:?}"
-    );
+    let inspected = inspect_lock_holder(&lock_path, now);
+    assert!(matches!(
+        inspected,
+        LockHolderState::Active(ref holder)
+            if holder.pid == expected_pid
+                && holder.version == expected_version
+                && holder.started_at_unix >= now.saturating_sub(5)
+                && holder.started_at_unix <= now.saturating_add(MAX_FUTURE_SKEW_SECS)
+    ));
 
-    let err = super::super::lock(dir.path())
+    let message = super::super::lock(dir.path())
         .err()
-        .expect("second lock must fail");
-    let message = err.to_string();
+        .expect("second lock must fail")
+        .to_string();
     assert!(
         message.contains("another update is running")
             && message.contains(&expected_pid.to_string())
@@ -86,7 +78,6 @@ fn create_and_inspect_lock_writes_structured_metadata_and_cleans_up_on_drop() {
         "unexpected refusal message: {message}"
     );
     assert!(lock_path.is_file(), "existing lock must remain untouched");
-
     drop(guard);
     assert_eq!(
         inspect_lock_holder(&lock_path, now),
@@ -189,6 +180,8 @@ fn parse_rejects_invalid_timestamps_versions_and_roots_fail_closed() {
         format!(r#"{{"pid":1,"started_at_unix":{now},"version":""}}"#),
         format!(r#"{{"pid":1,"started_at_unix":{now},"version":123}}"#),
         format!(r#"{{"pid":1,"started_at_unix":{now},"version":"1.0\n0"}}"#),
+        format!("{{\"pid\":1,\"started_at_unix\":{now},\"version\":\"1.0\u{009b}0\"}}"),
+        format!("{{\"pid\":1,\"started_at_unix\":{now},\"version\":\"1.0\u{202e}0\"}}"),
         format!(r#"{{"pid":1,"started_at_unix":{now},"version":"{long_version}"}}"#),
         "null".to_string(),
         "[]".to_string(),
@@ -368,6 +361,13 @@ fn unix_symlink_parent_dir_is_refused_fail_closed() {
         parent_err.to_string().contains("symbolic link or junction"),
         "{parent_err}"
     );
+    let trailing_slash = PathBuf::from(format!("{}/", linked_dir.display()));
+    assert!(super::super::lock(&trailing_slash)
+        .err()
+        .expect("trailing-slash symlink parent must refuse")
+        .to_string()
+        .contains("symbolic link or junction"));
+    assert!(validate_lock_parent(&trailing_slash).is_err());
     assert_corrupt(
         inspect_lock_holder(&linked_dir.join(UPDATE_LOCK_FILE), 1_750_000_000),
         "symlink_parent",
@@ -385,9 +385,9 @@ fn unix_symlink_lock_file_is_refused_fail_closed() {
     let lock_link = real_dir.join(UPDATE_LOCK_FILE);
     std::os::unix::fs::symlink(&victim, &lock_link).expect("symlink lock");
     assert!(open_lock_for_read(&lock_link).is_err());
-    let regular = open_lock_for_read(&victim).unwrap();
+    let regular = open_lock_for_read(&victim).expect("open regular lock");
     assert!(rustix::fs::fcntl_getfl(&regular)
-        .unwrap()
+        .expect("fcntl_getfl")
         .contains(rustix::fs::OFlags::NONBLOCK));
 
     let lock_err = super::super::lock(&real_dir)
@@ -437,6 +437,10 @@ fn windows_junction_parent_and_lock_reparse_are_refused_fail_closed() {
     let lock_junction = real_dir.join(UPDATE_LOCK_FILE);
     crate::source_tree::tests::make_junction(&lock_junction, &target_dir);
 
+    assert!(
+        super::super::lock(&real_dir).is_err(),
+        "creating lock over Windows reparse point must refuse"
+    );
     assert_corrupt(
         inspect_lock_holder(&lock_junction, 1_750_000_000),
         "junction_lock",

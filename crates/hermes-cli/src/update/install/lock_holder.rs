@@ -1,12 +1,12 @@
 //! Structured update lock-holder metadata and fail-closed parser for `.hermes-update.lock`.
 
 use std::fs;
-use std::io;
-use std::io::ErrorKind;
-use std::io::Read;
-use std::io::Write;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Lock file name created beside the binary during `update --apply`.
 pub(super) const UPDATE_LOCK_FILE: &str = ".hermes-update.lock";
@@ -91,7 +91,8 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 /// covers symbolic links and junctions only, so a folder carrying another reparse tag
 /// (a cloud-sync placeholder such as OneDrive) is still accepted, as before.
 pub(super) fn validate_lock_parent(dir: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
+    let normalized = dir.components().as_path();
+    let meta = fs::symlink_metadata(normalized)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -107,15 +108,57 @@ pub(super) fn validate_lock_parent(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_lock_for_create(path: &Path) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+#[cfg(unix)]
+fn open_lock_dir_unix(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let normalized = dir.components().as_path();
+    let flags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    rustix::fs::open(normalized, flags, Mode::empty()).map_err(|errno| {
+        if errno == rustix::io::Errno::LOOP {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "update lock directory must not be a symbolic link or junction",
+            )
+        } else {
+            io::Error::from(errno)
+        }
+    })
+}
+
+fn open_lock_for_create(dir: &Path, path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use rustix::fs::{Mode, OFlags};
+        let _ = path;
+        let dir_fd = open_lock_dir_unix(dir)?;
+        let flags = OFlags::WRONLY
+            .union(OFlags::CREATE)
+            .union(OFlags::EXCL)
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::CLOEXEC);
+        let fd = rustix::fs::openat(
+            &dir_fd,
+            UPDATE_LOCK_FILE,
+            flags,
+            Mode::RUSR.union(Mode::WUSR),
+        )?;
+        Ok(fs::File::from(fd))
     }
-    opts.open(path)
+    #[cfg(not(unix))]
+    {
+        validate_lock_parent(dir)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(path)
+    }
 }
 
 fn write_new_lock_payload(path: &Path, writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
@@ -128,9 +171,8 @@ fn write_new_lock_payload(path: &Path, writer: &mut impl Write, payload: &[u8]) 
 
 /// Atomically creates `.hermes-update.lock` inside `dir` and writes `metadata`.
 pub(super) fn create_lock_file(dir: &Path, metadata: &LockHolderMetadata) -> io::Result<PathBuf> {
-    validate_lock_parent(dir)?;
     let path = dir.join(UPDATE_LOCK_FILE);
-    let mut file = open_lock_for_create(&path)?;
+    let mut file = open_lock_for_create(dir, &path)?;
     let payload = serialize_lock_holder(metadata);
     write_new_lock_payload(&path, &mut file, &payload)?;
     let _ = file.sync_all();
@@ -138,22 +180,35 @@ pub(super) fn create_lock_file(dir: &Path, metadata: &LockHolderMetadata) -> io:
 }
 
 fn open_lock_for_read(path: &Path) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
     {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = OFlags::NOFOLLOW.union(OFlags::NONBLOCK);
-        opts.custom_flags(flags.bits() as libc::c_int);
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::NONBLOCK)
+            .union(OFlags::CLOEXEC);
+        let fd = if let (Some(parent), Some(name)) = (
+            path.parent().filter(|p| !p.as_os_str().is_empty()),
+            path.file_name(),
+        ) {
+            let dir_fd = open_lock_dir_unix(parent)?;
+            rustix::fs::openat(&dir_fd, name, flags, Mode::empty())?
+        } else {
+            rustix::fs::open(path, flags, Mode::empty())?
+        };
+        Ok(fs::File::from(fd))
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(path)
     }
-    opts.open(path)
 }
 
 fn lock_io_error(err: io::Error) -> String {
@@ -234,7 +289,7 @@ fn parse_version(map: &serde_json::Map<String, serde_json::Value>) -> Result<Str
         .ok_or_else(|| "lock metadata has invalid version".to_string())?;
     if version.is_empty()
         || version.len() > MAX_VERSION_BYTES
-        || version.bytes().any(|byte| byte.is_ascii_control())
+        || version.chars().any(|ch| !ch.is_ascii_graphic())
     {
         return Err("lock metadata version is empty, oversized, or malformed".to_string());
     }

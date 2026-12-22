@@ -131,7 +131,7 @@ fn minimal_probe_env_allows_only_safe_system_vars() {
 }
 
 #[test]
-fn verify_env_filter_strips_trust_roots_and_credentials_but_keeps_proxy_and_tls() {
+fn verify_env_allowlist_strips_secrets_trust_roots_and_unlisted_vars() {
     for blocked in [
         "COSIGN_TRUSTED_ROOT",
         "cosign_experimental",
@@ -145,26 +145,51 @@ fn verify_env_filter_strips_trust_roots_and_credentials_but_keeps_proxy_and_tls(
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
-        "OP_SESSION_WORK",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "LD_PRELOAD",
+        "HERMES_TEST_UNRELATED",
     ] {
-        assert!(
-            should_remove_from_verify_env(OsStr::new(blocked)),
-            "expected {blocked} to be stripped"
-        );
+        assert!(!is_verify_env_allowed(blocked, false), "strip {blocked}");
+        assert!(!is_verify_env_allowed(blocked, true), "strip {blocked}");
     }
+}
+
+#[test]
+fn verify_env_allowlist_keeps_proxy_tls_and_case_rules() {
     for kept in [
         "HTTPS_PROXY",
+        "https_proxy",
         "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "all_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "PATH",
-        "HERMES_TEST_UNRELATED",
     ] {
-        assert!(
-            !should_remove_from_verify_env(OsStr::new(kept)),
-            "expected {kept} to be preserved"
-        );
+        assert!(is_verify_env_allowed(kept, false), "keep {kept}");
     }
+    assert!(is_verify_env_allowed("ssl_cert_file", true));
+    assert!(!is_verify_env_allowed("ssl_cert_file", false));
+    let filtered = verify_env_from(
+        [
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from("http://p:8080"),
+            ),
+            (OsString::from("HERMES_TEST_UNRELATED"), OsString::from("x")),
+        ],
+        false,
+    );
+    assert_eq!(
+        filtered,
+        vec![(
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("http://p:8080")
+        )]
+    );
 }
 
 #[tokio::test]
@@ -266,18 +291,20 @@ async fn confine_removes_secrets_and_trust_vars_while_setting_tuf_root() {
         "AWS_SECRET_ACCESS_KEY",
         "COSIGN_TRUSTED_ROOT",
         "TUF_ROOT",
+        "HTTPS_PROXY",
         "HERMES_TEST_UNRELATED",
     ]);
     std::env::set_var("OPENAI_API_KEY", "verify-scrub-sentinel-a");
     std::env::set_var("AWS_SECRET_ACCESS_KEY", "verify-scrub-sentinel-b");
     std::env::set_var("COSIGN_TRUSTED_ROOT", "/untrusted/root.json");
     std::env::set_var("TUF_ROOT", "/untrusted/cache");
-    std::env::set_var("HERMES_TEST_UNRELATED", "kept-for-verify");
+    std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:8080");
+    std::env::set_var("HERMES_TEST_UNRELATED", "must-be-stripped");
 
     let (dir, script) = make_script_async(
         "env-dump",
-        "test -z \"${OPENAI_API_KEY+x}\" || exit 1\ntest -z \"${AWS_SECRET_ACCESS_KEY+x}\" || exit 1\ntest -z \"${COSIGN_TRUSTED_ROOT+x}\" || exit 1\necho \"TUF_ROOT=$TUF_ROOT\"\necho \"HERMES_TEST_UNRELATED=$HERMES_TEST_UNRELATED\"",
-        "if defined OPENAI_API_KEY exit /b 1\r\nif defined AWS_SECRET_ACCESS_KEY exit /b 1\r\nif defined COSIGN_TRUSTED_ROOT exit /b 1\r\nsetlocal EnableDelayedExpansion\r\necho TUF_ROOT=!TUF_ROOT!\r\necho HERMES_TEST_UNRELATED=!HERMES_TEST_UNRELATED!",
+        "test -z \"${OPENAI_API_KEY+x}\" || exit 1\ntest -z \"${AWS_SECRET_ACCESS_KEY+x}\" || exit 1\ntest -z \"${COSIGN_TRUSTED_ROOT+x}\" || exit 1\ntest -z \"${HERMES_TEST_UNRELATED+x}\" || exit 1\necho \"TUF_ROOT=$TUF_ROOT\"\necho \"HTTPS_PROXY=$HTTPS_PROXY\"",
+        "if defined OPENAI_API_KEY exit /b 1\r\nif defined AWS_SECRET_ACCESS_KEY exit /b 1\r\nif defined COSIGN_TRUSTED_ROOT exit /b 1\r\nif defined HERMES_TEST_UNRELATED exit /b 1\r\nsetlocal EnableDelayedExpansion\r\necho TUF_ROOT=!TUF_ROOT!\r\necho HTTPS_PROXY=!HTTPS_PROXY!",
     )
     .await;
     let cache_dir = dir.path().join("trust-cache");
@@ -290,11 +317,10 @@ async fn confine_removes_secrets_and_trust_vars_while_setting_tuf_root() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let vars = parse_env_pairs(&stdout);
-    // The script exits on forbidden keys and emits only the two test values.
     assert!(
         vars.iter()
-            .any(|(k, v)| k == "HERMES_TEST_UNRELATED" && v == "kept-for-verify"),
-        "expected unrelated var preserved"
+            .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:8080"),
+        "expected HTTPS_PROXY preserved"
     );
     let expected_cache = cache_dir.to_string_lossy().into_owned();
     assert!(
@@ -393,8 +419,8 @@ async fn overflow_and_timeout_stop_the_child_before_returning() {
         bound_and_keep_child(&slow, Duration::from_millis(60), MAX_PROBE_OUTPUT_BYTES).await;
     let err = result.expect_err("slow probe must time out");
     assert!(err.contains("did not finish"), "{err}");
-    tokio::time::timeout(Duration::from_secs(10), child.wait())
-        .await
-        .expect("timed-out probe must exit promptly once killed")
-        .expect("wait on killed probe");
+    assert!(
+        child.try_wait().expect("try_wait").is_some(),
+        "timed-out probe must be killed and reaped before the error returns"
+    );
 }
