@@ -452,8 +452,13 @@ fn handles_wrapper_value_flags_redirs_and_shell_keywords() {
     let js_fail = "Tests:       1 failed, 5 passed, 6 total\n";
     for (cmd, out) in [
         ("npm exec --package foo -- vitest run", js_fail),
+        ("npm exec -w frontend vitest", js_fail),
+        ("pnpm dlx -p foo jest", js_fail),
+        ("exec -c pytest | tee log", pytest_fail),
+        ("exec -a custom cargo test | tee log", cargo_fail),
         ("uv run --group dev pytest", pytest_fail),
         ("&>> out.log cargo test", cargo_fail),
+        ("<<- EOF cargo test", cargo_fail),
         ("<< EOF cargo test", cargo_fail),
         ("<<< input cargo test", cargo_fail),
         ("if cargo test; then echo ok; fi", cargo_fail),

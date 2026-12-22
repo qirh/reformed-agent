@@ -38,7 +38,11 @@ const WRAPPER_VALUE_OPTS: &[(&str, &[&str])] = &[
     ("npx", &["-p", "--package"]),
     ("pnpx", &["-p", "--package"]),
     ("bunx", &["-p", "--package"]),
-    ("exec", &["-p", "--package", "-c", "--call"]),
+    ("exec", &["-a"]),
+    (
+        "js_exec",
+        &["-p", "--package", "-c", "--call", "-w", "--workspace"],
+    ),
     ("dlx", &["-p", "--package"]),
     (
         "run",
@@ -209,6 +213,7 @@ fn redir_skip_count(word: &str) -> usize {
     let Some(rest) = stripped
         .strip_prefix("&>>")
         .or_else(|| stripped.strip_prefix("<<<"))
+        .or_else(|| stripped.strip_prefix("<<-"))
         .or_else(|| stripped.strip_prefix(">>"))
         .or_else(|| stripped.strip_prefix("<<"))
         .or_else(|| stripped.strip_prefix("&>"))
@@ -369,7 +374,8 @@ fn classify_js_pkg_runner(exe: &str, args: &[String]) -> u8 {
         "run" => rest
             .first()
             .is_some_and(|s| s == "test" || s.starts_with("test:") || s.starts_with("test-")),
-        "exec" | "dlx" => classify_js_target(skip_flags(command.as_str(), rest)),
+        "exec" => classify_js_target(skip_flags("js_exec", rest)),
+        "dlx" => classify_js_target(skip_flags("dlx", rest)),
         _ => false,
     };
     u8::from(is_js) * RUNNER_JS
