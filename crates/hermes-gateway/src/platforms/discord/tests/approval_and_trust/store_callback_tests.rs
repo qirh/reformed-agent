@@ -444,6 +444,15 @@ fn prompt_store_checks_blank_ids_and_binding_before_expiry() {
         verify(&mut store, now, &ev_p3, &policy),
         Err(DiscordApprovalCallbackRejection::MessageMismatch)
     );
+    let mut blank_guild = prompt("p4", "t-4", "m-4", &[DiscordApprovalAction::Deny], ttl);
+    blank_guild.guild_id = Some("  ".into());
+    store.record(blank_guild, now);
+    let mut dm_ev = click("i6", "t-4", "m-4", "op-1", "approval:p4:deny");
+    dm_ev.guild_id = None;
+    assert_eq!(
+        verify(&mut store, now, &dm_ev, &policy),
+        Err(DiscordApprovalCallbackRejection::ChannelMismatch)
+    );
     assert!(DiscordAdapter::parse_interaction_create(&json!({
         "id": "i5", "application_id": "a1", "type": 300, "token": "t1"
     }))

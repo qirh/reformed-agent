@@ -379,7 +379,7 @@ impl HistoryCollector<'_> {
                 ) {
                     continue;
                 }
-                if message.author_is_self {
+                if message.author_is_self && message.author_is_bot {
                     break;
                 }
             } else if !id.is_empty() && self.seen_ids.contains(id) {
@@ -449,7 +449,8 @@ pub(super) fn parse_message_author_identity(
         .and_then(|a| a.get("bot"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let is_webhook = non_empty_str(webhook_id).is_some();
+    let is_webhook =
+        webhook_id.is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
     let is_bot = raw_is_bot || is_webhook;
     let is_self = is_bot && !is_webhook && author_matches_self(author_id.as_deref(), self_bot_id);
     (author_id, author_name, is_bot, is_self)
@@ -527,15 +528,6 @@ fn sanitize_author_label(raw_name: Option<&str>, is_bot: bool, is_unverified: bo
 }
 
 fn format_unverified_body(content: &str, has_attachments: bool) -> Option<String> {
-    let formatted = format_unverified_multiline(content);
-    if formatted.trim().is_empty() {
-        has_attachments.then(|| "(attachment)".to_string())
-    } else {
-        Some(formatted)
-    }
-}
-
-fn format_unverified_multiline(content: &str) -> String {
     let normalized = content
         .replace("\r\n", "\n")
         .replace(['\r', '\u{0085}', '\u{2028}', '\u{2029}'], "\n");
@@ -543,5 +535,13 @@ fn format_unverified_multiline(content: &str) -> String {
         .chars()
         .filter(|&ch| !is_unsafe_command_char(ch))
         .collect();
-    sanitized.replace('\n', "\n  | ")
+    if sanitized.trim().is_empty() {
+        return has_attachments.then(|| "(attachment)".to_string());
+    }
+    let expanded = sanitized.replace('\n', "\n  | ");
+    if expanded.len() > MAX_CONTEXT_MESSAGE_BYTES {
+        let cut = expanded.floor_char_boundary(MAX_CONTEXT_MESSAGE_BYTES);
+        return Some(format!("{}...", &expanded[..cut]));
+    }
+    Some(expanded)
 }

@@ -313,17 +313,8 @@ async fn approval_rest_validation_errors_fail_closed() {
     }
     let adapter = loopback_adapter(&server, Some("app-1"));
     let req = approval_request("r1", "s1", "echo hi", "desc", false);
-    for ch in [
-        "  ",
-        "../bad",
-        "ch/1",
-        "ch?x=1",
-        "empty-id",
-        "wrong-ch",
-        "no-ch",
-        "no-author",
-        "fail-api",
-    ] {
+    let bad_channels = "  |../bad|ch/1|ch?x=1|empty-id|wrong-ch|no-ch|no-author|fail-api";
+    for ch in bad_channels.split('|') {
         assert!(adapter
             .send_approval_request(ch, &req, None, DiscordApprovalCardOptions::default())
             .await

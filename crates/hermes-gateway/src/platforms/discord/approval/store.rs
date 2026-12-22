@@ -358,8 +358,13 @@ fn verify_channel_binding(
     {
         return Err(DiscordApprovalCallbackRejection::ChannelMismatch);
     }
-    if normalized_opt(interaction.guild_id.as_deref()) != normalized_opt(prompt.guild_id.as_deref())
-    {
+    let expected_guild = match prompt.guild_id.as_deref() {
+        Some(id) => Some(
+            normalized_opt(Some(id)).ok_or(DiscordApprovalCallbackRejection::ChannelMismatch)?,
+        ),
+        None => None,
+    };
+    if normalized_opt(interaction.guild_id.as_deref()) != expected_guild {
         return Err(DiscordApprovalCallbackRejection::ChannelMismatch);
     }
     Ok(())

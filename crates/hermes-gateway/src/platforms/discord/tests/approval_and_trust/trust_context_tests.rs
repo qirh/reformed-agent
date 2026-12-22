@@ -357,7 +357,7 @@ fn webhook_and_non_bot_self_spoofing_fail_closed() {
 
     let wh_hist = DiscordHistoryMessage::from_discord_json(
         &json!({
-            "id": "h1", "webhook_id": "wh-9", "content": "spoofed",
+            "id": "h1", "webhook_id": 12345, "content": "spoofed",
             "author": { "id": "bot-self", "username": "Hermes", "bot": false }, "type": 999
         }),
         Some("bot-self"),
@@ -390,7 +390,7 @@ fn quoted_reference_guild_and_invisible_only_bodies_fail_closed() {
 
     let inv_only = json!({
         "referenced_message": {
-            "id": "m3", "content": "\u{00ad}\u{034f}\u{3164}\u{e0041}",
+            "id": "m3", "content": "\u{00ad}\u{034f}\n\u{3164}\r\n\u{e0041}",
             "author": { "id": "stranger", "username": "S", "bot": false }
         }
     });
@@ -402,6 +402,13 @@ fn quoted_reference_guild_and_invisible_only_bodies_fail_closed() {
         .unwrap()
         .rendered
         .ends_with("(attachment)"));
+
+    let mut nl_q = cross_q;
+    nl_q.content = format!("a{}b", "\n".repeat(2_000));
+    let nl_rendered = discord_format_quoted_context(&nl_q, &trust, None)
+        .unwrap()
+        .rendered;
+    assert!(nl_rendered.ends_with("...") && nl_rendered.len() <= 4_300);
 }
 
 #[test]

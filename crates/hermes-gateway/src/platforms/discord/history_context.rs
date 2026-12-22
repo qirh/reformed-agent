@@ -243,12 +243,9 @@ impl DiscordHistoryMessage {
         let author_role_ids = trust_context::extract_role_ids(data.get("member"));
         let author_role_guild_id = (!author_role_ids.is_empty())
             .then(|| {
-                trust_context::non_empty_str(data.get("guild_id")).or_else(|| {
-                    guild_id
-                        .map(str::trim)
-                        .filter(|g| !g.is_empty())
-                        .map(str::to_string)
-                })
+                let fallback = guild_id.map(str::trim).filter(|g| !g.is_empty());
+                trust_context::non_empty_str(data.get("guild_id"))
+                    .or_else(|| fallback.map(str::to_string))
             })
             .flatten();
         let message_type = data
@@ -256,11 +253,7 @@ impl DiscordHistoryMessage {
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(0);
-        let content = data
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let content = data.get("content").and_then(serde_json::Value::as_str);
         let has_attachments = data
             .get("attachments")
             .and_then(serde_json::Value::as_array)
@@ -275,7 +268,7 @@ impl DiscordHistoryMessage {
             author_is_bot,
             author_is_self,
             message_type,
-            content,
+            content: content.unwrap_or("").to_string(),
             has_attachments,
         })
     }
