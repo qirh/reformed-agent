@@ -5,20 +5,28 @@
 /// every platform runs the runtime on a thread with the Linux and macOS size.
 const MAIN_RUNTIME_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Fast-path version output for bare `--version` / `-V` invocations so they
-/// return immediately without spawning the 8 MiB runtime thread, building the
+/// Fast-path version output for bare `--version`, `-V` and `version` invocations so
+/// they return immediately without spawning the 8 MiB runtime thread, building the
 /// Clap command tree, or starting the multi-threaded Tokio runtime.
 fn fast_version_output(args: &[std::ffi::OsString]) -> Option<String> {
-    if args.len() == 2 && matches!(args[1].to_str(), Some("--version" | "-V")) {
-        return Some(format!("Reformed Agent {}\n", env!("CARGO_PKG_VERSION")));
+    if args.len() != 2 {
+        return None;
     }
-    None
+    match args[1].to_str() {
+        Some("--version" | "-V") => Some(format!("Reformed Agent {}\n", env!("CARGO_PKG_VERSION"))),
+        Some("version") => Some(format!("{}\n", hermes_core::version::version_label())),
+        _ => None,
+    }
 }
 
 fn main() -> ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(version) = fast_version_output(&raw_args) {
         print!("{version}");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(help) = fast_help::output(&raw_args) {
+        let _ = std::io::stdout().write_all(help.as_bytes());
         return ExitCode::SUCCESS;
     }
     // Capture the launcher's token before any command can load a profile.
@@ -171,14 +179,13 @@ async fn run_prepared_cli(
     let global_model_override = cli.model.clone();
     let global_provider_override = cli.provider.clone();
     let global_allow_tools_override = cli.allow_tools;
+    let mut preloaded_gateway_config = None;
     if !runs_before_oneshot {
         let run_limits = cli.run_limits;
         run_limits.install();
-        let oneshot_auth_model_hint = global_model_override.clone().or_else(|| {
-            load_config(cli.config_dir.as_deref())
-                .ok()
-                .and_then(|config| config.model)
-        });
+        // Load `.env` before tracing and vault hydration so telemetry and proxy
+        // settings in `.env` take effect before either initializes.
+        hermes_config::loader::load_dotenv();
 
         // Initialize tracing
         init_tracing(
@@ -191,8 +198,16 @@ async fn run_prepared_cli(
         if let Err(err) = hydrate_provider_env_from_vault_for_cli(&cli).await {
             tracing::warn!("Secret-vault hydration skipped: {}", err);
         }
-        if let Ok(cfg) = load_config(cli.config_dir.as_deref()) {
-            let applied = hydrate_env_from_config(&cfg);
+        let loaded_config = load_config(cli.config_dir.as_deref()).ok();
+        let oneshot_auth_model_hint = if cli.oneshot.is_some() {
+            global_model_override
+                .clone()
+                .or_else(|| loaded_config.as_ref().and_then(|cfg| cfg.model.clone()))
+        } else {
+            None
+        };
+        if let Some(cfg) = loaded_config.as_ref() {
+            let applied = hydrate_env_from_config(cfg);
             tracing::debug!(
                 applied_env_vars = applied,
                 "Hydrated environment from config.yaml"
@@ -205,8 +220,13 @@ async fn run_prepared_cli(
                 "Hydrated environment from route-autotune overrides"
             );
         }
+        let had_nous_api_key = std::env::var_os("NOUS_API_KEY").is_some();
         if let Err(err) = scrub_unusable_nous_api_key_for_oauth_state() {
             tracing::warn!("Nous API-key scrub skipped: {}", err);
+        }
+        let nous_key_scrubbed = had_nous_api_key && std::env::var_os("NOUS_API_KEY").is_none();
+        if route_autotune_applied.is_empty() && !nous_key_scrubbed {
+            preloaded_gateway_config = loaded_config;
         }
 
         tracing::debug!("Hermes Agent starting");
@@ -453,32 +473,30 @@ async fn run_prepared_cli(
         }
         CliCommand::Gateway(GatewayArgs {
             action,
-            platform,
-            system,
+            platform: _,
+            system: _,
             all,
             force,
-            run_as_user,
-            replace,
+            run_as_user: _,
+            replace: _,
             dry_run,
             multiplex: _,
             yes,
-            deep,
+            deep: _,
             json: _,
             timeout: _,
             quiet: _,
         }) => {
-            run_gateway(
+            run_gateway_with_config(
                 cli,
                 action,
-                platform,
-                system,
-                all,
-                force,
-                run_as_user,
-                replace,
-                dry_run,
-                yes,
-                deep,
+                GatewayRunFlags {
+                    all,
+                    force,
+                    dry_run,
+                    yes,
+                },
+                preloaded_gateway_config,
             )
             .await
         }
@@ -1180,6 +1198,53 @@ fn run_import_agent_with(
         println!("{line}");
     }
     i32::from(report.failed)
+}
+
+#[cfg(test)]
+mod fast_version_tests {
+    use super::*;
+
+    #[test]
+    fn fast_version_output_matches_clap_and_version_label() {
+        let clap_ver = Cli::command().render_version();
+        for flag in ["--version", "-V"] {
+            let args = [std::ffi::OsString::from("reformed"), flag.into()];
+            assert_eq!(
+                fast_version_output(&args).as_deref(),
+                Some(clap_ver.as_str()),
+                "fast path for {flag} must match Clap"
+            );
+        }
+        let label = format!("{}\n", hermes_core::version::version_label());
+        let sub = [
+            std::ffi::OsString::from("reformed"),
+            std::ffi::OsString::from("version"),
+        ];
+        assert_eq!(
+            fast_version_output(&sub).as_deref(),
+            Some(label.as_str()),
+            "fast path for bare version must match version_label()"
+        );
+        for non_fast in [
+            vec![std::ffi::OsString::from("reformed")],
+            vec![std::ffi::OsString::from("reformed"), "--help".into()],
+            vec![
+                std::ffi::OsString::from("reformed"),
+                "version".into(),
+                "--help".into(),
+            ],
+            vec![
+                std::ffi::OsString::from("reformed"),
+                "chat".into(),
+                "--version".into(),
+            ],
+        ] {
+            assert!(
+                fast_version_output(&non_fast).is_none(),
+                "non-fast args should fall through to Clap: {non_fast:?}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
