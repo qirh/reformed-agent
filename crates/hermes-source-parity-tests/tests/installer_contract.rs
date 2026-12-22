@@ -1195,6 +1195,41 @@ fn implicit_profile_link_leaves_an_upstream_profile_untouched() {
     assert!(!fixture.invocation_log.exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn powershell_preserves_unreadable_profile_entries_and_reports_other_errors() {
+    // Exercise the same checks before and after installation without changing any ACL.
+    let checks = r#"
+. ./scripts/install.ps1 -HermesHome .
+function Test-Path {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$PathType)
+    if ($LiteralPath -eq 'missing') { return $false }
+    if ($LiteralPath -eq 'broken') { throw [IO.IOException]::new('read failure') }
+    throw [UnauthorizedAccessException]::new('access denied')
+}
+
+foreach ($kind in 'Any', 'Leaf', 'Container') {
+    if (-not (Test-ProfileEntry -Path existing -PathType $kind)) { throw "lost $kind" }
+    if (Test-ProfileEntry -Path missing -PathType $kind) { throw "invented $kind" }
+}
+try {
+    Test-ProfileEntry -Path broken
+    throw 'swallowed I/O error'
+} catch [IO.IOException] {
+    if ($_.Exception.Message -ne 'read failure') { throw }
+    Write-Output 'I/O failure propagated'
+}
+"#;
+    let output = Command::new("pwsh")
+        .current_dir(repo_root())
+        .args(["-NoProfile", "-NonInteractive", "-Command", checks])
+        .output()
+        .expect("run the profile discovery checks in PowerShell");
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(output_text(&output).contains("I/O failure propagated"));
+}
+
 #[test]
 fn powershell_installer_enforces_security_and_coexistence_contracts() {
     let text = fs::read_to_string(repo_root().join("scripts/install.ps1"))
