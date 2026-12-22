@@ -312,7 +312,10 @@ mod tests {
         let _lock = test_env_lock::lock();
         let _visual = EnvVarGuard::remove("VISUAL");
         let _editor = EnvVarGuard::remove("EDITOR");
-        assert_eq!(prompt_editor_command(), "notepad");
+        assert_eq!(
+            prompt_editor_command().unwrap().get_program(),
+            "notepad.exe"
+        );
     }
 
     #[tokio::test]
@@ -920,6 +923,58 @@ note the fixtures"));
         assert_eq!(result, CommandResult::Handled);
         assert!(app.take_pending_agent_seed().is_none());
         assert!(latest_ui_assistant_text(&app).contains("Empty prompt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_editor_walks_path_by_preference_and_preserves_arguments() {
+        if !crate::isolated_test_profile::enter(
+            "commands::tests::prompt_editor_walks_path_by_preference_and_preserves_arguments",
+        ) {
+            return;
+        }
+        let tmp = tempdir().expect("editor sandbox");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("other tools");
+        let path = std::env::join_paths([&first, &second]).expect("PATH");
+        let _path = EnvVarGuard::set("PATH", path);
+        let _visual = EnvVarGuard::set("VISUAL", "  ");
+        let _editor = EnvVarGuard::set("EDITOR", " ");
+        for path in [None, Some("")] {
+            let _empty = match path {
+                Some(value) => EnvVarGuard::set("PATH", value),
+                None => EnvVarGuard::remove("PATH"),
+            };
+            assert_eq!(prompt_editor_command().unwrap().get_program(), "vi");
+        }
+        std::fs::create_dir_all(first.join("editor")).expect("not a program");
+        std::fs::write(first.join("pico"), b"").expect("not executable");
+        let draft = || {
+            compose_prompt_in_editor("")
+                .expect("editor")
+                .expect("draft")
+        };
+        for (dir, name) in [
+            (&first, "emacs"),
+            (&first, "vi"),
+            (&second, "pico"),
+            (&first, "nano"),
+            (&second, "editor"),
+        ] {
+            let file = dir.join(name);
+            write_test_executable(&file);
+            std::fs::write(&file, "#!/bin/sh\nprintf '%s' \"${0##*/}\" > \"$1\"\n").unwrap();
+            assert_eq!(draft(), name);
+        }
+        let named = second.join("editor");
+        std::fs::write(&named, "#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\n").unwrap();
+        let _editor = EnvVarGuard::set("EDITOR", "editor --wait");
+        assert_eq!(draft(), "--wait");
+        let _visual = EnvVarGuard::set("VISUAL", "editor 'visual argument'");
+        assert_eq!(draft(), "visual argument");
+        let _visual = EnvVarGuard::set("VISUAL", "# no command");
+        let err = prompt_editor_command().expect_err("missing command");
+        assert!(err.to_string().contains("No editor command configured"));
     }
 
     #[cfg(unix)]

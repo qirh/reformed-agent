@@ -419,25 +419,41 @@ async fn dispatch_slash_command(
 
 const PROMPT_EDITOR_HEADER: &str = "#! Compose your prompt below. Lines starting with '#!' are ignored.\n#! Save and quit to send; leave empty to cancel.\n\n";
 
-fn prompt_editor_command() -> String {
-    std::env::var("VISUAL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .unwrap_or_else(|| {
-            #[cfg(windows)]
-            {
-                "notepad".to_string()
+fn prompt_editor_command() -> Result<Command, AgentError> {
+    for key in ["VISUAL", "EDITOR"] {
+        if let Ok(value) = std::env::var(key) {
+            if value.trim().is_empty() {
+                continue;
             }
-            #[cfg(not(windows))]
-            {
-                "nano".to_string()
+            let parts = shlex::split(&value).unwrap_or_else(|| vec![value]);
+            let Some((program, args)) = parts.split_first() else {
+                return Err(AgentError::Config("No editor command configured".into()));
+            };
+            let mut command = Command::new(program);
+            command.args(args);
+            return Ok(command);
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("PATH") {
+        use rustix::fs::{access, Access};
+
+        // Rank editors before directories. Keep a discovered path as one argument.
+        for name in ["editor", "nano", "pico", "vi", "emacs"] {
+            for dir in std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()) {
+                let candidate = dir.join(name);
+                if candidate.is_file() && access(&candidate, Access::EXEC_OK).is_ok() {
+                    return Ok(Command::new(candidate));
+                }
             }
-        })
+        }
+    }
+    Ok(Command::new(if cfg!(windows) {
+        "notepad.exe"
+    } else {
+        "vi"
+    }))
 }
 
 fn strip_prompt_editor_header(raw: &str) -> String {
@@ -450,13 +466,7 @@ fn strip_prompt_editor_header(raw: &str) -> String {
 }
 
 fn compose_prompt_in_editor(initial_text: &str) -> Result<Option<String>, AgentError> {
-    let editor = prompt_editor_command();
-    let mut parts = shlex::split(&editor).unwrap_or_else(|| vec![editor.clone()]);
-    if parts.is_empty() {
-        return Err(AgentError::Config(
-            "No editor command configured".to_string(),
-        ));
-    }
+    let mut editor = prompt_editor_command()?;
 
     let path = std::env::temp_dir().join(format!(
         "hermes_prompt_{}_{}.md",
@@ -475,13 +485,9 @@ fn compose_prompt_in_editor(initial_text: &str) -> Result<Option<String>, AgentE
         ))
     })?;
 
-    let program = parts.remove(0);
-    let status = match Command::new(&program)
-        .args(parts)
-        .arg(&path)
-        .suppress_windows_console()
-        .status()
-    {
+    let result = editor.arg(&path).suppress_windows_console().status();
+    let program = editor.get_program().to_string_lossy();
+    let status = match result {
         Ok(status) => status,
         Err(err) => {
             let _ = std::fs::remove_file(&path);
@@ -672,7 +678,13 @@ mod quick_dispatch_extra_cov_tests {
         // Fallback editor when VISUAL and EDITOR are unset.
         std::env::remove_var("VISUAL");
         std::env::remove_var("EDITOR");
-        assert_eq!(prompt_editor_command(), "nano");
+        let orig_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", "");
+        assert_eq!(prompt_editor_command().unwrap().get_program(), "vi");
+        assert!(run_quick_exec("cov", "true", 1).await.is_err());
+        if let Some(p) = orig_path {
+            std::env::set_var("PATH", p);
+        }
 
         // Empty shlex parts when VISUAL is a shell comment.
         std::env::set_var("VISUAL", "#");
@@ -694,14 +706,6 @@ mod quick_dispatch_extra_cov_tests {
         std::env::set_var("TMPDIR", &missing_tmp);
         assert!(compose_prompt_in_editor("seed").is_err());
         std::env::set_var("TMPDIR", dir.path());
-
-        // run_quick_exec spawn failure when PATH is empty.
-        let orig_path = std::env::var_os("PATH");
-        std::env::set_var("PATH", "");
-        assert!(run_quick_exec("cov", "true", 1).await.is_err());
-        if let Some(p) = orig_path {
-            std::env::set_var("PATH", p);
-        }
 
         let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(["hermes"]).unwrap();
         let mut app = App::new(cli).await.unwrap();
