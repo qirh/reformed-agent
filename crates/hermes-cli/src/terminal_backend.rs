@@ -212,6 +212,11 @@ mod tests {
             ("MODAL_API_URL", Some("http://untrusted.example.invalid")),
             ("MODAL_API_TOKEN", Some("fixture-modal-token")),
         ]);
+        drop(EnvGuard::set(&[("MODAL_API_TOKEN", Some("override"))]));
+        assert_eq!(
+            std::env::var("MODAL_API_TOKEN").as_deref(),
+            Ok("fixture-modal-token")
+        );
 
         let mut daytona_cfg = GatewayConfig::default();
         daytona_cfg.terminal.backend = TerminalBackendType::Daytona;
