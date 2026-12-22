@@ -457,6 +457,52 @@ fn register_with_schema(
 }
 
 #[tokio::test]
+async fn small_search_budget_keeps_the_complete_name_for_inspection() {
+    let registry = text_registry(ToolRegistry::with_max_result_size(100), "unused");
+    let found = gateway(&registry, json!({"action": "search"})).await;
+    assert!(found.to_string().len() <= 100);
+    assert_eq!(found["detail"], "index");
+    assert_eq!(found["total"], 1);
+    let card = &found["tools"][0];
+    assert_eq!(card["truncated"], true);
+    assert_eq!(card["name"], "mcp_docs_page");
+    let inspected = gateway(
+        &registry,
+        json!({"action": "inspect", "tool": card["name"]}),
+    )
+    .await;
+    assert_eq!(inspected["tools"][0]["description"], "A page");
+}
+
+#[test]
+fn exact_tool_beats_a_longer_name_at_the_index_byte_boundary() {
+    let tool = tool_schema("mcp_docs_账", "Read", JsonSchema::new("object"));
+    let other = tool_schema("mcp_a_mcp_docs_账", "Read", JsonSchema::new("object"));
+    let expected = json!({
+        "detail": "index", "total": 2,
+        "tools": [{"name": tool.name, "truncated": true}]
+    });
+    let budget = expected.to_string().len();
+    let find = |size| {
+        search(
+            vec![&other, &tool],
+            &tool.name,
+            1,
+            SearchDetail::Index,
+            size,
+        )
+    };
+    let raw = find(budget).unwrap();
+    assert_eq!(raw.len(), budget);
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), expected);
+    assert!(matches!(
+        find(budget - 1),
+        Err(ToolError::ExecutionFailed(_))
+    ));
+    assert!(search(Vec::new(), "", 1, SearchDetail::Index, 0).is_err());
+}
+
+#[tokio::test]
 async fn auto_search_compares_the_serialized_utf8_bytes_with_the_result_budget() {
     let registry = ToolRegistry::with_max_result_size(1_200);
     let description = "账".repeat(700);

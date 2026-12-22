@@ -193,9 +193,7 @@ impl ToolHandler for McpGateway {
             }
             Some("inspect") => {
                 let requested = parse_inspect_names(&params)?;
-                registry.with_scoped_definitions(&scope, |schemas, _| {
-                    encode_response(&inspect(schemas, &requested))
-                })
+                registry.with_scoped_definitions(&scope, |schemas, _| inspect(schemas, &requested))
             }
             Some("call") => execute_call(&registry, &scope, &params).await,
             _ => Err(ToolError::InvalidParams(
@@ -318,11 +316,16 @@ pub fn query_tokens(query: &str, registered: impl Fn(&str) -> bool) -> Vec<Strin
     tokens
 }
 
-fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
+/// Rank a scoped definition the same way for direct selection and gateway search.
+pub fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
     if tokens.is_empty() {
         return 0;
     }
     let name = schema.name.to_lowercase();
+    // A complete identifier outranks any partial name and parameter match (4 + 2).
+    if tokens == [name.as_str()] {
+        return 7;
+    }
     let description = schema.description.to_lowercase();
     let params: Vec<_> = schema
         .parameters
@@ -411,14 +414,6 @@ fn encode_response(value: &impl serde::Serialize) -> Result<String, ToolError> {
         .map_err(|err| ToolError::ExecutionFailed(format!("encoding MCP response: {err}")))
 }
 
-fn lossless_entry(schema: &ToolSchema) -> Value {
-    json!({
-        "name": schema.name,
-        "description": schema.description,
-        "parameters": schema.parameters,
-    })
-}
-
 /// The tools in `scope` matching most of `query`'s tokens, then by name.
 fn search(
     schemas: Vec<&ToolSchema>,
@@ -460,10 +455,15 @@ fn search(
     }
     let mut index = format!(r#"{{"detail":"index","total":{total},"tools":["#);
     for (i, (_, schema)) in hits.into_iter().enumerate() {
-        let card = index_card(schema).to_string();
         // Count separators and the closing brackets. Never split a JSON card.
-        if index.len() + usize::from(i > 0) + card.len() + 2 > max_bytes {
-            break;
+        let available = max_bytes.saturating_sub(index.len() + usize::from(i > 0) + 2);
+        let mut card = index_card(schema).to_string();
+        if card.len() > available {
+            if i > 0 {
+                break;
+            }
+            // Preserve the first identifier so the caller can inspect the match.
+            card = json!({"name": schema.name, "truncated": true}).to_string();
         }
         if i > 0 {
             index.push(',');
@@ -471,22 +471,34 @@ fn search(
         index.push_str(&card);
     }
     index.push_str("]}");
+    if index.len() > max_bytes {
+        return Err(ToolError::ExecutionFailed(
+            "MCP index exceeds the result limit. Search with detail 'full'.".into(),
+        ));
+    }
     Ok(index)
 }
 
 /// Fetch exact, untruncated descriptions and input schemas for specific in-scope tools.
-fn inspect(schemas: Vec<&ToolSchema>, requested: &[String]) -> Value {
+fn inspect(schemas: Vec<&ToolSchema>, requested: &[String]) -> Result<String, ToolError> {
+    #[derive(serde::Serialize)]
+    struct Inspection<'a> {
+        tools: Vec<&'a ToolSchema>,
+        missing: Vec<&'a str>,
+    }
     let by_name: HashMap<_, _> = schemas.into_iter().map(|s| (&s.name, s)).collect();
-    let mut tools = Vec::new();
-    let mut missing = Vec::new();
+    let mut result = Inspection {
+        tools: Vec::new(),
+        missing: Vec::new(),
+    };
     for name in requested {
         if let Some(schema) = by_name.get(name) {
-            tools.push(lossless_entry(schema));
+            result.tools.push(schema);
         } else {
-            missing.push(name.clone());
+            result.missing.push(name);
         }
     }
-    json!({ "tools": tools, "missing": missing })
+    encode_response(&result)
 }
 
 #[cfg(test)]

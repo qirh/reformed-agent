@@ -12,7 +12,8 @@ use std::sync::Arc;
 use hermes_config::GatewayConfig;
 use hermes_core::ToolSchema;
 use hermes_tools::mcp_gateway::{
-    is_mcp_gateway_registered, is_mcp_server_tool, query_tokens, serialized_json_bytes,
+    is_mcp_gateway_registered, is_mcp_server_tool, query_tokens, search_score,
+    serialized_json_bytes,
 };
 use hermes_tools::ToolRegistry;
 
@@ -126,12 +127,11 @@ fn pick_lossless_mcp_tools(
             .chain(&unpinned)
             .any(|s| s.name.eq_ignore_ascii_case(name))
     });
-    let normalized_query = request.query.trim().to_lowercase();
     let list_all = !request.query.chars().any(char::is_alphanumeric);
     let mut ranked: Vec<(usize, ToolSchema)> = unpinned
         .into_iter()
         .filter_map(|schema| {
-            let score = score_candidate(&schema, &normalized_query, &tokens);
+            let score = search_score(&schema, &tokens);
             (list_all || score > 0).then_some((score, schema))
         })
         .collect();
@@ -139,7 +139,7 @@ fn pick_lossless_mcp_tools(
 
     let pin_satisfies_floor = selected
         .iter()
-        .any(|schema| tokens.is_empty() || score_candidate(schema, &normalized_query, &tokens) > 0);
+        .any(|schema| tokens.is_empty() || search_score(schema, &tokens) > 0);
     let mut mcp_bytes = serialized_json_bytes(&selected);
     let mut added_unpinned = 0usize;
     for (_, schema) in ranked {
@@ -161,34 +161,6 @@ fn pick_lossless_mcp_tools(
         added_unpinned += 1;
     }
     selected
-}
-
-fn score_candidate(schema: &ToolSchema, normalized_query: &str, tokens: &[String]) -> usize {
-    if tokens.is_empty() {
-        return 0;
-    }
-    let name_lower = schema.name.to_lowercase();
-    let desc_lower = schema.description.to_lowercase();
-    let param_names: Vec<String> = schema
-        .parameters
-        .properties
-        .as_ref()
-        .map(|props| props.keys().map(|k| k.to_lowercase()).collect())
-        .unwrap_or_default();
-
-    let mut score = usize::from(name_lower == normalized_query).saturating_mul(100);
-    for token in tokens {
-        if name_lower.contains(token.as_str()) {
-            score += 10;
-        }
-        if param_names.iter().any(|p| p.contains(token.as_str())) {
-            score += 6;
-        }
-        if desc_lower.contains(token.as_str()) {
-            score += 3;
-        }
-    }
-    score
 }
 
 #[cfg(test)]
