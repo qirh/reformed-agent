@@ -163,14 +163,15 @@ fn ignore_append_keeps_the_open_file_and_pending_edits() {
         .append(true)
         .open(&path)
         .expect("open gitignore");
+    editor.try_lock().expect("lock gitignore");
+    assert!(ignore_worktrees(tmp.path()).is_err());
+    editor.unlock().expect("release editor lock");
     ignore_worktrees(tmp.path()).expect("append worktrees");
     editor.write_all(b"later\r\n").expect("append editor line");
     assert_eq!(
         std::fs::read_to_string(&path).expect("read gitignore"),
         "local\r\npending\r\n.worktrees/\r\nlater\r\n"
     );
-    editor.try_lock().expect("lock gitignore");
-    assert!(ignore_worktrees(tmp.path()).is_err());
 }
 
 #[test]
