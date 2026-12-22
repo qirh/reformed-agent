@@ -355,6 +355,10 @@ mod tests {
             TerminalBackendType::Docker,
             #[cfg(feature = "ssh")]
             TerminalBackendType::Ssh,
+            #[cfg(feature = "daytona")]
+            TerminalBackendType::Daytona,
+            #[cfg(feature = "modal")]
+            TerminalBackendType::Modal,
             #[cfg(feature = "singularity")]
             TerminalBackendType::Singularity,
         ]

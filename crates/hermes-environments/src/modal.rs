@@ -63,6 +63,8 @@ impl ModalBackend {
     ///
     /// - `app_name`: If None, falls back to `MODAL_APP_NAME` env var or "hermes-agent".
     /// - `api_token`: If None, falls back to `MODAL_API_TOKEN` env var.
+    /// - API root: Reads `MODAL_API_URL` when set and non-empty (validated per request
+    ///   as HTTPS or loopback HTTP without userinfo), else defaults to `https://api.modal.com`.
     pub fn new(
         app_name: Option<String>,
         api_token: Option<String>,
@@ -70,9 +72,14 @@ impl ModalBackend {
         max_output_size: usize,
     ) -> Self {
         let api_token = api_token.or_else(|| std::env::var("MODAL_API_TOKEN").ok());
+        let api_root = std::env::var("MODAL_API_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| MODAL_API_ROOT.to_string());
 
         Self {
-            api_root: MODAL_API_ROOT.to_string(),
+            api_root,
             app_name,
             api_token,
             gpu: GpuType::None,
