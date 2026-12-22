@@ -97,6 +97,21 @@ async fn timed_out_child_task_is_aborted_before_return() {
 }
 
 #[tokio::test]
+async fn an_interruption_without_a_stop_request_cancels_the_child() {
+    let provider = Script::new(|_| text("unexpected reply"));
+    let fx = fixture(None, "m", provider.clone(), ToolRegistry::new());
+    let req = request("work", false);
+    let live = LiveRun::spawn(&fx.orch, &req, &fx.session);
+    live.interrupt.interrupt(None);
+
+    assert!(matches!(
+        fx.orch.run_child(&req, &live).await,
+        Err(crate::sub_agent_orchestrator::SubAgentError::Cancelled)
+    ));
+    assert_eq!(provider.call_count(), 0);
+}
+
+#[tokio::test]
 async fn cancelled_foreground_delegation_aborts_the_child() {
     let started = Arc::new(Notify::new());
     let (lifetime, mut closed) = mpsc::unbounded_channel::<()>();

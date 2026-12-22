@@ -106,8 +106,6 @@ impl SubAgentOrchestrator {
     fn config_for_continue(&self, id: &str, retained: &Retained) -> Result<AgentConfig, String> {
         let probe = SubAgentRequest {
             model: retained.requested_model.clone(),
-            child_depth: retained.usage.depth,
-            max_depth: retained.budget.max_depth,
             ..SubAgentRequest::default()
         };
         let now = self.build_child_config(&probe, id);
