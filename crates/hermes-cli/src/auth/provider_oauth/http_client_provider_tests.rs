@@ -152,8 +152,11 @@ fn sample_grants() -> (NousDeviceGrant, CodexDeviceGrant) {
     )
 }
 
-fn assert_url_redacted(res: Result<impl std::fmt::Debug, AgentError>, prefix: &str, closed: &str) {
-    let msg = res.expect_err("expected transport error").to_string();
+fn assert_url_redacted<T>(res: Result<T, AgentError>, prefix: &str, closed: &str) {
+    let Err(err) = res else {
+        panic!("expected transport error");
+    };
+    let msg = err.to_string();
     assert!(msg.contains(prefix), "want {prefix:?}: {msg}");
     assert!(
         !msg.contains("topsecret") && !msg.contains(closed),
