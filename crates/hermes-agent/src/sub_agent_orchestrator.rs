@@ -354,25 +354,13 @@ impl SubAgentOrchestrator {
         }
     }
 
-    fn spawn_parent_watcher(&self, child_ctrl: InterruptController) -> tokio::task::JoinHandle<()> {
-        let parent_ctrl = self.cfg.parent_interrupt.clone();
-        let parent_liveness = self.parent_liveness.clone();
-        tokio::spawn(async move {
-            loop {
-                if parent_ctrl.is_interrupted() {
-                    child_ctrl.interrupt(Some("parent cancelled".to_string()));
-                    return;
-                }
-                if parent_liveness
-                    .as_ref()
-                    .is_some_and(|weak| weak.upgrade().is_none())
-                {
-                    child_ctrl.interrupt(Some("parent dropped".to_string()));
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+    async fn wait_for_parent_drop(parent: Option<std::sync::Weak<()>>) {
+        let Some(parent) = parent else {
+            return std::future::pending().await;
+        };
+        while parent.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn run_child(
@@ -380,11 +368,12 @@ impl SubAgentOrchestrator {
         req: &SubAgentRequest,
         live: &live_control::LiveRun,
     ) -> Result<hermes_core::AgentResult, SubAgentError> {
-        let child_interrupt = live.interrupt.clone();
+        let child_interrupt = &live.interrupt;
         let child_config = live.retained.config.clone();
         let child_provider = self.child_llm_provider(&child_config)?;
-        let watcher = self.spawn_parent_watcher(child_interrupt.clone());
-        let child_interrupt_for_spawn = child_interrupt.clone();
+        let parent_ctrl = self.cfg.parent_interrupt.clone();
+        let parent_liveness = self.parent_liveness.clone();
+        let child_ctrl = child_interrupt.clone();
         let tool_registry = self.cfg.tool_registry.clone();
         let child_depth = req.child_depth;
         let inherited_tools = live.retained.inherited_tools.clone();
@@ -403,30 +392,34 @@ impl SubAgentOrchestrator {
                 child_config,
                 tool_registry,
                 child_provider,
-                child_interrupt_for_spawn,
+                child_ctrl.clone(),
             )
             .with_delegate_depth(child_depth);
             child_agent.code_index = code_index;
             // A continued child's earlier runs count against its spend cap.
             child_agent.set_session_spent_usd(spent_usd);
-            child_agent.run(initial, inherited_tools).await
+            // Parent cancellation must break a blocked provider call. A live
+            // stop lets the child return its partial answer.
+            tokio::select! {
+                biased;
+                () = parent_ctrl.interrupted() => child_ctrl.interrupt(Some("parent cancelled".into())),
+                () = Self::wait_for_parent_drop(parent_liveness) => child_ctrl.interrupt(Some("parent dropped".into())),
+                result = child_agent.run(initial, inherited_tools) => return result,
+            }
+            Err(AgentError::Interrupted { message: None })
         });
-        let _cancel_tasks = AbortChildTasks([watcher.abort_handle(), join.abort_handle()]);
+        let _cancel_task = AbortChildTask(join.abort_handle());
 
-        let result = match timeout(self.cfg.timeout, &mut join).await {
+        match timeout(self.cfg.timeout, &mut join).await {
             // Stopped by its parent: its partial answer is its result.
             Ok(Ok(Ok(result))) if live.stop_requested() => Ok(result),
-            Ok(joined) => classify_child_run_outcome(Ok(joined), &child_interrupt),
+            Ok(joined) => classify_child_run_outcome(Ok(joined), child_interrupt),
             Err(elapsed) => {
                 join.abort();
                 let _ = join.await;
-                classify_child_run_outcome(Err(elapsed), &child_interrupt)
+                classify_child_run_outcome(Err(elapsed), child_interrupt)
             }
-        };
-
-        watcher.abort();
-        let _ = watcher.await;
-        result
+        }
     }
 
     fn build_child_config(&self, req: &SubAgentRequest, sub_agent_id: &str) -> AgentConfig {
@@ -626,14 +619,12 @@ impl std::fmt::Display for SubAgentError {
     }
 }
 
-/// Dropping a foreground tool future must cancel its detached tasks too.
-struct AbortChildTasks([AbortHandle; 2]);
+/// Dropping a foreground tool future must cancel its detached child too.
+struct AbortChildTask(AbortHandle);
 
-impl Drop for AbortChildTasks {
+impl Drop for AbortChildTask {
     fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -1202,7 +1193,8 @@ mod tests {
         // well before a 5 s timeout.
         let interrupt = InterruptController::new();
         let entered = Arc::new(tokio::sync::Notify::new());
-        let live = endless_provider(Duration::from_millis(150), None, entered.clone());
+        // A completed provider call must not satisfy the two-second interrupt bound.
+        let live = endless_provider(Duration::from_secs(10), None, entered.clone());
         let trigger = tokio::spawn({
             let interrupt = interrupt.clone();
             async move {
@@ -1382,10 +1374,7 @@ mod tests {
             })
             .await;
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        // Parent interrupt propagates to child; status should be cancelled or
-        // completed depending on scheduling. We accept either (cancelled most
-        // of the time; completed if watcher missed the window). The lineage
-        // file still must be written.
+        assert_eq!(parsed["status"], "cancelled", "{parsed}");
         assert!(parsed["sub_agent_id"].as_str().is_some());
     }
 

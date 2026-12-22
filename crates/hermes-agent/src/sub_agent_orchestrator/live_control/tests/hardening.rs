@@ -208,9 +208,8 @@ async fn dropping_parent_agent_terminates_active_background_child() {
     gate.reached().await;
     assert_eq!(orch.running_children_count(), 1);
     drop(parent);
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    gate.open();
-    let summary = tokio::time::timeout(HANG, done_rx.recv())
+    // Keep the provider blocked. Cancellation must not depend on its reply.
+    let summary = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
         .await
         .expect("child did not finish after parent drop")
         .expect("completion channel closed");
