@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use super::*;
 
 #[test]
@@ -411,7 +413,7 @@ fn repeated_compaction_keeps_one_suite_or_package_badge() {
 fn a_raw_badge_cannot_hide_a_failing_test_summary() {
     let mut raw = String::from("[tests: 2 passed, 0 failed]\n");
     for i in 0..100 {
-        raw.push_str(&format!("case {i:0100}\n"));
+        let _ = writeln!(raw, "case {i:0100}");
     }
     raw.push_str("test result: FAILED. 0 passed; 1 failed\n");
     let shown = normalize_terminal_stream(&raw, 1, false);

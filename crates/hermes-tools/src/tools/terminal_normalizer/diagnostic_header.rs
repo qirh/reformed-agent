@@ -1,6 +1,7 @@
 //! Single-pass compact typed diagnostic summary headers for diff, test, and build outputs.
 
 use std::borrow::Cow;
+use std::fmt::Write;
 
 use super::{count_before_keyword, parse_ascii_u64, parse_unittest_counts, strip_label_prefix};
 use crate::tools::terminal_normalizer::parse::strip_leading_timestamp;
@@ -305,10 +306,10 @@ impl TestTracker {
             let (p, f, s) = self.counts;
             let mut tests = format!("[tests: {p} passed, {f} failed");
             if s > 0 {
-                tests.push_str(&format!(", {s} skipped"));
+                let _ = write!(tests, ", {s} skipped");
             }
             if self.js_suites.2 > 0 && f == 0 {
-                tests.push_str(&format!(", suites failed: {}", self.js_suites.2));
+                let _ = write!(tests, ", suites failed: {}", self.js_suites.2);
             }
             tests
         } else if self.js_suites.0 {
@@ -325,7 +326,7 @@ impl TestTracker {
             return None;
         };
         if self.go_pkgs.1 > 0 {
-            badge.push_str(&format!(", packages failed: {}", self.go_pkgs.1));
+            let _ = write!(badge, ", packages failed: {}", self.go_pkgs.1);
         }
         badge.push(']');
         Some(badge)

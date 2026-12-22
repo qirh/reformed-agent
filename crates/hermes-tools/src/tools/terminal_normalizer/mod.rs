@@ -162,7 +162,7 @@ pub(super) fn warn_if_hidden_failure(
     stream: &str,
     display: &mut String,
 ) {
-    if !display.starts_with(HIDDEN_TEST_FAILURE_BANNER)
+    if display.lines().next() != Some(HIDDEN_TEST_FAILURE_BANNER)
         && detect_hidden_test_failure(command, exit_code, stream)
     {
         display.insert_str(0, &format!("{HIDDEN_TEST_FAILURE_BANNER}\n"));
