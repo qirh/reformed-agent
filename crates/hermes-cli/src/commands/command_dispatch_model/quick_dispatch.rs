@@ -446,9 +446,8 @@ fn prompt_editor_command() -> Result<Command, AgentError> {
                 }
             }
         }
-        let mut fallback = Command::new("vi");
-        fallback.env("PATH", "/usr/bin:/bin");
-        Ok(fallback)
+        // Resolve vi without replacing the PATH its plugins and shell commands inherit.
+        Ok(system_vi(std::path::Path::new("/usr/bin/vi")))
     }
     #[cfg(not(unix))]
     Ok(Command::new(if cfg!(windows) {
@@ -459,14 +458,28 @@ fn prompt_editor_command() -> Result<Command, AgentError> {
 }
 
 #[cfg(unix)]
+fn system_vi(preferred: &std::path::Path) -> Command {
+    if executable_editor(preferred) {
+        Command::new(preferred)
+    } else {
+        Command::new("/bin/vi")
+    }
+}
+
+#[cfg(unix)]
+fn executable_editor(path: &std::path::Path) -> bool {
+    use rustix::fs::{access, Access};
+
+    path.is_file() && access(path, Access::EXEC_OK).is_ok()
+}
+
+#[cfg(unix)]
 fn implicit_prompt_editor(dir: &std::path::Path, name: &str) -> Option<Command> {
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
 
-    use rustix::fs::{access, Access};
-
     let candidate = dir.join(name);
     let binary = candidate.canonicalize().ok()?;
-    if !binary.is_file() || access(&binary, Access::EXEC_OK).is_err() {
+    if !executable_editor(&binary) {
         return None;
     }
     // SAFETY: geteuid takes no arguments and cannot fail.
@@ -694,7 +707,11 @@ mod quick_dispatch_extra_cov_tests {
         std::env::remove_var("EDITOR");
         let orig_path = std::env::var_os("PATH");
         std::env::set_var("PATH", "");
-        assert_eq!(prompt_editor_command().unwrap().get_program(), "vi");
+        let fallback = prompt_editor_command().unwrap();
+        assert!(matches!(
+            fallback.get_program().to_str(),
+            Some("/usr/bin/vi" | "/bin/vi")
+        ));
         assert!(run_quick_exec("cov", "true", 1).await.is_err());
         if let Some(p) = orig_path {
             std::env::set_var("PATH", p);

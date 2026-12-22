@@ -943,12 +943,22 @@ note the fixtures"));
         let _path = EnvVarGuard::set("PATH", path);
         let _visual = EnvVarGuard::set("VISUAL", "  ");
         let _editor = EnvVarGuard::set("EDITOR", " ");
+        let vi = tmp.path().join("vi");
+        std::fs::write(&vi, b"").unwrap();
+        assert_eq!(system_vi(&vi).get_program(), "/bin/vi");
+        write_test_executable(&vi);
+        assert_eq!(system_vi(&vi).get_program(), vi.as_os_str());
         for path in [None, Some("")] {
             let _empty = match path {
                 Some(value) => EnvVarGuard::set("PATH", value),
                 None => EnvVarGuard::remove("PATH"),
             };
-            assert_eq!(prompt_editor_command().unwrap().get_program(), "vi");
+            let fallback = prompt_editor_command().unwrap();
+            assert!(matches!(
+                fallback.get_program().to_str(),
+                Some("/usr/bin/vi" | "/bin/vi")
+            ));
+            assert!(fallback.get_envs().all(|(key, _)| key != "PATH"));
         }
         std::fs::create_dir_all(first.join("editor")).expect("not a program");
         std::fs::write(first.join("pico"), b"").expect("not executable");
@@ -998,10 +1008,11 @@ note the fixtures"));
         {
             let _relative = EnvVarGuard::set("PATH", "bin:.");
             let command = prompt_editor_command().unwrap();
-            assert_eq!(command.get_program(), "vi");
-            assert!(command.get_envs().any(|(key, value)| {
-                key == "PATH" && value == Some(std::ffi::OsStr::new("/usr/bin:/bin"))
-            }));
+            assert!(matches!(
+                command.get_program().to_str(),
+                Some("/usr/bin/vi" | "/bin/vi")
+            ));
+            assert!(command.get_envs().all(|(key, _)| key != "PATH"));
         }
         std::fs::write(&named, "#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\n").unwrap();
         let _editor = EnvVarGuard::set("EDITOR", "editor --wait");

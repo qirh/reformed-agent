@@ -1,14 +1,14 @@
 # Parity Dashboard
 
-_Generated from source artifacts: `2026-12-22T18:51:44.450821+00:00`_
+_Generated from source artifacts: `2026-12-22T20:46:01.196553+00:00`_
 
 ## Snapshot
 
 - Upstream target: `upstream/parity-reference` @ `a6d60eda2aa6d0bf59189a79647ca8e35600a141`
-- Workstream snapshot generated: `2026-12-23T05:44:07+11:00`
+- Workstream snapshot generated: `2026-12-23T05:56:30+11:00`
 - Parity matrix generated: `2026-12-21T07:17:42.708240+00:00`
 - Queue snapshot generated: `2026-12-06T20:53:52.715840+00:00`
-- Proof snapshot generated: `2026-12-22T18:51:44.450821+00:00`
+- Proof snapshot generated: `2026-12-22T20:46:01.196553+00:00`
 
 ## Gate Status
 
