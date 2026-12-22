@@ -82,7 +82,11 @@ impl CdpConnection {
     /// Open a browser-level endpoint and attach to its first page. A
     /// connection that cannot attach is of no use, so any attach failure
     /// counts as [`CdpFailure::Lost`].
-    async fn open_attached(cdp_url: &str) -> Result<Self, CdpFailure> {
+    async fn open_attached(_client: &reqwest::Client, cdp_url: &str) -> Result<Self, CdpFailure> {
+        Self::open_attached_url(cdp_url).await
+    }
+
+    async fn open_attached_url(cdp_url: &str) -> Result<Self, CdpFailure> {
         let ws_url = cdp_discovery::resolve_cdp_ws_url(cdp_url)
             .await
             .map_err(CdpFailure::Lost)?;
@@ -305,7 +309,7 @@ impl CloudCdpConnection {
     async fn connect(&self, cdp_url: &str, timeout: Duration) -> Result<(), CdpFailure> {
         let mut guard = self.connection.lock().await;
         if guard.is_none() {
-            *guard = Some(within(timeout, CdpConnection::open_attached(cdp_url)).await?);
+            *guard = Some(within(timeout, CdpConnection::open_attached_url(cdp_url)).await?);
         }
         Ok(())
     }
@@ -325,7 +329,7 @@ impl CloudCdpConnection {
             // Taken out so that a failure or timeout drops it.
             let mut connection = match guard.take() {
                 Some(connection) => connection,
-                None => CdpConnection::open_attached(cdp_url).await?,
+                None => CdpConnection::open_attached_url(cdp_url).await?,
             };
             let outcome = connection.call(method, params, collect).await;
             if !matches!(outcome, Err(CdpFailure::Lost(_))) {
