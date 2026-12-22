@@ -1224,3 +1224,248 @@ async fn enabled_turns_refuse_to_send_and_keep_record_when_begin_send_fails() {
         );
     }
 }
+
+fn left_for_platform(home: &Path, platform: &str, session: &str, reply: Option<&str>) {
+    crate::reply_recovery::write(
+        &crate::reply_recovery::records_dir(home),
+        &crate::reply_recovery::PendingReply {
+            session_key: session.to_string(),
+            platform: platform.to_string(),
+            chat_id: format!("chat-{session}"),
+            thread_id: None,
+            process: "4242-1".to_string(),
+            reply: reply.map(str::to_string),
+            attempts: 0,
+        },
+    )
+    .expect("write");
+}
+
+fn read_pending_record(path: &Path) -> crate::reply_recovery::PendingReply {
+    let bytes = std::fs::read(path).expect("pending reply record file must be readable");
+    serde_json::from_slice(&bytes).expect("pending reply record must be valid JSON")
+}
+
+#[tokio::test]
+async fn missing_adapter_replies_are_preserved_without_attempt_or_retry_spin() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    left_for_platform(tmp.path(), "unconfigured-a", "unconfigured-a:one", Some("answer a"));
+    left_for_platform(tmp.path(), "unconfigured-b", "unconfigured-b:two", Some("answer b"));
+    let test_sent = Arc::new(Mutex::new(Vec::new()));
+    let gw = recovery_gateway(
+        tmp.path(),
+        Arc::new(TestAdapter {
+            messages: test_sent.clone(),
+        }),
+    )
+    .await;
+
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        gw.recover_pending_replies_with_retries(std::time::Duration::from_secs(30)),
+    )
+    .await
+    .expect("retry loop must exit in one pass when all remaining records lack adapters");
+    assert_eq!(recovered, 0);
+    assert!(test_sent.lock().expect("test_sent lock").is_empty());
+
+    let dir = crate::reply_recovery::records_dir(tmp.path());
+    assert_eq!(crate::reply_recovery::pending_count(&dir), 2);
+    let one = std::collections::HashSet::from(["unconfigured-a".to_string()]);
+    assert_eq!(crate::reply_recovery::actionable_pending_count(&dir, &one), 1);
+    assert_eq!(
+        crate::reply_recovery::actionable_pending_count(&dir, &std::collections::HashSet::new()),
+        0
+    );
+
+    let files = record_files(tmp.path());
+    assert_eq!(files.len(), 2, "both missing-adapter records must stay on disk");
+    for file in &files {
+        assert_eq!(
+            read_pending_record(file).attempts,
+            0,
+            "missing adapter must not consume an attempt"
+        );
+    }
+}
+
+#[tokio::test]
+async fn registering_missing_adapter_later_delivers_preserved_reply_and_stops() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    left_for_platform(tmp.path(), "unconfigured-a", "unconfigured-a:one", Some("answer a"));
+    left_for_platform(tmp.path(), "unconfigured-b", "unconfigured-b:two", Some("answer b"));
+    let gw = recovery_gateway(
+        tmp.path(),
+        Arc::new(TestAdapter {
+            messages: Arc::new(Mutex::new(Vec::new())),
+        }),
+    )
+    .await;
+    assert_eq!(gw.recover_pending_replies().await, 0);
+
+    let later_sent = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(TestAdapter {
+        messages: later_sent.clone(),
+    });
+    gw.register_adapter("unconfigured-a", adapter).await;
+    let delivered = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        gw.recover_pending_replies_with_retries(std::time::Duration::from_secs(30)),
+    )
+    .await
+    .expect("retry loop must exit once only missing-adapter records remain");
+    assert_eq!(delivered, 1);
+    let expected = format!(
+        "{}\n\nanswer a",
+        crate::reply_recovery::RECOVERED_REPLY_HEADING
+    );
+    assert_eq!(
+        later_sent.lock().expect("later_sent lock").as_slice(),
+        &[("chat-unconfigured-a:one".to_string(), expected)]
+    );
+
+    let remaining = record_files(tmp.path());
+    assert_eq!(remaining.len(), 1);
+    let kept = read_pending_record(&remaining[0]);
+    assert_eq!(kept.platform, "unconfigured-b");
+    assert_eq!(kept.reply.as_deref(), Some("answer b"));
+    assert_eq!(kept.attempts, 0);
+}
+
+#[tokio::test]
+async fn mixed_batch_preserves_missing_adapter_and_retries_present_adapter() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    left_for_platform(
+        tmp.path(),
+        "unconfigured",
+        "unconfigured:keep",
+        Some("kept for later"),
+    );
+    left_for_platform(tmp.path(), "test", "test:present", Some("transient answer"));
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let gw = recovery_gateway(
+        tmp.path(),
+        Arc::new(FailThenOkAdapter {
+            succeed_first: Mutex::new(0),
+            fail_remaining: Mutex::new((crate::reply_recovery::MAX_SEND_ATTEMPTS - 1) as usize),
+            messages: attempts.clone(),
+        }),
+    )
+    .await;
+
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        gw.recover_pending_replies_with_retries(std::time::Duration::from_millis(2)),
+    )
+    .await
+    .expect("mixed batch must retry present adapter and stop once only missing remains");
+    assert_eq!(recovered, 1);
+    let sent = attempts.lock().expect("attempts lock").clone();
+    assert_eq!(sent.len(), crate::reply_recovery::MAX_SEND_ATTEMPTS as usize);
+    assert!(sent.iter().all(|(chat, _)| chat == "chat-test:present"));
+    let last = sent.last().expect("at least one delivery attempt must be recorded");
+    assert!(last.1.ends_with("transient answer"));
+
+    let remaining = record_files(tmp.path());
+    assert_eq!(remaining.len(), 1, "missing-adapter record must remain intact");
+    let kept = read_pending_record(&remaining[0]);
+    assert_eq!(kept.platform, "unconfigured");
+    assert_eq!(kept.reply.as_deref(), Some("kept for later"));
+    assert_eq!(kept.attempts, 0);
+}
+
+struct DeleteMissingThenOkAdapter {
+    recovering_dir: PathBuf,
+    deleted_missing: std::sync::atomic::AtomicBool,
+    messages: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl PlatformAdapter for DeleteMissingThenOkAdapter {
+    async fn start(&self) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    async fn stop(&self) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    async fn send_message(
+        &self,
+        chat_id: &str,
+        text: &str,
+        _parse_mode: Option<ParseMode>,
+    ) -> Result<(), GatewayError> {
+        self.messages
+            .lock()
+            .expect("messages lock")
+            .push((chat_id.to_string(), text.to_string()));
+        if !self.deleted_missing.swap(true, Ordering::SeqCst) {
+            let missing_file = json_in(&self.recovering_dir)
+                .into_iter()
+                .find(|path| read_pending_record(path).platform == "absent")
+                .expect("missing-adapter record must exist before simulated external deletion");
+            std::fs::remove_file(missing_file).expect("remove missing-adapter record");
+            return Err(GatewayError::Platform("transient offline".into()));
+        }
+        Ok(())
+    }
+    async fn edit_message(
+        &self,
+        _chat_id: &str,
+        _message_id: &str,
+        _text: &str,
+    ) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    async fn send_file(
+        &self,
+        _chat_id: &str,
+        _file_path: &str,
+        _caption: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    async fn send_image_url(
+        &self,
+        _chat_id: &str,
+        _image_url: &str,
+        _caption: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn platform_name(&self) -> &str {
+        "test"
+    }
+}
+
+#[tokio::test]
+async fn deleting_missing_adapter_record_mid_pass_still_retries_present_record() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // "absent:vanishing" sorts before "test:survivor", so the missing record is skipped first.
+    left_for_platform(tmp.path(), "absent", "absent:vanishing", Some("removed mid-pass"));
+    left_for_platform(tmp.path(), "test", "test:survivor", Some("must deliver"));
+    let recovering_dir =
+        crate::reply_recovery::recovering_dir(&crate::reply_recovery::records_dir(tmp.path()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(DeleteMissingThenOkAdapter {
+        recovering_dir,
+        deleted_missing: std::sync::atomic::AtomicBool::new(false),
+        messages: calls.clone(),
+    });
+    let gw = recovery_gateway(tmp.path(), adapter).await;
+
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        gw.recover_pending_replies_with_retries(std::time::Duration::from_millis(2)),
+    )
+    .await
+    .expect("retry loop must continue for remaining actionable record");
+    assert_eq!(recovered, 1);
+    let sent = calls.lock().expect("calls lock").clone();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|(chat, _)| chat == "chat-test:survivor"));
+    assert!(sent[1].1.ends_with("must deliver"));
+    assert!(record_files(tmp.path()).is_empty());
+}

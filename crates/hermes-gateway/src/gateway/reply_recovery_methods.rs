@@ -151,6 +151,56 @@ impl Gateway {
         .await;
     }
 
+    async fn send_recovered_reply(
+        &self,
+        dir: &std::path::Path,
+        path: PathBuf,
+        record: crate::reply_recovery::PendingReply,
+        out: &mut RecoverPassOutcome,
+    ) {
+        let dir_count = dir.to_path_buf();
+        let path_count = path.clone();
+        let fallback = record.clone();
+        let mut record_for_attempt = record;
+        let (attempt, updated) = tokio::task::spawn_blocking(move || {
+            let attempt = crate::reply_recovery::count_attempt(
+                &dir_count,
+                &path_count,
+                &mut record_for_attempt,
+            );
+            (attempt, record_for_attempt)
+        })
+        .await
+        .unwrap_or((crate::reply_recovery::AttemptOutcome::WriteFailed, fallback));
+        if !should_send_after_attempt(attempt, &updated.session_key, out) {
+            return;
+        }
+        match self
+            .send_notify_message_threaded(
+                &updated.platform,
+                &updated.chat_id,
+                &updated.recovery_text(),
+                None,
+                updated.thread_id.as_deref(),
+            )
+            .await
+        {
+            Ok(()) => {
+                let dir_done = dir.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::reply_recovery::mark_delivered(&dir_done, &path);
+                })
+                .await;
+                out.sent += 1;
+            }
+            Err(e) => warn!(
+                session = %updated.session_key,
+                attempt = updated.attempts,
+                "recovered reply not sent: {e}"
+            ),
+        }
+    }
+
     async fn recover_pending_replies_outcome(&self) -> RecoverPassOutcome {
         let Some(dir) = self.reply_records_dir() else {
             return RecoverPassOutcome::default();
@@ -162,48 +212,16 @@ impl Gateway {
                 .unwrap_or_default();
         let mut out = RecoverPassOutcome::default();
         for (path, record) in records {
-            let dir_count = dir.clone();
-            let path_count = path.clone();
-            let fallback = record.clone();
-            let mut record_for_attempt = record;
-            let (attempt, updated) = tokio::task::spawn_blocking(move || {
-                let attempt = crate::reply_recovery::count_attempt(
-                    &dir_count,
-                    &path_count,
-                    &mut record_for_attempt,
+            if self.get_adapter(&record.platform).await.is_none() {
+                warn!(
+                    session = %record.session_key,
+                    platform = %record.platform,
+                    "skipping recovered reply: no adapter registered for platform"
                 );
-                (attempt, record_for_attempt)
-            })
-            .await
-            .unwrap_or((crate::reply_recovery::AttemptOutcome::WriteFailed, fallback));
-            if !should_send_after_attempt(attempt, &updated.session_key, &mut out) {
                 continue;
             }
-            match self
-                .send_notify_message_threaded(
-                    &updated.platform,
-                    &updated.chat_id,
-                    &updated.recovery_text(),
-                    None,
-                    updated.thread_id.as_deref(),
-                )
-                .await
-            {
-                Ok(()) => {
-                    let dir_done = dir.clone();
-                    let path_done = path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::reply_recovery::mark_delivered(&dir_done, &path_done);
-                    })
-                    .await;
-                    out.sent += 1;
-                }
-                Err(e) => warn!(
-                    session = %updated.session_key,
-                    attempt = updated.attempts,
-                    "recovered reply not sent: {e}"
-                ),
-            }
+            self.send_recovered_reply(&dir, path, record, &mut out)
+                .await;
         }
         out
     }
@@ -219,7 +237,8 @@ impl Gateway {
     /// [`Self::recover_pending_replies`], then again every `retry_after`
     /// whilst taken-over records or records held by another running process
     /// remain; each record stops at its own attempt cap. Stops cleanly on
-    /// unrecoverable storage errors.
+    /// unrecoverable storage errors and skips records whose platform adapter
+    /// is not registered without consuming an attempt.
     pub async fn recover_pending_replies_with_retries(
         &self,
         retry_after: std::time::Duration,
@@ -245,13 +264,15 @@ impl Gateway {
                 warn!("stopping reply recovery retries after unrecoverable storage error");
                 break;
             }
+            let platforms: std::collections::HashSet<String> =
+                self.adapter_names().await.into_iter().collect();
             let dir_left = dir.clone();
-            let left = tokio::task::spawn_blocking(move || {
-                crate::reply_recovery::pending_count(&dir_left)
+            let actionable = tokio::task::spawn_blocking(move || {
+                crate::reply_recovery::actionable_pending_count(&dir_left, &platforms)
             })
             .await
             .unwrap_or(0);
-            if left == 0 {
+            if actionable == 0 {
                 break;
             }
             tokio::time::sleep(retry_after).await;

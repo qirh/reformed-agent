@@ -593,13 +593,14 @@ fn held_for_others_unlocked(dir: &Path) -> usize {
         .count()
 }
 
-/// Number of records waiting in `recovering/` plus records held for other
-/// writers when `recovering/` can be used.
-pub fn pending_count(dir: &Path) -> usize {
+fn pending_count_filtered(dir: &Path, include_record: impl Fn(&PendingReply) -> bool) -> usize {
     let Some(_lock) = lock_dir(dir) else {
         return 0;
     };
-    let in_recovering = recovering_unlocked(dir).len();
+    let in_recovering = recovering_unlocked(dir)
+        .into_iter()
+        .filter(|(_, record)| include_record(record))
+        .count();
     let held = held_for_others_unlocked(dir);
     let can_take_over = if held > 0 {
         private_dir_with(&recovering_dir(dir), set_unix_mode)
@@ -607,6 +608,22 @@ pub fn pending_count(dir: &Path) -> usize {
         true
     };
     in_recovering + if can_take_over { held } else { 0 }
+}
+
+/// Number of records waiting in `recovering/` plus records held for other
+/// writers when `recovering/` can be used.
+pub fn pending_count(dir: &Path) -> usize {
+    pending_count_filtered(dir, |_| true)
+}
+
+/// Number of records waiting in `recovering/` whose platform is in
+/// `available_platforms`, plus records held for other writers when
+/// `recovering/` can be used.
+pub(crate) fn actionable_pending_count(
+    dir: &Path,
+    available_platforms: &std::collections::HashSet<String>,
+) -> usize {
+    pending_count_filtered(dir, |record| available_platforms.contains(&record.platform))
 }
 
 fn count_attempt_with(
