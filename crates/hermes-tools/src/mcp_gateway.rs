@@ -322,15 +322,15 @@ pub fn query_tokens(query: &str, registered: impl Fn(&str) -> bool) -> Vec<Strin
     tokens
 }
 
-/// Rank a scoped definition the same way for direct selection and gateway search.
-pub fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
+/// Rank whole name components first. Substrings and schema details break ties.
+pub fn search_score(schema: &ToolSchema, tokens: &[String]) -> (usize, usize) {
     if tokens.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let name = schema.name.to_lowercase();
     // An explicit identifier wins even when embedded in an instruction.
     if tokens.contains(&name) {
-        return usize::MAX;
+        return (usize::MAX, 0);
     }
     let description = schema.description.to_lowercase();
     let params: Vec<_> = schema
@@ -340,24 +340,23 @@ pub fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
         .flat_map(|map| map.keys())
         .map(|key| key.to_lowercase())
         .collect();
+    let mut components = 0;
     let mut score = 0;
     for token in tokens {
-        // Short prompt words such as "is" and "in" occur inside unrelated names.
-        let by_name = if name
+        if name
             .split(|c: char| !c.is_alphanumeric())
             .any(|word| word == token)
         {
-            4
-        } else {
-            usize::from(name.contains(token))
-        };
+            components += 1;
+        }
+        let by_name = name.contains(token);
         let by_param = params.iter().any(|param| param.contains(token));
-        score += by_name + usize::from(by_param) * 2;
-        if by_name == 0 && !by_param && description.contains(token) {
+        score += usize::from(by_name) + usize::from(by_param) * 2;
+        if !by_name && !by_param && description.contains(token) {
             score += 1;
         }
     }
-    score
+    (components, score)
 }
 
 // Keep complete names only. A clipped name would point to a different argument.
@@ -444,7 +443,7 @@ fn search(
         .into_iter()
         .filter_map(|schema| {
             let score = search_score(schema, &tokens);
-            (list_all || score > 0).then_some((score, schema))
+            (list_all || score != (0, 0)).then_some((score, schema))
         })
         .collect();
     hits.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));

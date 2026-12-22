@@ -116,6 +116,17 @@ fn non_matching_tools_are_excluded_and_individual_field_weights_score_and_rank()
 #[test]
 fn prompt_words_inside_other_names_do_not_displace_a_whole_name_component() {
     let registry = Arc::new(ToolRegistry::new());
+    let index_params = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "index_path": { "type": "string" } }
+    }))
+    .expect("index schema");
+    add_mcp_tool(
+        &registry,
+        "mcp_files_index",
+        "List files in the index",
+        index_params,
+    );
     for name in [
         "mcp_linear_create_issue",
         "mcp_weather_forecast",

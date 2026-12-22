@@ -66,18 +66,18 @@ fn pick_lossless_mcp_tools(
             .any(|s| s.name.eq_ignore_ascii_case(name))
     });
     let list_all = !query.chars().any(char::is_alphanumeric);
-    let mut ranked: Vec<(usize, ToolSchema)> = unpinned
+    let mut ranked: Vec<_> = unpinned
         .into_iter()
         .filter_map(|schema| {
             let score = search_score(&schema, &tokens);
-            (list_all || score > 0).then_some((score, schema))
+            (list_all || score != (0, 0)).then_some((score, schema))
         })
         .collect();
     ranked.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
 
     let pin_satisfies_floor = selected
         .iter()
-        .any(|schema| tokens.is_empty() || search_score(schema, &tokens) > 0);
+        .any(|schema| tokens.is_empty() || search_score(schema, &tokens) != (0, 0));
     let pinned = selected.len();
     // A count-only limit does not need to serialise any schemas.
     let mut used = max_bytes.map(|_| serialized_json_bytes(&selected));
