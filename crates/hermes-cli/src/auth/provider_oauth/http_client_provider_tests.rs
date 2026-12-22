@@ -152,35 +152,80 @@ fn sample_grants() -> (NousDeviceGrant, CodexDeviceGrant) {
     )
 }
 
+fn assert_url_redacted(res: Result<impl std::fmt::Debug, AgentError>, prefix: &str, closed: &str) {
+    let msg = res.expect_err("expected transport error").to_string();
+    assert!(msg.contains(prefix), "want {prefix:?}: {msg}");
+    assert!(
+        !msg.contains("topsecret") && !msg.contains(closed),
+        "URL leaked: {msg}"
+    );
+}
+
 #[tokio::test]
-async fn oauth_transport_timeout_and_malformed_payload_errors() {
+async fn oauth_transport_errors_redact_urls_for_anthropic_nous_and_gemini() {
+    let l = bind_loopback().await;
+    let closed = format!("http://{}", l.local_addr().expect("addr"));
+    drop(l);
+    let tok = format!("{closed}/t?secret=topsecret");
+    let (cu, c) = prepare_oauth_http_client(&tok, 5.0).expect("c");
+    let (ng, _) = sample_grants();
+    let cfg = GeminiOAuthClientConfig {
+        token_url: tok,
+        client_id: "cid".into(),
+        client_secret: String::new(),
+    };
+    assert_url_redacted(
+        exchange_anthropic_oauth_token(&c, cu.clone(), &serde_json::json!({})).await,
+        "Anthropic OAuth",
+        &closed,
+    );
+    assert_url_redacted(
+        request_nous_device_grant(&c, cu.clone(), "c", "s").await,
+        "device code request failed:",
+        &closed,
+    );
+    assert_url_redacted(
+        poll_nous_device_token(&c, &cu, "c", &ng).await,
+        "poll",
+        &closed,
+    );
+    assert_url_redacted(
+        exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await,
+        "Google OAuth token exchange failed:",
+        &closed,
+    );
+}
+
+#[tokio::test]
+async fn oauth_transport_errors_redact_urls_for_codex_and_timeout() {
     let l = bind_loopback().await;
     let closed = format!("http://{}", l.local_addr().expect("addr"));
     drop(l);
     let closed_secret = format!("{closed}/topsecret");
     let tok = format!("{closed}/t?secret=topsecret");
-    let (cu, c) = prepare_oauth_http_client(&tok, 5.0).expect("c");
-    let (ng, cg) = sample_grants();
-    let cfg = GeminiOAuthClientConfig {
-        token_url: tok.clone(),
-        client_id: "cid".into(),
-        client_secret: String::new(),
-    };
-    let dl = Instant::now() + Duration::from_secs(5);
-    let errs = [
-        ("Anthropic OAuth", exchange_anthropic_oauth_token(&c, cu.clone(), &serde_json::json!({})).await.unwrap_err()),
-        ("device code request failed:", request_nous_device_grant(&c, cu.clone(), "c", "s").await.unwrap_err()),
-        ("poll", poll_nous_device_token(&c, &cu, "c", &ng).await.unwrap_err()),
-        ("failed to request codex", request_codex_device_usercode(&c, &closed_secret).await.unwrap_err()),
-        ("codex device poll failed:", poll_codex_device_authorization(&c, &closed_secret, &cg, dl).await.unwrap_err()),
-        ("codex token exchange failed:", exchange_codex_oauth_token(&c, &tok, &c_app()).await.unwrap_err()),
-        ("Google OAuth token exchange failed:", exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await.unwrap_err()),
-    ];
-    for (prefix, err) in errs {
-        let msg = err.to_string();
-        assert!(msg.contains(prefix), "want {prefix:?}: {msg}");
-        assert!(!msg.contains("topsecret") && !msg.contains(&closed), "URL leaked: {msg}");
-    }
+    let (_, c) = prepare_oauth_http_client(&tok, 5.0).expect("c");
+    let (_, cg) = sample_grants();
+    assert_url_redacted(
+        request_codex_device_usercode(&c, &closed_secret).await,
+        "failed to request codex",
+        &closed,
+    );
+    assert_url_redacted(
+        poll_codex_device_authorization(
+            &c,
+            &closed_secret,
+            &cg,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await,
+        "codex device poll failed:",
+        &closed,
+    );
+    assert_url_redacted(
+        exchange_codex_oauth_token(&c, &tok, &c_app()).await,
+        "codex token exchange failed:",
+        &closed,
+    );
     err_has(
         poll_codex_device_authorization(&c, &closed, &cg, Instant::now()).await,
         "timed out",
@@ -224,7 +269,9 @@ async fn codex_token_exchange_defaults_after_normalizing_base_url() {
         (" https://example.test/api/// ", "https://example.test/api"),
     ] {
         std::env::set_var("HERMES_CODEX_BASE_URL", raw);
-        let state = exchange_codex_oauth_token(&client, &url, &c_app()).await.unwrap();
+        let state = exchange_codex_oauth_token(&client, &url, &c_app())
+            .await
+            .unwrap();
         assert_eq!(state.base_url, expected);
     }
 }

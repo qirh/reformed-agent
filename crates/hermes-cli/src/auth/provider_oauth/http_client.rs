@@ -175,10 +175,7 @@ async fn read_oauth_response_text_bounded(
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
-        AgentError::AuthFailed(format!(
-            "{label} response read failed: {}",
-            e.without_url()
-        ))
+        AgentError::AuthFailed(format!("{label} response read failed: {}", e.without_url()))
     })? {
         let next = bytes.len().saturating_add(chunk.len());
         if next > max_bytes {

@@ -428,7 +428,10 @@ fn build_nous_auth_state(
 }
 
 fn nous_oauth_url(mut portal: reqwest::Url, endpoint: &str) -> reqwest::Url {
-    let path = format!("{}/api/oauth/{endpoint}", portal.path().trim_end_matches('/'));
+    let path = format!(
+        "{}/api/oauth/{endpoint}",
+        portal.path().trim_end_matches('/')
+    );
     portal.set_path(&path);
     portal
 }

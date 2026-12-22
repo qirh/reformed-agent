@@ -306,7 +306,10 @@ async fn oauth_response_reader_accepts_exact_limit_and_omits_empty_gemini_secret
     assert_eq!(tok.access_token, "at");
     let reqs = server.received_requests().await.expect("reqs");
     let body = String::from_utf8_lossy(&reqs[0].body);
-    assert!(!body.contains("client_secret="), "empty secret sent: {body}");
+    assert!(
+        !body.contains("client_secret="),
+        "empty secret sent: {body}"
+    );
 }
 
 async fn run_proxy_child_probe() {
