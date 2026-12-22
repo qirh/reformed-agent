@@ -190,7 +190,7 @@ fn render_assistant_markdown_lines(
             rendered.push(render_inline_with_code(
                 "    ",
                 &segment,
-                styles.assistant_response,
+                styles.assistant_response.bg(colors.background),
                 inline_code_style,
             ));
         }

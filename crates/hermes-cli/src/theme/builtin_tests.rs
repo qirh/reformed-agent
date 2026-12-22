@@ -27,15 +27,7 @@ fn luminance(colour: Color) -> f64 {
         ),
         "off-palette colour: {colour:?}"
     );
-    let linear = |channel: u8| {
-        let c = f64::from(channel) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    super::luminance(r, g, b)
 }
 
 fn check(theme: &Theme, text: Color, fill: Color) {
@@ -56,6 +48,8 @@ fn every_skin_has_distinct_readable_styles() {
         assert_eq!(theme.name, name);
         let c = theme.colors.to_ratatui_colors();
         luminance(c.primary);
+        let selection = c.selection_style();
+        check(&theme, selection.fg.unwrap(), selection.bg.unwrap());
         for text in [
             c.foreground,
             c.secondary,

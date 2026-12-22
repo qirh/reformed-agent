@@ -179,6 +179,38 @@ pub struct RatatuiColors {
     pub status_bar_critical: Color,
 }
 
+impl RatatuiColors {
+    /// Pick the more legible ink for the selection fill, independent of the canvas.
+    pub(crate) fn selection_style(&self) -> Style {
+        let light_ink = match self.status_bar_strong {
+            Color::Rgb(r, g, b) => {
+                let fill = luminance(r, g, b) + 0.05;
+                (luminance(229, 228, 226) + 0.05) / fill > fill / 0.05
+            }
+            Color::Black | Color::Indexed(0) => true,
+            _ => false,
+        };
+        let ink = if light_ink {
+            Color::Rgb(229, 228, 226)
+        } else {
+            Color::Rgb(0, 0, 0)
+        };
+        Style::default().fg(ink).bg(self.status_bar_strong)
+    }
+}
+
+fn luminance(r: u8, g: u8, b: u8) -> f64 {
+    let linear = |channel: u8| {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
 // ---------------------------------------------------------------------------
 // ThemeStyles
 // ---------------------------------------------------------------------------
