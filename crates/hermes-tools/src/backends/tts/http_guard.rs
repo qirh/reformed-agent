@@ -94,11 +94,21 @@ fn skip_ascii_hspace(bytes: &[u8], idx: usize) -> usize {
 }
 
 fn scan_token_end(bytes: &[u8], idx: usize) -> usize {
-    let tail = bytes.get(idx..).unwrap_or_default();
-    if tail.starts_with(b"[REDACTED]") {
-        return idx + b"[REDACTED]".len();
+    const MARKER: &[u8] = b"[REDACTED]";
+    let mut pos = idx;
+    while let Some(tail) = bytes.get(pos..) {
+        if tail.starts_with(MARKER) {
+            pos += MARKER.len();
+        } else if let Some(&b) = tail.first() {
+            if is_token_delimiter(b) {
+                break;
+            }
+            pos += 1;
+        } else {
+            break;
+        }
     }
-    idx + tail.iter().take_while(|b| !is_token_delimiter(**b)).count()
+    pos
 }
 
 fn match_auth_scheme(rest: &str) -> Option<usize> {
@@ -143,8 +153,16 @@ fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
     {
         val_start += 1;
     }
-    let token_pos = match_auth_scheme(&rest[val_start..])
+    let mut token_pos = match_auth_scheme(&rest[val_start..])
         .map_or(val_start, |n| skip_ascii_hspace(bytes, val_start + n));
+    if token_pos > val_start
+        && bytes
+            .get(token_pos)
+            .is_some_and(|b| matches!(b, b'"' | b'\''))
+    {
+        token_pos += 1;
+        val_start = token_pos;
+    }
     let val_end = scan_token_end(bytes, token_pos);
     (val_end > token_pos).then_some((val_start, val_end))
 }
@@ -152,7 +170,13 @@ fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
 fn bearer_secret_span(rest: &str) -> Option<(usize, usize)> {
     let scheme_len = match_auth_scheme(rest)?;
     let bytes = rest.as_bytes();
-    let val_start = skip_ascii_hspace(bytes, scheme_len);
+    let mut val_start = skip_ascii_hspace(bytes, scheme_len);
+    if bytes
+        .get(val_start)
+        .is_some_and(|b| matches!(b, b'"' | b'\''))
+    {
+        val_start += 1;
+    }
     let val_end = scan_token_end(bytes, val_start);
     (val_end > val_start).then_some((val_start, val_end))
 }

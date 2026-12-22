@@ -249,3 +249,31 @@ async fn temp_output_guard_removes_file_unless_disarmed_and_cancelled_process_dr
         .await
         .is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timeout_kills_subprocess_descendant_group() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("child.pid");
+    let script = format!("sleep 10 & echo $! > '{}'; wait", pid_file.display());
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", &script]);
+    let res = run_bounded_process(cmd, None, proc_lim(200, 64)).await;
+    assert!(res.is_err());
+    let pid: libc::pid_t = tokio::fs::read_to_string(&pid_file)
+        .await
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("pid");
+    let mut dead = false;
+    for _ in 0..20 {
+        // SAFETY: signal 0 only probes whether `pid` is still alive.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(dead, "descendant pid {pid} survived process-group kill");
+}
