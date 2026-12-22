@@ -227,12 +227,15 @@ fn only_missing_directories_count_as_empty() {
         err.contains("Cannot list") && err.contains("a.txt"),
         "{err}"
     );
-    std::fs::create_dir_all(root.join(".git/worktrees/gone")).unwrap();
-    std::fs::write(root.join(".git/worktrees/gone/gitdir"), "missing/.git\n").unwrap();
+    // Git may prune a stale admin directory unless its worktree is locked.
+    let tree = new_tree(&root, "gone");
+    run_git(&root, &["worktree", "lock", tree.path.to_str().unwrap()]);
+    let admin = root.join(".git/worktrees/gone");
+    std::fs::write(admin.join("gitdir"), "missing/.git\n").unwrap();
     assert!(admin_dirs(&root).unwrap().is_empty());
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("missing", root.join(".git/worktrees/gone/missing")).unwrap();
+        std::os::unix::fs::symlink("missing", admin.join("missing")).unwrap();
         let error = admin_dirs(&root).unwrap_err();
         assert!(error.contains("Cannot resolve"), "{error}");
     }
