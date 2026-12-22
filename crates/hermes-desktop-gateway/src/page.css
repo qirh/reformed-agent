@@ -4,6 +4,7 @@
   --bg: #000000;
   --muted: #A8A8B4;
   --line: #9B7735;
+  scrollbar-color: var(--muted) var(--bg);
 }
 
 @media (prefers-color-scheme: light) {
@@ -12,6 +13,11 @@
     --bg: #E5E4E2;
     --muted: #5B5B63;
   }
+}
+
+::selection {
+  color: var(--bg);
+  background-color: var(--fg);
 }
 
 body {

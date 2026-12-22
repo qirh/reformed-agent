@@ -18,5 +18,5 @@
 {% if not config_read %}
 <p class="warning" role="status">config.yaml could not be read, so the model and platforms are not shown. Run <code>reformed doctor</code> to see why.</p>
 {% endif %}
-<p class="note">Model and platforms are as <code>config.yaml</code> sets them. This page is read-only.</p>
+<p class="note">This page is read-only.{% if config_read %} The model and platforms come from <code>config.yaml</code>.{% endif %}</p>
 {% endblock %}

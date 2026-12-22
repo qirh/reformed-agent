@@ -101,6 +101,7 @@ async fn assert_status_page_sorts_platforms() {
         page.body
     );
     assert!(!page.body.contains("could not be read"));
+    assert!(page.body.contains("come from <code>config.yaml</code>"));
 }
 
 #[tokio::test]
@@ -113,6 +114,9 @@ async fn the_status_page_shows_the_gateway_and_escapes_what_config_sets() {
     assert!(page.body.contains("could not be read"), "{}", page.body);
     assert!(!page.body.contains("<dt>Model</dt>"));
     assert!(!page.body.contains("<dt>Platforms enabled</dt>"));
+    assert!(page
+        .body
+        .contains(r#"<p class="note">This page is read-only.</p>"#));
     let page = status_page("platforms: {}\n", stopped).await;
     assert!(page.body.contains("not set"));
     assert!(page.body.contains("<dd>none</dd>"));
