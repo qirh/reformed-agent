@@ -174,8 +174,7 @@ impl SmartModelRouter {
             return Err(RouterError::NoModelMatched);
         }
 
-        candidates
-            .sort_by(|a, b| compare_candidates(a, b, prompt_tokens, requirements.prefer_fast));
+        candidates.sort_by(|a, b| compare_candidates(a, b, requirements.prefer_fast));
         Ok(candidates)
     }
 
@@ -224,15 +223,8 @@ fn model_matches_requirements(
     has_caps && fits_context && fits_cost
 }
 
-fn compare_candidates(
-    a: &ModelInfo,
-    b: &ModelInfo,
-    prompt_tokens: usize,
-    prefer_fast: bool,
-) -> Ordering {
-    let cost_a = a.cost_per_input_token * prompt_tokens as f64;
-    let cost_b = b.cost_per_input_token * prompt_tokens as f64;
-    let cost_ord = cost_a.total_cmp(&cost_b);
+fn compare_candidates(a: &ModelInfo, b: &ModelInfo, prefer_fast: bool) -> Ordering {
+    let cost_ord = a.cost_per_input_token.total_cmp(&b.cost_per_input_token);
     let speed_ord = if prefer_fast {
         fastness_score(a).cmp(&fastness_score(b))
     } else {

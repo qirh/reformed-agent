@@ -64,6 +64,10 @@ fn closed_breaker_opens_at_threshold_and_rejects_with_retry_after() {
     assert!(breaker.is_empty(), "untracked admit/success stays empty");
 
     assert_eq!(breaker.record_failure(" OpenAI ", t0), CircuitState::Closed);
+    assert!(
+        !breaker.is_empty(),
+        "breaker must be non-empty once a key is tracked"
+    );
     assert_eq!(breaker.admit("openai", t0), AdmissionDecision::Admitted);
 
     let t1 = t0 + Duration::from_secs(5);
