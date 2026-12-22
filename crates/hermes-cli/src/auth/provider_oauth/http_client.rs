@@ -38,9 +38,7 @@ fn is_allowed_oauth_scheme_and_host(url: &reqwest::Url) -> bool {
 }
 
 fn oauth_authority_has_userinfo(after_scheme: &str) -> bool {
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
     after_scheme[..authority_end].contains('@')
 }
 
@@ -51,11 +49,22 @@ fn validate_oauth_endpoint_url(raw: &str) -> Result<reqwest::Url, AgentError> {
         ));
     }
     let trimmed = raw.trim();
-    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
         return Err(AgentError::AuthFailed(
             "invalid OAuth endpoint URL: missing '://' separator".into(),
         ));
     };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err(AgentError::AuthFailed(
+            "OAuth endpoint URL must use https or loopback http (127.0.0.1, [::1], localhost)"
+                .into(),
+        ));
+    }
+    if after_scheme.starts_with('/') {
+        return Err(AgentError::AuthFailed(
+            "invalid OAuth endpoint URL: unexpected leading slash after '://'".into(),
+        ));
+    }
     let url = reqwest::Url::parse(trimmed)
         .map_err(|e| AgentError::AuthFailed(format!("invalid OAuth endpoint URL: {e}")))?;
     if url.fragment().is_some() {

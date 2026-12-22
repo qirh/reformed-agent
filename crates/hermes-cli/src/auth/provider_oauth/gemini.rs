@@ -454,6 +454,15 @@ fn resolve_gemini_oauth_client_config() -> GeminiOAuthClientConfig {
     }
 }
 
+fn append_optional_client_secret<'a>(
+    form: &mut Vec<(&'static str, &'a str)>,
+    client_secret: &'a str,
+) {
+    if !client_secret.is_empty() {
+        form.push(("client_secret", client_secret));
+    }
+}
+
 async fn post_gemini_oauth_form(
     token_url: &str,
     timeout: f64,
@@ -530,9 +539,7 @@ async fn refresh_gemini_cli_state_with_userinfo(
         ("refresh_token", refresh_token.as_str()),
         ("client_id", cfg.client_id.as_str()),
     ];
-    if !cfg.client_secret.is_empty() {
-        form.push(("client_secret", cfg.client_secret.as_str()));
-    }
+    append_optional_client_secret(&mut form, cfg.client_secret.as_str());
     let body = post_gemini_oauth_form(
         &cfg.token_url,
         timeout,
@@ -724,9 +731,7 @@ async fn exchange_gemini_login_code(
         ("client_id", cfg.client_id.as_str()),
         ("redirect_uri", redirect_uri),
     ];
-    if !cfg.client_secret.is_empty() {
-        form.push(("client_secret", cfg.client_secret.as_str()));
-    }
+    append_optional_client_secret(&mut form, cfg.client_secret.as_str());
     let token_body = post_gemini_oauth_form(
         &cfg.token_url,
         timeout,

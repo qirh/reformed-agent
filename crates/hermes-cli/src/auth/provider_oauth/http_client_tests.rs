@@ -141,12 +141,15 @@ fn oauth_url_validation_allows_safe_and_rejects_unsafe() {
         "http://[::1]:8080/t",
         "http://localhost:8080/t",
         "https://example.com/a@b/t",
+        "https://example.com?email=a@b",
     ] {
         let u = validate_oauth_endpoint_url(raw).expect("ok");
         assert!(u.host_str().is_some());
     }
     let u1 = format!("https://{}:{}@example.com/t", "alice", "demo");
     let u2 = format!("https://:{}@example.com/t", "demo");
+    let u3 = format!("https:///{}:{}@example.com/t", "alice", "demo");
+    let u4 = format!("https:{}:{}@example.com/t?x=://", "alice", "demo");
     for raw in [
         "file:///etc/passwd",
         "http://example.com/t",
@@ -154,12 +157,16 @@ fn oauth_url_validation_allows_safe_and_rejects_unsafe() {
         "http://sub.localhost:8080/t",
         "not-a-url",
         "https:example.com/t",
+        "https:example.com/t?next=https://other.test",
+        "https:///@example.com/t",
         "https://example.com/t#f",
         "https://example.com/t\nX: 1",
         "https://example.com\\t",
         "https://@example.com/t",
         u1.as_str(),
         u2.as_str(),
+        u3.as_str(),
+        u4.as_str(),
     ] {
         let e = validate_oauth_endpoint_url(raw).expect_err("reject");
         assert!(matches!(e, AgentError::AuthFailed(_)), "{raw:?}: {e:?}");

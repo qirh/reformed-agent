@@ -135,40 +135,72 @@ async fn oauth_anthropic_exchange_and_nous_poll_redirect() {
     ps.verify().await;
 }
 
+fn sample_grants() -> (NousDeviceGrant, CodexDeviceGrant) {
+    (
+        NousDeviceGrant {
+            device_code: "d".into(),
+            user_code: "u".into(),
+            verification_uri: "https://a.test".into(),
+            expires_in: 60,
+            poll_interval: 1,
+        },
+        CodexDeviceGrant {
+            user_code: "U".into(),
+            device_auth_id: "D".into(),
+            poll_interval: 1,
+        },
+    )
+}
+
 #[tokio::test]
 async fn oauth_transport_timeout_and_malformed_payload_errors() {
     let l = bind_loopback().await;
     let closed = format!("http://{}", l.local_addr().expect("addr"));
     drop(l);
-    let tok = format!("{closed}/t");
+    let tok = format!("{closed}/t?secret=topsecret");
     let (cu, c) = prepare_oauth_http_client(&tok, 5.0).expect("c");
-    let ng = NousDeviceGrant {
-        device_code: "d".into(),
-        user_code: "u".into(),
-        verification_uri: "https://a.test".into(),
-        expires_in: 60,
-        poll_interval: 1,
+    let (ng, cg) = sample_grants();
+    let cfg = GeminiOAuthClientConfig {
+        token_url: tok.clone(),
+        client_id: "cid".into(),
+        client_secret: String::new(),
     };
-    let cg = CodexDeviceGrant {
-        user_code: "U".into(),
-        device_auth_id: "D".into(),
-        poll_interval: 1,
-    };
-    let r = exchange_anthropic_oauth_token(&c, cu.clone(), &serde_json::json!({})).await;
-    assert!(r.is_err());
-    assert!(request_nous_device_grant(&c, cu.clone(), "c", "s")
-        .await
-        .is_err());
-    assert!(poll_nous_device_token(&c, &cu, "c", &ng).await.is_err());
-    assert!(request_codex_device_usercode(&c, &closed).await.is_err());
-    let r = poll_codex_device_authorization(&c, &closed, &cg, Instant::now()).await;
-    err_has(r, "timed out");
     let dl = Instant::now() + Duration::from_secs(5);
-    let r = poll_codex_device_authorization(&c, &closed, &cg, dl).await;
-    err_has(r, "poll failed");
-    assert!(exchange_codex_oauth_token(&c, &tok, &c_app())
+    let errs = [
+        exchange_anthropic_oauth_token(&c, cu.clone(), &serde_json::json!({})).await.unwrap_err(),
+        request_nous_device_grant(&c, cu.clone(), "c", "s").await.unwrap_err(),
+        poll_nous_device_token(&c, &cu, "c", &ng).await.unwrap_err(),
+        request_codex_device_usercode(&c, &closed).await.unwrap_err(),
+        poll_codex_device_authorization(&c, &closed, &cg, dl).await.unwrap_err(),
+        exchange_codex_oauth_token(&c, &tok, &c_app()).await.unwrap_err(),
+        exchange_gemini_login_code(&cfg, "c", "v", "http://127.0.0.1/cb", 5.0).await.unwrap_err(),
+    ];
+    for err in errs {
+        assert!(!err.to_string().contains("topsecret"), "URL leaked: {err}");
+    }
+    err_has(
+        poll_codex_device_authorization(&c, &closed, &cg, Instant::now()).await,
+        "timed out",
+    );
+}
+
+#[tokio::test]
+async fn oauth_omits_empty_nous_scope_and_respects_optional_gemini_secret() {
+    let server = MockServer::start().await;
+    let dev = r#"{"device_code":"d","user_code":"u","verification_uri":"https://a.test"}"#;
+    post_mock(&server, "/dev", 200, dev).await;
+    let (u, c) = prepare_oauth_http_client(&format!("{}/dev", server.uri()), 5.0).expect("c");
+    request_nous_device_grant(&c, u, "cid", "")
         .await
-        .is_err());
+        .expect("empty scope ok");
+    let reqs = server.received_requests().await.expect("reqs");
+    assert!(!String::from_utf8_lossy(&reqs[0].body).contains("scope="));
+
+    let mut form = Vec::new();
+    append_optional_client_secret(&mut form, "");
+    assert!(form.is_empty());
+    append_optional_client_secret(&mut form, "sec");
+    assert_eq!(form, vec![("client_secret", "sec")]);
 }
 
 #[tokio::test]
