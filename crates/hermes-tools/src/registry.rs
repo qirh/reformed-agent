@@ -415,6 +415,26 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Get tool definitions for the named tools whose `check_fn` returns true.
+    ///
+    /// Only evaluates `check_fn` for tools in `names`, avoiding expensive
+    /// availability probes (such as `$PATH` scans) for unrequested tools.
+    pub fn get_definitions_for_names(&self, names: &HashSet<String>) -> Vec<ToolSchema> {
+        let entries: Vec<(ToolSchema, Arc<dyn Fn() -> bool + Send + Sync>)> = {
+            let inner = self.inner.read_or_recover();
+            names
+                .iter()
+                .filter_map(|name| inner.tools.get(name))
+                .map(|entry| (entry.schema.clone(), Arc::clone(&entry.check_fn)))
+                .collect()
+        };
+        entries
+            .into_iter()
+            .filter(|(_, check)| check())
+            .map(|(schema, _)| schema)
+            .collect()
+    }
+
     /// Dispatch a tool call by name, catching all errors.
     ///
     /// On success, returns the tool result string.

@@ -201,6 +201,8 @@ pub fn register_builtin_tools_with_data_dir(
         Arc::new(crate::terminal_requirements::check_terminal_requirements);
     let host_only_check: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(|| non_local_terminal_backend().is_none());
+    let config_yaml = crate::backends::image_gen::ConfigYamlCache::new();
+    let auth_stores = crate::backends::video_gen::StartupAuthStores::new();
 
     // -- Web tools -----------------------------------------------------------
     reg(
@@ -231,7 +233,10 @@ pub fn register_builtin_tools_with_data_dir(
         vec![],
     );
     {
-        let handler = crate::tools::x_search::XSearchHandler::from_env();
+        let handler = crate::tools::x_search::XSearchHandler::from_env_with_sources(
+            &config_yaml,
+            &auth_stores,
+        );
         let configured = handler.is_configured();
         reg_with_check(
             registry,
@@ -411,7 +416,10 @@ pub fn register_builtin_tools_with_data_dir(
 
     // -- Image generation ----------------------------------------------------
     {
-        let backend = crate::backends::image_gen::ImageGenRuntimeBackend::from_env_or_managed();
+        let backend =
+            crate::backends::image_gen::ImageGenRuntimeBackend::from_env_or_managed_with_config(
+                &config_yaml,
+            );
         let env_deps = backend.required_env_vars();
         reg(
             registry,
@@ -426,7 +434,10 @@ pub fn register_builtin_tools_with_data_dir(
 
     // -- Video generation ----------------------------------------------------
     {
-        let backend = crate::backends::video_gen::VideoGenBackend::from_env_or_managed();
+        let backend = crate::backends::video_gen::VideoGenBackend::from_env_or_managed_with_sources(
+            &config_yaml,
+            &auth_stores,
+        );
         let env_deps = backend.required_env_vars();
         reg(
             registry,
@@ -442,7 +453,9 @@ pub fn register_builtin_tools_with_data_dir(
     // -- Spotify -------------------------------------------------------------
     {
         let backend: Arc<dyn crate::tools::spotify::SpotifyBackend> =
-            match crate::backends::spotify::SpotifyWebApiBackend::from_env_or_auth_store() {
+            match crate::backends::spotify::SpotifyWebApiBackend::from_env_or_auth_stores(
+                &auth_stores,
+            ) {
                 Ok(backend) => Arc::new(backend),
                 Err(_) => Arc::new(crate::backends::spotify::SpotifyWebApiBackend::unconfigured()),
             };

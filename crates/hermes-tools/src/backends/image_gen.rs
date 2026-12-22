@@ -430,7 +430,11 @@ impl FalImageGenBackend {
     /// Priority: direct `FAL_KEY` → Nous-managed `fal-queue` vendor →
     /// `Err` with a hint covering both paths.
     pub fn from_env_or_managed() -> Result<Self, ToolError> {
-        let model_path = resolve_fal_model_path();
+        Self::from_env_or_managed_with_config(&ConfigYamlCache::new())
+    }
+
+    fn from_env_or_managed_with_config(config: &ConfigYamlCache) -> Result<Self, ToolError> {
+        let model_path = resolve_fal_model_path_with_config(config);
         if let Ok(key) = std::env::var("FAL_KEY") {
             let trimmed = key.trim();
             if !trimmed.is_empty() {
@@ -956,7 +960,11 @@ pub enum ImageGenRuntimeBackend {
 
 impl ImageGenRuntimeBackend {
     pub fn from_env_or_managed() -> Self {
-        match selected_image_provider() {
+        Self::from_env_or_managed_with_config(&ConfigYamlCache::new())
+    }
+
+    pub(crate) fn from_env_or_managed_with_config(config: &ConfigYamlCache) -> Self {
+        match selected_image_provider_with_config(config) {
             Some("openai-codex") => OpenAICodexImageGenBackend::from_env_or_auth_store()
                 .unwrap_or_else(|_| OpenAICodexImageGenBackend::unconfigured())
                 .into(),
@@ -987,7 +995,7 @@ impl ImageGenRuntimeBackend {
             Some("xai") => XaiImageGenBackend::from_env_or_auth_store()
                 .unwrap_or_else(|_| XaiImageGenBackend::unconfigured())
                 .into(),
-            _ => FalImageGenBackend::from_env_or_managed()
+            _ => FalImageGenBackend::from_env_or_managed_with_config(config)
                 .unwrap_or_else(|_| FalImageGenBackend::new(String::new()))
                 .into(),
         }

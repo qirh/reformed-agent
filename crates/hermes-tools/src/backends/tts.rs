@@ -559,7 +559,7 @@ pub struct MultiTtsBackend {
     openai_base_url: String,
     minimax: MiniMaxTtsBackend,
     minimax_available: bool,
-    tts_config: Value,
+    tts_config: OnceLock<Value>,
 }
 
 impl MultiTtsBackend {
@@ -576,7 +576,7 @@ impl MultiTtsBackend {
                 .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
             minimax: MiniMaxTtsBackend::from_env(),
             minimax_available,
-            tts_config: load_tts_config_from_env_or_file(),
+            tts_config: OnceLock::new(),
         }
     }
 
@@ -584,10 +584,15 @@ impl MultiTtsBackend {
         self.client.get_or_init(Client::new)
     }
 
+    fn tts_config(&self) -> &Value {
+        self.tts_config
+            .get_or_init(load_tts_config_from_env_or_file)
+    }
+
     #[cfg(test)]
     fn with_tts_config(tts_config: Value) -> Self {
         Self {
-            tts_config,
+            tts_config: OnceLock::from(tts_config),
             ..Self::new()
         }
     }
@@ -647,7 +652,7 @@ impl MultiTtsBackend {
         let managed = resolve_managed_tool_gateway("openai-audio", ResolveOptions::default());
         let (endpoint, bearer, transport) = match managed {
             Some(cfg) => Self::openai_audio_managed_endpoint(&cfg),
-            None if tts_uses_gateway(&self.tts_config) => {
+            None if tts_uses_gateway(self.tts_config()) => {
                 return Err(ToolError::ExecutionFailed(
                     "tts is configured to use nous (set via reformed tools), but the Nous Tool \
                      Gateway is not available (not entitled or unreachable). Run 'reformed \
@@ -677,7 +682,7 @@ impl MultiTtsBackend {
             "input": text,
             "voice": voice,
         });
-        if let Some(speed) = tts_speed_for_provider("openai", &self.tts_config, speed) {
+        if let Some(speed) = tts_speed_for_provider("openai", self.tts_config(), speed) {
             body["speed"] = json!(speed);
         }
 
@@ -852,7 +857,7 @@ impl MultiTtsBackend {
         placeholders.insert(
             "speed",
             speed
-                .or_else(|| tts_speed_for_provider(&provider.name, &self.tts_config, None))
+                .or_else(|| tts_speed_for_provider(&provider.name, self.tts_config(), None))
                 .unwrap_or(1.0)
                 .to_string(),
         );
@@ -977,10 +982,10 @@ impl TtsBackend for MultiTtsBackend {
         // Zero-Python: edge_tts removed entirely — callers asking for
         // "edge_tts" receive a clear migration error.
         let resolved_provider_key =
-            resolve_tts_provider_name(provider, &self.tts_config, self.elevenlabs_key.is_some());
+            resolve_tts_provider_name(provider, self.tts_config(), self.elevenlabs_key.is_some());
         let resolved_provider = resolved_provider_key.as_str();
 
-        let max_len = resolve_max_text_length(Some(resolved_provider), &self.tts_config);
+        let max_len = resolve_max_text_length(Some(resolved_provider), self.tts_config());
         let text_buf;
         let text = if text.chars().count() > max_len {
             tracing::warn!(
@@ -995,7 +1000,7 @@ impl TtsBackend for MultiTtsBackend {
         };
 
         if let Some(command_provider) =
-            resolve_command_provider_config(resolved_provider, &self.tts_config)
+            resolve_command_provider_config(resolved_provider, self.tts_config())
         {
             return self
                 .command_tts(text, voice, &command_provider, output_path, speed)
@@ -1406,8 +1411,11 @@ mod tests {
     fn multi_tts_backend_initializes_http_client_lazily() {
         let backend = MultiTtsBackend::new();
         assert!(backend.client.get().is_none());
+        assert!(backend.tts_config.get().is_none());
         let _ = backend.http_client();
         assert!(backend.client.get().is_some());
+        let _ = backend.tts_config();
+        assert!(backend.tts_config.get().is_some());
     }
 }
 

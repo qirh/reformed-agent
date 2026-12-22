@@ -1,4 +1,27 @@
+/// Lazy single-pass cache for `config.yaml` during tool registration so
+/// multiple tool backends share one disk read and YAML parse.
+pub(crate) struct ConfigYamlCache {
+    root: std::cell::OnceCell<Option<serde_yaml::Value>>,
+}
+
+impl ConfigYamlCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            root: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&serde_yaml::Value> {
+        self.root.get_or_init(load_config_yaml_root).as_ref()
+    }
+}
+
+#[cfg(test)]
 fn selected_image_provider() -> Option<&'static str> {
+    selected_image_provider_with_config(&ConfigYamlCache::new())
+}
+
+fn selected_image_provider_with_config(config: &ConfigYamlCache) -> Option<&'static str> {
     for key in [
         "HERMES_IMAGE_GEN_PROVIDER",
         "HERMES_IMAGE_GEN_BACKEND",
@@ -11,7 +34,7 @@ fn selected_image_provider() -> Option<&'static str> {
             }
         }
     }
-    configured_image_provider().and_then(|value| normalize_image_provider(&value))
+    configured_image_provider_with_config(config).and_then(|value| normalize_image_provider(&value))
 }
 
 fn normalize_image_provider(value: &str) -> Option<&'static str> {
@@ -29,10 +52,15 @@ fn normalize_image_provider(value: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn configured_image_provider() -> Option<String> {
-    let cfg = load_image_gen_config()?;
+    configured_image_provider_with_config(&ConfigYamlCache::new())
+}
+
+fn configured_image_provider_with_config(config: &ConfigYamlCache) -> Option<String> {
+    let cfg = yaml_get(config.get()?, "image_gen")?;
     for key in ["provider", "backend"] {
-        if let Some(value) = yaml_get_str(&cfg, key) {
+        if let Some(value) = yaml_get_str(cfg, key) {
             return Some(value.to_string());
         }
     }

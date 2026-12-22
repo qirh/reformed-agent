@@ -63,13 +63,11 @@ pub fn bridge_tool_registry_for_cron(
         .copied()
         .chain(crate::kanban::kanban_tool_names())
         .collect();
-    let mut bridged = bridge_tool_schemas(tools, &excluded, move |name, params| {
+    bridge_offered_schemas(tools, &offered, &excluded, move |name, params| {
         Ok(weak
             .upgrade_for_call()?
             .dispatch_with(name, params, &overrides))
-    });
-    bridged.retain_offered(&offered);
-    bridged
+    })
 }
 
 /// Build a cron runner weakly bound to `tools` and scoped to the `"cron"`

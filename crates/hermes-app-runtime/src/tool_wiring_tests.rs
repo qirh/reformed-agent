@@ -148,3 +148,49 @@ fn the_bridge_offers_only_the_offered_tools() {
     let bridged = bridge_offered_tools_with(&tools, &[], ToolOverrides::new());
     assert!(bridged.get("terminal").is_none());
 }
+
+#[test]
+fn bridge_offered_schemas_skips_availability_checks_for_unoffered_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let backend = Arc::new(RecordingTerminal::default());
+    let (tools, offered) = registry(&backend);
+    let unoffered_checks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&unoffered_checks);
+    let extra = TerminalHandler::new(backend);
+    let mut extra_schema = extra.schema();
+    extra_schema.name = "computer_use".to_string();
+    tools.register(
+        "computer_use",
+        "computer_use",
+        extra_schema.clone(),
+        Arc::new(extra),
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        }),
+        Vec::new(),
+        true,
+        "",
+        "",
+        None,
+    );
+
+    let bridged = bridge_offered_tools_with(&tools, &offered, ToolOverrides::new());
+    assert!(bridged.get("terminal").is_some());
+    assert!(bridged.get("computer_use").is_none());
+    assert_eq!(unoffered_checks.load(Ordering::SeqCst), 0);
+
+    let excluded = bridge_offered_schemas(&tools, &offered, &["terminal"], |_, _| Ok("ok".into()));
+    assert!(excluded.get("terminal").is_none());
+    assert_eq!(unoffered_checks.load(Ordering::SeqCst), 0);
+
+    let opt_in = bridge_offered_tools_with(&tools, &[extra_schema], ToolOverrides::new());
+    assert!(opt_in.get("computer_use").is_some());
+    assert_eq!(unoffered_checks.load(Ordering::SeqCst), 1);
+
+    let all_bridged = bridge_tool_schemas(&tools, &[], |_, _| Ok("ok".into()));
+    assert!(all_bridged.get("terminal").is_some());
+    assert!(all_bridged.get("computer_use").is_some());
+    assert_eq!(unoffered_checks.load(Ordering::SeqCst), 2);
+}

@@ -334,7 +334,8 @@ fn standalone_dispatch_covers_remaining_entrypoint_arms() {
     // Corrupt auth.json triggers scrub_unusable_nous_api_key_for_oauth_state warning path.
     {
         let root = tempfile::tempdir().unwrap();
-        let cmd = entrypoint_command(["version"], root.path());
+        let mut cmd = entrypoint_command(["version"], root.path());
+        cmd.env("NOUS_API_KEY", "stale-key");
         std::fs::write(root.path().join("hermes").join("auth.json"), "{corrupt").unwrap();
         run_child(cmd);
     }
