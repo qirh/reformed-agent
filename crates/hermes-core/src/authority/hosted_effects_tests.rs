@@ -345,6 +345,17 @@ fn unconfirmed_taint_outranks_drain_and_deadline_and_max_ttl_does_not_panic() {
     );
     let max_ttl = HostedEffectLease::new(Duration::MAX);
     assert!(!max_ttl.is_expired());
+    let saturated = HostedEffectLease::new(Duration::from_secs(30));
+    saturated
+        .inner
+        .flight_state
+        .store(COUNT_MASK, Ordering::SeqCst);
+    assert_eq!(
+        saturated
+            .begin_effect("mcp:saturated")
+            .expect_err("saturated in-flight counter must refuse"),
+        HostedEffectError::Draining
+    );
 }
 
 #[tokio::test]
@@ -372,7 +383,10 @@ async fn unconfirmed_records_are_bounded_normalized_and_fail_closed_when_tainted
     // Simulate a poisoned/empty unconfirmed store while the atomic taint flag is set:
     // ensure_untainted must fail closed rather than returning Ok(()).
     let orphan_tainted = HostedEffectLease::new(Duration::from_secs(30));
-    orphan_tainted.inner.tainted.store(true, Ordering::Release);
+    orphan_tainted
+        .inner
+        .flight_state
+        .fetch_or(TAINTED_BIT, Ordering::SeqCst);
     assert!(orphan_tainted.unconfirmed_effects().is_empty());
     assert_eq!(
         orphan_tainted

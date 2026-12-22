@@ -7,7 +7,6 @@
 
 use std::future::Future;
 use std::mem;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -23,6 +22,8 @@ pub const MAX_UNCONFIRMED_RECORDS: usize = 256;
 
 const MAX_LEASE_TTL: Duration = Duration::from_secs(86_400 * 365 * 10);
 const DRAINING_BIT: usize = 1 << (usize::BITS - 1);
+const TAINTED_BIT: usize = 1 << (usize::BITS - 2);
+const COUNT_MASK: usize = TAINTED_BIT - 1;
 
 const DEFAULT_UNCONFIRMED_DROP_REASON: &str = "hosted effect guard dropped before confirmation";
 const DEFAULT_UNCONFIRMED_REASON: &str = "hosted effect ended without confirmation";
@@ -106,29 +107,28 @@ pub enum HostedEffectError {
 #[derive(Debug)]
 struct LeaseState {
     deadline: Instant,
-    tainted: AtomicBool,
-    /// High bit (`DRAINING_BIT`) marks draining; remaining bits hold the active in-flight count.
+    /// Top bits store `DRAINING_BIT` and `TAINTED_BIT`; lower bits hold active in-flight count.
     flight_state: AtomicUsize,
     drain_notify: Notify,
     unconfirmed: Mutex<Vec<UnconfirmedEffect>>,
 }
 
 impl LeaseState {
-    fn try_acquire_in_flight(&self) -> bool {
+    fn try_acquire_in_flight(&self) -> Result<(), usize> {
         self.flight_state
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
-                if (state & DRAINING_BIT) != 0 {
+                if (state & !COUNT_MASK) != 0 || state == COUNT_MASK {
                     None
                 } else {
                     Some(state + 1)
                 }
             })
-            .is_ok()
+            .map(|_| ())
     }
 
     fn release_in_flight(&self) {
         let prev = self.flight_state.fetch_sub(1, Ordering::SeqCst);
-        if (prev & !DRAINING_BIT) == 1 {
+        if (prev & COUNT_MASK) == 1 {
             self.drain_notify.notify_waiters();
         }
     }
@@ -139,19 +139,35 @@ impl LeaseState {
                 records.push(UnconfirmedEffect { effect_id, reason });
             }
         }
-        self.tainted.store(true, Ordering::Release);
+        self.flight_state.fetch_or(TAINTED_BIT, Ordering::SeqCst);
+    }
+
+    fn first_unconfirmed_error(&self) -> HostedEffectError {
+        let first = self
+            .unconfirmed
+            .lock()
+            .ok()
+            .and_then(|records| records.first().cloned())
+            .unwrap_or_else(|| UnconfirmedEffect {
+                effect_id: UNKNOWN_EFFECT_ID.to_owned(),
+                reason: DEFAULT_UNCONFIRMED_REASON.to_owned(),
+            });
+        HostedEffectError::Unconfirmed {
+            effect_id: first.effect_id,
+            reason: first.reason,
+        }
     }
 }
 
 struct TaintOnUnwind<'a> {
-    tainted: &'a AtomicBool,
+    flight_state: &'a AtomicUsize,
     armed: bool,
 }
 
 impl Drop for TaintOnUnwind<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.tainted.store(true, Ordering::Release);
+            self.flight_state.fetch_or(TAINTED_BIT, Ordering::SeqCst);
         }
     }
 }
@@ -186,7 +202,6 @@ impl HostedEffectLease {
         Self {
             inner: Arc::new(LeaseState {
                 deadline,
-                tainted: AtomicBool::new(false),
                 flight_state: AtomicUsize::new(0),
                 drain_notify: Notify::new(),
                 unconfirmed: Mutex::new(Vec::new()),
@@ -245,13 +260,13 @@ impl HostedEffectLease {
     /// Returns the number of currently active in-flight hosted effect guards.
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.inner.flight_state.load(Ordering::Acquire) & !DRAINING_BIT
+        self.inner.flight_state.load(Ordering::Acquire) & COUNT_MASK
     }
 
     /// Returns `true` if any hosted effect on this lease ended without confirmation.
     #[must_use]
     pub fn is_tainted(&self) -> bool {
-        self.inner.tainted.load(Ordering::Acquire)
+        (self.inner.flight_state.load(Ordering::Acquire) & TAINTED_BIT) != 0
     }
 
     /// Returns a snapshot of all unconfirmed hosted effects recorded on this lease.
@@ -269,20 +284,7 @@ impl HostedEffectLease {
         if !self.is_tainted() {
             return Ok(());
         }
-        let first = self
-            .inner
-            .unconfirmed
-            .lock()
-            .ok()
-            .and_then(|records| records.first().cloned())
-            .unwrap_or_else(|| UnconfirmedEffect {
-                effect_id: UNKNOWN_EFFECT_ID.to_owned(),
-                reason: DEFAULT_UNCONFIRMED_REASON.to_owned(),
-            });
-        Err(HostedEffectError::Unconfirmed {
-            effect_id: first.effect_id,
-            reason: first.reason,
-        })
+        Err(self.inner.first_unconfirmed_error())
     }
 
     /// Transitions the lease to draining so no further hosted effects are admitted.
@@ -299,7 +301,7 @@ impl HostedEffectLease {
             let notified = self.inner.drain_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if (self.inner.flight_state.load(Ordering::SeqCst) & !DRAINING_BIT) == 0 {
+            if (self.inner.flight_state.load(Ordering::SeqCst) & COUNT_MASK) == 0 {
                 return;
             }
             notified.await;
@@ -315,7 +317,7 @@ impl HostedEffectLease {
     ) -> HostedEffectError {
         // Set taint on unwind if caller-provided conversions panic before recording details.
         let mut unwind_guard = TaintOnUnwind {
-            tainted: &self.inner.tainted,
+            flight_state: &self.inner.flight_state,
             armed: true,
         };
         let effect_id = normalize_or_default(&effect_id.into(), UNNAMED_EFFECT_ID);
@@ -341,8 +343,10 @@ impl HostedEffectLease {
             return Err(HostedEffectError::InvalidEffectId);
         }
         let effect_id = trimmed.to_owned();
-        self.ensure_untainted()?;
-        if !self.inner.try_acquire_in_flight() {
+        if let Err(state) = self.inner.try_acquire_in_flight() {
+            if (state & TAINTED_BIT) != 0 {
+                return Err(self.inner.first_unconfirmed_error());
+            }
             return Err(HostedEffectError::Draining);
         }
         if self.is_expired() {

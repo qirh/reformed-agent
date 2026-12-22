@@ -225,6 +225,8 @@ fn classify_error_text_rejects_false_positive_fullness_and_unrelated_errors() {
         "ring buffer full while flushing",
         "invalid config: no spaces allowed",
         "/mnt/aerofs/config.yaml: not found",
+        "/tmp/test_erofs/config.yaml: not found",
+        "check_disk_full: invalid input",
         "zerofs mount failed",
         "xenospc handler error",
         "redquoted field value",

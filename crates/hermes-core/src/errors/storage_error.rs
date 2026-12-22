@@ -198,14 +198,18 @@ const fn classify_io_error_kind(kind: io::ErrorKind) -> Option<StorageFailureKin
     }
 }
 
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn contains_ascii_phrase(haystack: &str, phrase: &str) -> bool {
     let bytes = haystack.as_bytes();
     let mut offset = 0;
     while let Some(pos) = haystack[offset..].find(phrase) {
         let start = offset + pos;
         let end = start + phrase.len();
-        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
         if left_ok && right_ok {
             return true;
         }
