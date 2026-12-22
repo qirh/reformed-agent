@@ -75,6 +75,8 @@ fn non_matching_tools_are_excluded_and_individual_field_weights_score_and_rank()
         ("alpha", "mcp_alpha_only"),
         ("beta", "mcp_second"),
         ("gamma", "mcp_third"),
+        ("MCP_SECOND", "mcp_second"),
+        ("a beta", "mcp_second"),
     ] {
         let req = McpSelectionRequest::new(query, &empty_pins);
         let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);

@@ -415,6 +415,23 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Borrow only the available definitions in scope. The callback holds the read
+    /// lock, so it must not call back into the registry.
+    pub(crate) fn with_scoped_definitions<R>(
+        &self,
+        scope: &HashSet<String>,
+        read: impl FnOnce(Vec<&ToolSchema>, usize) -> R,
+    ) -> R {
+        let inner = self.inner.read_or_recover();
+        let definitions = scope
+            .iter()
+            .filter_map(|name| inner.tools.get(name))
+            .filter(|entry| (entry.check_fn)())
+            .map(|entry| &entry.schema)
+            .collect();
+        read(definitions, inner.global_max_result_size_chars)
+    }
+
     /// Dispatch a tool call by name, catching all errors.
     ///
     /// On success, returns the tool result string.

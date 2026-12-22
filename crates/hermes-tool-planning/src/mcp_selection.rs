@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use hermes_config::GatewayConfig;
 use hermes_core::ToolSchema;
-use hermes_tools::mcp_gateway::{is_mcp_gateway_registered, is_mcp_server_tool};
+use hermes_tools::mcp_gateway::{is_mcp_gateway_registered, is_mcp_server_tool, query_tokens};
 use hermes_tools::ToolRegistry;
 
 use crate::resolve_platform_tool_schemas;
@@ -118,7 +118,7 @@ fn pick_lossless_mcp_tools(
     let (mut selected, unpinned): (Vec<ToolSchema>, Vec<ToolSchema>) = candidates
         .into_iter()
         .partition(|schema| request.pinned_tools.contains(&schema.name));
-    let tokens = tokenize_query(request.query);
+    let tokens = query_tokens(request.query);
     let normalized_query = request.query.trim().to_lowercase();
     let mut ranked: Vec<(usize, ToolSchema)> = unpinned
         .into_iter()
@@ -153,21 +153,6 @@ fn pick_lossless_mcp_tools(
         added_unpinned += 1;
     }
     selected
-}
-
-fn tokenize_query(query: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut tokens = Vec::new();
-    for raw in query.split(|c: char| !c.is_alphanumeric()) {
-        if raw.is_empty() {
-            continue;
-        }
-        let lower = raw.to_lowercase();
-        if seen.insert(lower.clone()) {
-            tokens.push(lower);
-        }
-    }
-    tokens
 }
 
 fn score_candidate(schema: &ToolSchema, normalized_query: &str, tokens: &[String]) -> usize {

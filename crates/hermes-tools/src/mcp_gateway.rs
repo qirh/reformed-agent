@@ -32,6 +32,7 @@ pub type McpGatewayScope = Arc<dyn Fn(&ToolRegistry) -> HashSet<String> + Send +
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchDetail {
+    Auto,
     Full,
     Index,
 }
@@ -77,7 +78,7 @@ pub fn register_mcp_gateway(registry: &ToolRegistry, servers: &[String], scope: 
             "detail": {
                 "type": "string",
                 "enum": ["full", "index"],
-                "description": "search: 'full' (default, lossless) or 'index' (compact cards)"
+                "description": "search: 'full' (lossless) or 'index' (compact). Defaults to full unless too large. Use inspect for complete definitions."
             },
             "tool": {
                 "type": "string",
@@ -186,11 +187,17 @@ impl ToolHandler for McpGateway {
                     .and_then(Value::as_u64)
                     .map_or(DEFAULT_LIMIT, |n| (n as usize).clamp(1, MAX_LIMIT));
                 let detail = parse_search_detail(params.get("detail"))?;
-                Ok(search(&registry, &scope, query, limit, detail).to_string())
+                Ok(
+                    registry.with_scoped_definitions(&scope, |schemas, max_chars| {
+                        search(schemas, query, limit, detail, max_chars)
+                    }),
+                )
             }
             Some("inspect") => {
                 let requested = parse_inspect_names(&params)?;
-                Ok(inspect(&registry, &scope, &requested).to_string())
+                Ok(registry.with_scoped_definitions(&scope, |schemas, _| {
+                    inspect(schemas, &requested).to_string()
+                }))
             }
             Some("call") => execute_call(&registry, &scope, &params).await,
             _ => Err(ToolError::InvalidParams(
@@ -233,7 +240,7 @@ async fn execute_call(
 
 fn parse_search_detail(raw: Option<&Value>) -> Result<SearchDetail, ToolError> {
     match raw {
-        None | Some(Value::Null) => Ok(SearchDetail::Full),
+        None | Some(Value::Null) => Ok(SearchDetail::Auto),
         Some(Value::String(mode)) if mode == "full" => Ok(SearchDetail::Full),
         Some(Value::String(mode)) if mode == "index" => Ok(SearchDetail::Index),
         _ => Err(ToolError::InvalidParams(
@@ -285,71 +292,93 @@ fn parse_inspect_names(params: &Value) -> Result<Vec<String>, ToolError> {
     Ok(names)
 }
 
-fn query_tokens(query: &str) -> Vec<String> {
+/// Share query terms across direct selection and gateway discovery. Keep
+/// qualified identifiers whole so the common `mcp` prefix is never a hit.
+pub fn query_tokens(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut tokens = Vec::new();
-    for raw in query.split(|c: char| !c.is_alphanumeric()) {
-        if raw.is_empty() {
-            continue;
-        }
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_') {
         let lower = raw.to_lowercase();
-        if seen.insert(lower.clone()) {
-            tokens.push(lower);
+        let qualified = lower.starts_with("mcp_");
+        for part in lower.split(|c| !qualified && c == '_') {
+            if !part.is_empty() && seen.insert(part.to_owned()) {
+                tokens.push(part.to_owned());
+            }
         }
+    }
+    // Retain single-character queries, but ignore stray ASCII initials or
+    // digits alongside a more specific term. A single CJK character is useful.
+    if tokens.iter().any(|t| t.len() > 1 && t != "mcp") {
+        tokens.retain(|t| t.len() > 1 && t != "mcp");
     }
     tokens
 }
 
-fn sorted_parameter_names(schema: &ToolSchema) -> Vec<String> {
-    let mut names: Vec<String> = schema
-        .parameters
-        .properties
-        .as_ref()
-        .map(|props| props.keys().cloned().collect())
-        .unwrap_or_default();
-    names.sort();
-    names
-}
-
-fn search_score(schema: &ToolSchema, tokens: &[String], param_names: &[String]) -> usize {
+fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
     if tokens.is_empty() {
         return 0;
     }
-    let name_lower = schema.name.to_lowercase();
-    let desc_lower = schema.description.to_lowercase();
-    let params_lower = param_names.join(" ").to_lowercase();
-    let mut score = 0usize;
+    let name = schema.name.to_lowercase();
+    let description = schema.description.to_lowercase();
+    let params: Vec<_> = schema
+        .parameters
+        .properties
+        .iter()
+        .flat_map(|map| map.keys())
+        .map(|key| key.to_lowercase())
+        .collect();
+    let mut score = 0;
     for token in tokens {
-        let mut matched = false;
-        if name_lower.contains(token.as_str()) {
-            score += 4;
-            matched = true;
-        }
-        if params_lower.contains(token.as_str()) {
-            score += 2;
-            matched = true;
-        }
-        if !matched && desc_lower.contains(token.as_str()) {
+        let by_name = name.contains(token);
+        let by_param = params.iter().any(|param| param.contains(token));
+        score += usize::from(by_name) * 4 + usize::from(by_param) * 2;
+        if !by_name && !by_param && description.contains(token) {
             score += 1;
         }
     }
     score
 }
 
-fn index_card(schema: &ToolSchema, param_names: Vec<String>) -> Value {
+// Keep complete names only. A clipped name would point to a different argument.
+fn preview_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut available = 224usize;
+    names
+        .take_while(|name| {
+            if let Some(left) = available.checked_sub(name.len() + 3) {
+                available = left;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+fn index_card(schema: &ToolSchema) -> Value {
     let mut chars = schema.description.chars();
     let summary: String = chars.by_ref().take(INDEX_SUMMARY_CHARS).collect();
-    let truncated = chars.next().is_some();
-    let schema_bytes = serde_json::to_vec(&schema.parameters).map_or(0, |buf| buf.len());
+    let mut keys: Vec<_> = schema
+        .parameters
+        .properties
+        .iter()
+        .flat_map(|map| map.keys())
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
     let required = schema.parameters.required.as_deref().unwrap_or(&[]);
+    let params = preview_names(keys.iter().copied());
+    let needed = preview_names(required.iter().map(String::as_str));
+    let truncated =
+        chars.next().is_some() || params.len() != keys.len() || needed.len() != required.len();
+    let schema_bytes = serde_json::to_vec(&schema.parameters).map_or(0, |buf| buf.len());
     json!({
         "name": schema.name,
         "summary": summary,
         "truncated": truncated,
         "description_bytes": schema.description.len(),
         "schema_bytes": schema_bytes,
-        "parameter_names": param_names,
-        "required": required,
+        "parameter_names": params,
+        "required": needed,
     })
 }
 
@@ -363,48 +392,44 @@ fn lossless_entry(schema: &ToolSchema) -> Value {
 
 /// The tools in `scope` matching most of `query`'s tokens, then by name.
 fn search(
-    registry: &ToolRegistry,
-    scope: &HashSet<String>,
+    schemas: Vec<&ToolSchema>,
     query: &str,
     limit: usize,
     detail: SearchDetail,
-) -> Value {
+    max_chars: usize,
+) -> String {
     let tokens = query_tokens(query);
-    let mut hits: Vec<(usize, ToolSchema, Vec<String>)> = registry
-        .get_definitions()
+    let mut hits: Vec<_> = schemas
         .into_iter()
-        .filter(|schema| scope.contains(&schema.name))
         .filter_map(|schema| {
-            let param_names = sorted_parameter_names(&schema);
-            let score = search_score(&schema, &tokens, &param_names);
-            (tokens.is_empty() || score > 0).then_some((score, schema, param_names))
+            let score = search_score(schema, &tokens);
+            (tokens.is_empty() || score > 0).then_some((score, schema))
         })
         .collect();
-    hits.sort_by(|(a, x, _), (b, y, _)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
+    hits.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
     let total = hits.len();
-    let tools: Vec<Value> = hits
+    hits.truncate(limit);
+
+    if detail != SearchDetail::Index {
+        let tools: Vec<_> = hits
+            .iter()
+            .map(|(_, schema)| lossless_entry(schema))
+            .collect();
+        let full = json!({"tools": tools, "total": total, "detail": "full"}).to_string();
+        if detail == SearchDetail::Full || full.chars().count() <= max_chars {
+            return full;
+        }
+    }
+    let cards: Vec<_> = hits
         .into_iter()
-        .take(limit)
-        .map(|(_, schema, param_names)| match detail {
-            SearchDetail::Full => lossless_entry(&schema),
-            SearchDetail::Index => index_card(&schema, param_names),
-        })
+        .map(|(_, schema)| index_card(schema))
         .collect();
-    let mode = match detail {
-        SearchDetail::Full => "full",
-        SearchDetail::Index => "index",
-    };
-    json!({ "tools": tools, "total": total, "detail": mode })
+    json!({"tools": cards, "total": total, "detail": "index"}).to_string()
 }
 
 /// Fetch exact, untruncated descriptions and input schemas for specific in-scope tools.
-fn inspect(registry: &ToolRegistry, scope: &HashSet<String>, requested: &[String]) -> Value {
-    let by_name: HashMap<String, ToolSchema> = registry
-        .get_definitions()
-        .into_iter()
-        .filter(|schema| scope.contains(&schema.name))
-        .map(|schema| (schema.name.clone(), schema))
-        .collect();
+fn inspect(schemas: Vec<&ToolSchema>, requested: &[String]) -> Value {
+    let by_name: HashMap<_, _> = schemas.into_iter().map(|s| (&s.name, s)).collect();
     let mut tools = Vec::new();
     let mut missing = Vec::new();
     for name in requested {

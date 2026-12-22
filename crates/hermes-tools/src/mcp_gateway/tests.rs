@@ -148,6 +148,20 @@ async fn search_ranks_matching_tools_and_returns_their_schemas() {
 }
 
 #[tokio::test]
+async fn search_by_tool_name_ignores_the_common_prefix() {
+    let registry = gateway_registry();
+    for (query, name) in [
+        ("MCP_GITHUB_CREATE_ISSUE", "mcp_github_create_issue"),
+        ("mcp_docs_search", "mcp_docs_search"),
+        ("a documentation", "mcp_docs_search"),
+    ] {
+        let found = gateway(&registry, json!({"action":"search", "query":query})).await;
+        assert_eq!(found["total"], 1, "{query}");
+        assert_eq!(found["tools"][0]["name"], name);
+    }
+}
+
+#[tokio::test]
 async fn search_without_a_query_lists_the_scope_only() {
     let registry = gateway_registry();
     let found = gateway(&registry, json!({"action": "search", "limit": 2})).await;
@@ -425,6 +439,71 @@ fn register_with_schema(
         "x",
         None,
     );
+}
+
+#[tokio::test]
+async fn wide_schemas_use_bounded_cards_and_stay_available_verbatim() {
+    let registry = ToolRegistry::new();
+    let name = "mcp_books_wide";
+    let keys: Vec<_> = (0..320)
+        .map(|n| format!("{n:03}_{}", "字段".repeat(45)))
+        .collect();
+    let properties: serde_json::Map<_, _> = keys
+        .iter()
+        .map(|key| (key.clone(), json!({"type":"string"})))
+        .collect();
+    let schema: JsonSchema = serde_json::from_value(json!({
+        "type":"object", "properties":properties, "required":keys
+    }))
+    .unwrap();
+    register_with_schema(&registry, name, "mcp-books", "Ledger", schema.clone());
+    register_mcp_gateway(
+        &registry,
+        &["books".into()],
+        Arc::new(move |_| [name.into()].into()),
+    );
+    let found = gateway(&registry, json!({"action":"search"})).await;
+    let index = gateway(&registry, json!({"action":"search","detail":"index"})).await;
+    assert!(index.to_string().len() < 1_500);
+    assert_eq!(found, index);
+    assert_eq!(index["total"], 1);
+    let card = &index["tools"][0];
+    assert_eq!(card["truncated"], true);
+    assert_eq!(
+        card["schema_bytes"],
+        serde_json::to_vec(&schema).unwrap().len()
+    );
+    for field in ["parameter_names", "required"] {
+        assert!(card[field].as_array().unwrap().is_empty());
+    }
+    let inspect = gateway(&registry, json!({"action":"inspect","tool":name})).await;
+    let full = gateway(&registry, json!({"action":"search","detail":"full"})).await;
+    assert_eq!(inspect["tools"][0]["parameters"], json!(schema));
+    assert!(full.to_string().chars().count() > 50_000);
+    assert_eq!(full["tools"], inspect["tools"]);
+}
+
+#[test]
+fn search_terms_preserve_identifiers_and_non_ascii_characters() {
+    assert_eq!(
+        query_tokens("MCP a 1 账 账 mcp_账_query!"),
+        ["账", "mcp_账_query"]
+    );
+    assert_eq!(query_tokens("a A 1"), ["a", "1"]);
+    assert_eq!(
+        query_tokens("name_scope - 12 name"),
+        ["name", "scope", "12"]
+    );
+    assert_eq!(query_tokens("MCP"), ["mcp"]);
+    assert!(query_tokens("_ !").is_empty());
+}
+
+#[test]
+fn card_fields_fit_whole_names_with_framing() {
+    let exact = "é".repeat(109);
+    let names = [exact.as_str(), "", "more"];
+    assert_eq!(preview_names(names.into_iter()), &names[..2]);
+    assert!(preview_names(["x".repeat(222).as_str()].into_iter()).is_empty());
 }
 
 #[tokio::test]

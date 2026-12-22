@@ -392,24 +392,7 @@ async fn measure_direct_selection_and_two_stage_gateway_losslessly() {
         serde_json::from_value(sg_inspect_json["tools"][0]["parameters"].clone()).expect("schema");
     assert_eq!(sg_params, s_orig["mcp_schema2_query_23"].parameters);
 
-    println!(
-        "MCP_LOSSLESS_MEASURE large_desc: direct_base={d_base}B direct_k3={}B \
-         ({}B mcp) gw_schema={g_prompt_mcp_only}B gw_index={}B gw_inspect1={}B",
-        d_sel3.total_json_bytes,
-        d_sel3.mcp_json_bytes,
-        g_index_resp.len(),
-        g_inspect_resp.len()
-    );
-    println!(
-        "MCP_LOSSLESS_MEASURE large_schema: direct_base={s_base}B direct_k3={}B \
-         ({}B mcp) gw_schema={g_prompt_mcp_only}B gw_index10={}B gw_inspect1={}B",
-        s_sel3.total_json_bytes,
-        s_sel3.mcp_json_bytes,
-        sg_index_resp.len(),
-        sg_inspect_resp.len()
-    );
-
-    // Prove >85% reduction on both direct k=3 and 2-stage gateway with 0 data loss.
+    assert!(g_index_resp.len() < d_base / 15);
     assert!(d_sel3.total_json_bytes < d_base / 5);
     assert!(s_sel3.total_json_bytes < s_base / 5);
     assert!(sg_index_resp.len() < s_base / 15);
