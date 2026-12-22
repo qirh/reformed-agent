@@ -307,6 +307,19 @@ fn a_profile_choice_names_the_earlier_home_when_it_exists() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_dangling_settings_entry_prevents_silent_profile_switches() {
+    with_clean_home(|user_home| {
+        let own = user_home.join(DEFAULT_HOME_DIR);
+        std::fs::create_dir(&own).unwrap();
+        std::os::unix::fs::symlink("missing", own.join("config.yaml")).unwrap();
+        with_data(&user_home.join(EARLIER_HOME_DIR));
+        select_home_at_start().unwrap();
+        assert_eq!(hermes_home(), own);
+    });
+}
+
 #[test]
 fn an_adopted_earlier_home_is_named_with_how_to_move_it() {
     with_clean_home(|user_home| {

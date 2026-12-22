@@ -1198,20 +1198,55 @@ fn implicit_profile_link_leaves_an_upstream_profile_untouched() {
 #[cfg(windows)]
 #[test]
 fn powershell_preserves_unreadable_profile_entries_and_reports_other_errors() {
-    // Exercise the same checks before and after installation without changing any ACL.
+    let tree = TempTree::new("profile-discovery");
     let checks = r#"
-. ./scripts/install.ps1 -HermesHome .
+. ./scripts/install.ps1 -HermesHome $env:INSTALL_FIXTURE
+$current = Join-Path $env:INSTALL_FIXTURE current
+$earlier = Join-Path $env:INSTALL_FIXTURE earlier
+$marker = Join-Path $current config.yaml
+function Confirm-Home($Expected) {
+    $selected = Resolve-ProfileHome -Current $current -Earlier $earlier
+    if ($selected -cne $Expected) { throw "Unexpected profile $selected" }
+}
+Confirm-Home $current
+New-Item -ItemType Directory -Path $current, $earlier | Out-Null
+Set-Content -LiteralPath (Join-Path $earlier config.yaml) -Value 'earlier'
+Confirm-Home $earlier
+Set-Content -LiteralPath $marker -Value 'current'
+Confirm-Home $current
+if ((Resolve-ProfileHome -Selected $earlier -Current $current -Earlier $earlier) -cne $earlier) {
+    throw 'Ignored explicit choice'
+}
+
+# Block both attribute lookup and the directory enumeration fallback inside the fixture.
+function Deny-Probe($Path, $Right) {
+    $acl = Get-Acl -LiteralPath $Path
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, $Right, 'Deny'))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+$folderAcl = Get-Acl -LiteralPath $current
+$fileAcl = Get-Acl -LiteralPath $marker
+try {
+    Deny-Probe $marker ReadAttributes
+    Deny-Probe $current ListDirectory
+    try {
+        Test-Path -LiteralPath $marker -ErrorAction Stop
+        throw 'Expected a genuine permission error'
+    } catch [UnauthorizedAccessException] {}
+    Confirm-Home $current
+    $leaf = Test-ProfileEntry -Path $marker -PathType Leaf
+    if ($leaf -isnot [bool] -or -not $leaf) { throw 'Lost the unreadable settings file' }
+} finally {
+    Set-Acl -LiteralPath $current -AclObject $folderAcl
+    Set-Acl -LiteralPath $marker -AclObject $fileAcl
+}
+if ((Get-Content -LiteralPath $marker) -cne 'current') { throw 'Changed the settings file' }
+
 function Test-Path {
     [CmdletBinding()]
     param([string]$LiteralPath, [string]$PathType)
-    if ($LiteralPath -eq 'missing') { return $false }
-    if ($LiteralPath -eq 'broken') { throw [IO.IOException]::new('read failure') }
-    throw [UnauthorizedAccessException]::new('access denied')
-}
-
-foreach ($kind in 'Any', 'Leaf', 'Container') {
-    if (-not (Test-ProfileEntry -Path existing -PathType $kind)) { throw "lost $kind" }
-    if (Test-ProfileEntry -Path missing -PathType $kind) { throw "invented $kind" }
+    throw [IO.IOException]::new('read failure')
 }
 try {
     Test-ProfileEntry -Path broken
@@ -1222,6 +1257,7 @@ try {
 }
 "#;
     let output = Command::new("pwsh")
+        .env("INSTALL_FIXTURE", tree.path())
         .current_dir(repo_root())
         .args(["-NoProfile", "-NonInteractive", "-Command", checks])
         .output()

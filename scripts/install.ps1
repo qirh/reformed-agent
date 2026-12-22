@@ -116,14 +116,27 @@ function Resolve-LocalPath {
     return $resolved
 }
 
+$script:ProfileFiles = @('config.yaml', 'cli-config.yaml', 'gateway.json', 'state.db', 'auth.json')
+
 function Test-ProfileEntry {
     param([string]$Path, [string]$PathType = 'Any')
     try {
-        Test-Path -LiteralPath $Path -PathType $PathType -ErrorAction Stop
+        return (Test-Path -LiteralPath $Path -PathType $PathType -ErrorAction Stop)
     } catch [System.UnauthorizedAccessException] {
         # Inaccessible settings still belong to an existing profile.
         return $true
     }
+}
+
+function Resolve-ProfileHome {
+    param([string]$Selected, [string]$Current, [string]$Earlier)
+    if (-not [string]::IsNullOrWhiteSpace($Selected)) { return $Selected }
+    foreach ($candidate in $Current, $Earlier) {
+        foreach ($entry in $script:ProfileFiles + @('.env', 'profiles')) {
+            if (Test-ProfileEntry -Path (Join-Path $candidate $entry)) { return $candidate }
+        }
+    }
+    return $Current
 }
 
 function Invoke-VerifiedWebRequest {
@@ -454,19 +467,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     # its earlier home whilst the new one holds no profile. Nothing is moved.
     $earlierHome = Join-Path $homeRoot '.hermes-agent-ultra'
     $newHome = Join-Path $homeRoot '.reformed-agent'
-    $profileFiles = @('config.yaml', 'cli-config.yaml', 'gateway.json', 'state.db', 'auth.json')
-    $rawHermesHome = if ($explicitHome) {
-        $HermesHome
-    } elseif (Test-ProfileEntry -Path $earlierHome -PathType Container) {
-        $markers = $profileFiles + @('.env', 'profiles')
-        if ($markers | Where-Object { Test-ProfileEntry -Path (Join-Path $newHome $_) }) {
-            $newHome
-        } else {
-            $earlierHome
-        }
-    } else {
-        $newHome
-    }
+    $rawHermesHome = Resolve-ProfileHome -Selected $HermesHome -Current $newHome -Earlier $earlierHome
     $resolvedHermesHome = Resolve-LocalPath -Path $rawHermesHome
     $installLegacy = $LegacyAlias.IsPresent -or (Test-Truthy $env:INSTALL_LEGACY_ALIAS)
     $skipPathUpdate = $NoModifyPath.IsPresent -or (Test-Truthy $env:HERMES_NO_MODIFY_PATH)
@@ -618,7 +619,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $profileSelected = $false
             Write-Output 'This archive uses the earlier CLI profile. Set HERMES_HOME to select a profile for both the installer and the CLI.'
         } elseif (-not $profileSelected) {
-            foreach ($marker in $profileFiles) {
+            foreach ($marker in $script:ProfileFiles) {
                 if (Test-ProfileEntry -Path (Join-Path $resolvedHermesHome $marker) -PathType Leaf) {
                     $profileSelected = $true
                     break

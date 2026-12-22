@@ -209,9 +209,10 @@ const HOME_DATA_MARKERS: [&str; 7] = [
 ];
 
 fn holds_data(home: &Path) -> bool {
+    // A dangling or inaccessible entry is not evidence that the profile is empty.
     HOME_DATA_MARKERS
         .iter()
-        .any(|marker| home.join(marker).exists())
+        .any(|marker| !absent(&home.join(marker)))
 }
 
 /// ` Your earlier home ...` when `~/.hermes-agent-ultra` exists, else empty.
