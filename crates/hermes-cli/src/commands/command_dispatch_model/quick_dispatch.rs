@@ -482,8 +482,7 @@ fn implicit_prompt_editor(dir: &std::path::Path, name: &str) -> Option<Command> 
     if !executable_editor(&binary) {
         return None;
     }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     // Check both sides of a symlink. A sticky ancestor such as /tmp is fine
     // above a private directory, never as the directory supplying the editor.
     for path in dir.ancestors().chain(binary.ancestors()) {
