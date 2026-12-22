@@ -340,6 +340,51 @@ fn incremental_flush_reports_a_missing_message_table() {
 }
 
 #[test]
+fn incremental_flush_validates_the_entire_active_tail_before_deleting() {
+    let initial = [
+        Message::user("first"),
+        Message::assistant("middle"),
+        Message::user("last"),
+    ];
+    let (_dir, store, conn) = setup_store();
+    save(&store, "damaged", &initial).unwrap();
+    let ids = active_ids(&conn, "damaged");
+    let id = ids[2];
+    conn.execute(
+        "UPDATE messages SET reasoning_content = CAST(x'ff' AS TEXT) WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    reset_audit(&conn);
+    let mut edited = initial.to_vec();
+    edited[2] = Message::assistant("different role");
+    for replacement in [
+        edited,
+        vec![Message::user("different")],
+        initial[..1].to_vec(),
+        initial[..2].to_vec(),
+        Vec::new(),
+    ] {
+        let error = save(&store, "damaged", &replacement)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("message {id}, column reasoning_content")));
+        assert_eq!(active_ids(&conn, "damaged"), ids);
+        assert_eq!(audit_counts(&conn), (0, 0));
+        assert_eq!(session_message_count(&conn, "damaged"), 3);
+    }
+    conn.execute(
+        "UPDATE messages SET reasoning_content = NULL WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    save(&store, "damaged", &initial[..1]).unwrap();
+    assert_eq!(active_ids(&conn, "damaged"), &ids[..1]);
+    assert_eq!(audit_counts(&conn), (0, 2));
+    assert_fts_integrity(&conn);
+}
+
+#[test]
 fn incremental_flush_propagates_read_and_delete_errors() {
     let (_dir, store, conn) = setup_store();
     let initial = vec![Message::user("alpha"), Message::assistant("bravo")];

@@ -727,21 +727,16 @@ impl SessionPersistence {
             .transpose()
     }
 
-    fn row_matches_message(row: &rusqlite::Row<'_>, message: &Message) -> rusqlite::Result<bool> {
-        let calls = Self::serialize_tool_calls(message)
-            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-        let expected = [
-            Some(Self::stored_role(message.role)),
-            message.content.as_deref(),
-            message.tool_call_id.as_deref(),
-            message.name.as_deref(),
-            calls.as_deref(),
-            message.reasoning_content.as_deref(),
-        ];
-        for (offset, value) in expected.iter().enumerate() {
+    fn row_matches_message(
+        row: &rusqlite::Row<'_>,
+        message: Option<&Message>,
+    ) -> rusqlite::Result<bool> {
+        // Validate every field before replacing a row, even after the first mismatch.
+        let mut stored = [None; 6];
+        for (offset, value) in stored.iter_mut().enumerate() {
             let index = offset + 1;
             let cell = row.get_ref(index)?;
-            let stored = match cell.as_str_or_null() {
+            *value = match cell.as_str_or_null() {
                 Ok(text) => text,
                 Err(error) => {
                     // Report where to repair the record without exposing its contents.
@@ -754,11 +749,21 @@ impl SessionPersistence {
                     ));
                 }
             };
-            if stored != *value {
-                return Ok(false);
-            }
         }
-        Ok(true)
+        let Some(message) = message else {
+            return Ok(false);
+        };
+        let calls = Self::serialize_tool_calls(message)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        let expected = [
+            Some(Self::stored_role(message.role)),
+            message.content.as_deref(),
+            message.tool_call_id.as_deref(),
+            message.name.as_deref(),
+            calls.as_deref(),
+            message.reasoning_content.as_deref(),
+        ];
+        Ok(stored == expected)
     }
 
     /// Return `(matched_prefix_len, first_diverged_active_row_id)` in `id` order.
@@ -773,17 +778,16 @@ impl SessionPersistence {
         )?;
         let mut rows = stmt.query([session_id])?;
         let mut matched = 0;
-        for message in messages {
-            let Some(row) = rows.next()? else {
-                return Ok((matched, None));
-            };
-            if !Self::row_matches_message(row, message)? {
-                return Ok((matched, Some(row.get(0)?)));
+        let mut diverged = None;
+        while let Some(row) = rows.next()? {
+            let message = messages.get(matched).filter(|_| diverged.is_none());
+            if Self::row_matches_message(row, message)? {
+                matched += 1;
+            } else if diverged.is_none() {
+                diverged = Some(row.get(0)?);
             }
-            matched += 1;
         }
-        let trailing_id = rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()?;
-        Ok((matched, trailing_id))
+        Ok((matched, diverged))
     }
 
     /// Compare every persisted field in the same transaction that archives the rows.
