@@ -485,7 +485,7 @@ async fn decoding_key_for_token(
     kid: Option<&str>,
     jwks_or_key: &str,
 ) -> Result<jsonwebtoken::DecodingKey, CronError> {
-    jwt::decoding_key_for_token_with_alg(kid, jwks_or_key, jsonwebtoken::Algorithm::RS256).await
+    jwt::decoding_key_for_token_with_alg(kid, jwks_or_key, jsonwebtoken::Algorithm::EdDSA).await
 }
 
 #[cfg(all(test, unix))]
@@ -683,7 +683,9 @@ cron:
             (None, "fixture PEM".into(), "Chronos PEM key invalid:"),
         ];
         for (kid, source, diagnostic) in cases {
-            let Err(error) = decoding_key_for_token(kid, &source).await else {
+            let Err(error) =
+                jwt::decoding_key_for_token_with_alg(kid, &source, Algorithm::RS256).await
+            else {
                 panic!("unexpectedly accepted {source}");
             };
             assert!(
