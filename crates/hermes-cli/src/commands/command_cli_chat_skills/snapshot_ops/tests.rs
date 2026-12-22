@@ -169,7 +169,6 @@ fn snapshot_rejects_missing_and_damaged_gzip_trailers_before_publish() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn import_replaces_a_skill_that_cannot_be_hard_linked() {
     let dir = tempfile::tempdir().expect("root");
@@ -180,12 +179,17 @@ fn import_replaces_a_skill_that_cannot_be_hard_linked() {
     let archive = dir.path().join("skills.tar.gz");
     export_snapshot(&skills, &archive).expect("export");
     fs::write(&file, "original").expect("write original");
-    // NTFS allows 1024 links to one file.
-    for idx in 1..1024 {
-        fs::hard_link(&file, dir.path().join(format!("link-{idx}"))).expect("link");
-    }
-    fs::hard_link(&file, dir.path().join("over")).expect_err("the link limit is reached");
-    import_snapshot(&skills, &archive).expect("import without a hard link");
+    let stage = tempfile::tempdir_in(&skills).expect("stage");
+    let staged = extract_into_stage(File::open(&archive).unwrap(), stage.path()).unwrap();
+    commit_staged_snapshot(stage.path(), &skills, &staged, |_, _| {
+        Err(ErrorKind::Unsupported.into())
+    })
+    .expect("import without a hard link");
+    assert_eq!(fs::read(&file).expect("read skill"), b"replacement");
+
+    // Also exercise the native filesystem through the public entry point.
+    fs::write(&file, "changed again").unwrap();
+    import_snapshot(&skills, &archive).expect("import");
     assert_eq!(fs::read(&file).expect("read skill"), b"replacement");
 }
 
@@ -230,10 +234,10 @@ fn snapshot_restores_file_identity_when_link_creation_is_unavailable() {
     let stage = dir.path().join("stage");
     fs::create_dir(&skills).unwrap();
     fs::create_dir(&stage).unwrap();
-    for name in ["a", "b"] {
+    let originals = ["a", "b"].map(|name| {
         fs::write(skills.join(name), name).unwrap();
-        fs::hard_link(skills.join(name), dir.path().join(name)).unwrap();
-    }
+        (name, File::open(skills.join(name)).unwrap())
+    });
     fs::write(stage.join("a"), "replacement").unwrap();
     let staged = StagedSnapshot {
         dirs: BTreeSet::new(),
@@ -246,10 +250,12 @@ fn snapshot_restores_file_identity_when_link_creation_is_unavailable() {
     .unwrap_err();
     assert!(!err.to_string().contains("Rollback failed"), "{err}");
     assert!(!stage.join("a").exists());
-    for name in ["a", "b"] {
+    for (name, mut original) in originals {
         assert_eq!(fs::read_to_string(skills.join(name)).unwrap(), name);
-        fs::write(dir.path().join(name), "linked").unwrap();
-        assert_eq!(fs::read_to_string(skills.join(name)).unwrap(), "linked");
+        fs::write(skills.join(name), "restored").unwrap();
+        let mut content = String::new();
+        original.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "restored");
     }
     assert_eq!(fs::read_dir(skills).unwrap().count(), 2);
 }
