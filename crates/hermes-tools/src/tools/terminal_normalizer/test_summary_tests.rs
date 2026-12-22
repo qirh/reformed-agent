@@ -226,6 +226,12 @@ fn node_option_values_are_not_the_test_script() {
         0,
         "Tests: 1 failed",
     ));
+    for flag in ["-e", "--eval", "-p", "--print"] {
+        assert!(
+            !detect_hidden_test_failure(&format!("node {flag} jest"), 0, "Tests: 1 failed"),
+            "eval flag {flag}"
+        );
+    }
 }
 
 #[test]

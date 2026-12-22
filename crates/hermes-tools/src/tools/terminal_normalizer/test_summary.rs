@@ -248,7 +248,9 @@ fn skip_flags<'a>(exe: &str, mut words: &'a [String]) -> &'a [String] {
         if tok == "--" {
             return rest;
         }
-        if exe == "command" && matches!(tok, "-v" | "-V") {
+        if (exe == "command" && matches!(tok, "-v" | "-V"))
+            || (exe == "node" && matches!(tok, "-e" | "--eval" | "-p" | "--print"))
+        {
             return &[];
         }
         if !(tok.starts_with('-') || (exe == "env" && is_env_assignment(tok))) {
