@@ -182,10 +182,7 @@ pub struct RatatuiColors {
 impl RatatuiColors {
     /// Pick the more legible ink for the selection fill, independent of the canvas.
     pub(crate) fn selection_style(&self) -> Style {
-        let prefer_platinum = |r, g, b| {
-            let fill = luminance(r, g, b) + 0.05;
-            (luminance(229, 228, 226) + 0.05) / fill > fill / 0.05
-        };
+        let prefer_platinum = |r, g, b| prefers_platinum(luminance(r, g, b));
         let light_ink = match self.status_bar_strong {
             Color::Rgb(r, g, b) => prefer_platinum(r, g, b),
             Color::Indexed(index @ 16..=231) => {
@@ -215,6 +212,12 @@ impl RatatuiColors {
     }
 }
 
+fn prefers_platinum(fill: f64) -> bool {
+    // Black and platinum have equal contrast at this luminance. Prefer black on a tie.
+    let crossover = ((luminance(229, 228, 226) + 0.05) * 0.05).sqrt() - 0.05;
+    fill < crossover
+}
+
 fn luminance(r: u8, g: u8, b: u8) -> f64 {
     let linear = |channel: u8| {
         let c = f64::from(channel) / 255.0;
@@ -236,6 +239,9 @@ fn luminance(r: u8, g: u8, b: u8) -> f64 {
 pub struct ThemeStyles {
     pub user_input: StyleDef,
     pub assistant_response: StyleDef,
+    /// Optional label fill. The reply itself keeps the configured colour pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_label_bg: Option<String>,
     pub system_message: StyleDef,
     pub tool_call: StyleDef,
     pub tool_result: StyleDef,
@@ -336,10 +342,17 @@ impl Theme {
 
     /// Resolve all style definitions to ratatui Styles.
     pub fn resolved_styles(&self) -> ResolvedStyles {
+        let canvas = Style::default().bg(ThemeColors::parse_color(&self.colors.background));
+        let assistant_response = canvas.patch(self.styles.assistant_response.to_style());
+        let mut assistant_label = assistant_response;
+        if let Some(fill) = &self.styles.assistant_label_bg {
+            assistant_label = assistant_label.bg(ThemeColors::parse_color(fill));
+        }
         ResolvedStyles {
-            user_input: self.styles.user_input.to_style(),
-            assistant_response: self.styles.assistant_response.to_style(),
-            system_message: self.styles.system_message.to_style(),
+            user_input: canvas.patch(self.styles.user_input.to_style()),
+            assistant_response,
+            assistant_label,
+            system_message: canvas.patch(self.styles.system_message.to_style()),
             tool_call: self.styles.tool_call.to_style(),
             tool_result: self.styles.tool_result.to_style(),
             error: self.styles.error.to_style(),
@@ -352,6 +365,7 @@ impl Theme {
 pub struct ResolvedStyles {
     pub user_input: Style,
     pub assistant_response: Style,
+    pub assistant_label: Style,
     pub system_message: Style,
     pub tool_call: Style,
     pub tool_result: Style,

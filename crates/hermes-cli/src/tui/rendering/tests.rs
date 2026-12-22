@@ -26,6 +26,21 @@ fn palette_markdown_keeps_the_label_fill_off_the_reply_body() {
     let colors = theme.colors.to_ratatui_colors();
     let (_, _, label, _) = role_visuals(hermes_core::MessageRole::Assistant, &styles, &colors);
     assert_ne!(label.bg, Some(colors.background));
+    let mut state = TuiState {
+        stream_buffer: "Partial reply".into(),
+        ..TuiState::default()
+    };
+    let streamed = build_transcript_lines(&[], &mut state, &styles, &colors, 80);
+    assert_eq!(streamed[0].spans.len(), 2);
+    for span in &streamed[0].spans {
+        assert_eq!(span.style, label.add_modifier(Modifier::BOLD));
+    }
+    let reply = streamed[1]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("Partial reply"))
+        .unwrap();
+    assert_eq!(reply.style.bg, Some(colors.background));
     let lines = render_assistant_markdown_lines(
         "Overview\n# Heading\n- Item\n1. Next\n> Quote\nMore `code`",
         &styles,
@@ -36,6 +51,46 @@ fn palette_markdown_keeps_the_label_fill_off_the_reply_body() {
         if !span.content.trim().is_empty() {
             assert_eq!(span.style.bg, Some(colors.background), "{}", span.content);
         }
+    }
+}
+
+#[test]
+fn palette_custom_text_keeps_its_explicit_backdrop() {
+    use hermes_core::MessageRole;
+
+    let mut theme = crate::theme::default_theme();
+    for style in [
+        &mut theme.styles.user_input,
+        &mut theme.styles.assistant_response,
+        &mut theme.styles.system_message,
+    ] {
+        style.fg = Some("#000000".into());
+        style.bg = Some("#E5E4E2".into());
+    }
+    let styles = theme.resolved_styles();
+    let colors = theme.colors.to_ratatui_colors();
+    let check = |style: Style| {
+        assert_eq!(style.fg, Some(colors.background));
+        assert_eq!(style.bg, Some(colors.foreground));
+    };
+    let lines = render_assistant_markdown_lines("Intro\n- Item\n1. Next", &styles, &colors);
+    assert_eq!(lines.len(), 3);
+    for (line, text) in lines.iter().zip(["Intro", "Item", "Next"]) {
+        let span = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains(text))
+            .unwrap();
+        check(span.style);
+    }
+    for role in [
+        MessageRole::Assistant,
+        MessageRole::User,
+        MessageRole::System,
+    ] {
+        let (_, _, label, body) = role_visuals(role, &styles, &colors);
+        check(label);
+        check(body);
     }
 }
 
@@ -80,6 +135,8 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
         (Color::Indexed(231), black),
         (Color::Indexed(232), platinum),
         (Color::Indexed(240), platinum),
+        (Color::Indexed(242), platinum),
+        (Color::Indexed(243), black),
         (Color::Indexed(255), black),
     ] {
         colors.background = fill;

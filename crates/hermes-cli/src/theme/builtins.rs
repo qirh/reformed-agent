@@ -49,6 +49,7 @@ fn base(name: &str, canvas: &str, foreground: &str, muted: &str, accent: &str) -
                 ..text(foreground, None)
             },
             assistant_response: text(foreground, None),
+            assistant_label_bg: None,
             system_message: StyleDef {
                 italic: true,
                 ..text(muted, None)
@@ -66,7 +67,7 @@ fn base(name: &str, canvas: &str, foreground: &str, muted: &str, accent: &str) -
 fn dark(name: &str, status: &str, reply: Option<&str>, tool: Option<&str>) -> Theme {
     let mut theme = base(name, BLACK, PLATINUM, MUTED, GOLD);
     theme.colors.status_bar_bg = Some(status.into());
-    theme.styles.assistant_response.bg = reply.map(String::from);
+    theme.styles.assistant_label_bg = reply.map(String::from);
     theme.styles.tool_call.bg = tool.map(String::from);
     theme
 }
