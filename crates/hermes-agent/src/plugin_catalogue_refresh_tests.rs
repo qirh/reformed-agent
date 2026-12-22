@@ -241,8 +241,20 @@ async fn refresh_takes_16_mib_and_refuses_a_byte_more() {
         hosts: &hosts,
         loopback_http: true,
     };
-    refresh_from(&cache, &origin).await.unwrap();
+    let refreshed = refresh_from(&cache, &origin).await.unwrap();
     assert_eq!(std::fs::metadata(&cache).unwrap().len(), MAX_BYTES as u64);
+    assert_eq!(load_cached(&cache).unwrap(), Some(refreshed.catalogue));
+    std::fs::write(&cache, pad(MAX_BYTES + 1)).unwrap();
+    let error = load_cached(&cache).unwrap_err();
+    assert!(
+        error.contains("catalogue exceeds 16777216 bytes"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::metadata(&cache).unwrap().len(),
+        MAX_BYTES as u64 + 1
+    );
+
     std::fs::write(&cache, body()).unwrap();
     let over = format!("{uri}/over");
     let origin = Origin {

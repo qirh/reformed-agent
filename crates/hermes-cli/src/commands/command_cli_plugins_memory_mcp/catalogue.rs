@@ -4,9 +4,9 @@
 
 use hermes_agent::plugin_catalogue;
 
-const PLUGIN_CATALOGUE_MISSING: &str = "No plugin catalogue on this machine. `hermes plugins refresh` downloads it from hermes-agent.nousresearch.com on request.";
+const PLUGIN_CATALOGUE_MISSING: &str = "No plugin catalogue on this machine. `reformed plugins refresh` downloads it from hermes-agent.nousresearch.com on request.";
 
-/// How `hermes plugins` reaches the catalogue: where `refresh` fetches it
+/// How `reformed plugins` reaches the catalogue: where `refresh` fetches it
 /// from, and how every other action reads the cached copy, with no network.
 struct PluginCatalogueAccess<'a> {
     origin: plugin_catalogue::Origin<'a>,
@@ -18,7 +18,7 @@ impl PluginCatalogueAccess<'_> {
     fn read(&self) -> Result<Option<plugin_catalogue::Catalogue>, AgentError> {
         (self.cached)().map_err(|error| {
             AgentError::Config(format!(
-                "the plugin catalogue cannot be read ({error}); run `hermes plugins refresh` to fetch it again"
+                "the plugin catalogue cannot be read ({error}); run `reformed plugins refresh` to fetch it again"
             ))
         })
     }
@@ -51,7 +51,7 @@ fn plugin_catalogue_pin_change(repo: &str, old: &str, new: &str) -> String {
     format!("    {} -> {}{compare}", shown(old), shown(new))
 }
 
-/// `hermes plugins refresh`: fetch the catalogue, the only time it is fetched.
+/// `reformed plugins refresh`: fetch the catalogue, the only time it is fetched.
 async fn refresh_plugin_catalogue(access: &PluginCatalogueAccess<'_>) -> Result<(), AgentError> {
     let cache = plugin_catalogue::cache_path(&hermes_config::hermes_home());
     println!(
@@ -71,7 +71,7 @@ async fn refresh_plugin_catalogue(access: &PluginCatalogueAccess<'_>) -> Result<
     Ok(())
 }
 
-/// `hermes plugins search [term] [--json]` and `browse`, from the cache.
+/// `reformed plugins search [term] [--json]` and `browse`, from the cache.
 /// With no cache, `--json` prints an empty list and says why on stderr.
 fn search_plugin_catalogue(
     access: &PluginCatalogueAccess<'_>,
@@ -163,7 +163,7 @@ fn plugin_catalogue_table(entries: &[&plugin_catalogue::Entry]) -> String {
         .join("\n")
 }
 
-/// `hermes plugins show <name>` for a plugin that is not installed: its
+/// `reformed plugins show <name>` for a plugin that is not installed: its
 /// catalogue entry, or why it was removed. Whether there was one to show. A
 /// cache that is missing or cannot be read has none, and says nothing, so
 /// an unknown name reads as before.
@@ -224,7 +224,7 @@ fn show_plugin_catalogue_entry(access: &PluginCatalogueAccess<'_>, name: &str) -
     true
 }
 
-/// `hermes plugins install <name>`: the cached catalogue's entry, at the
+/// `reformed plugins install <name>`: the cached catalogue's entry, at the
 /// commit it pins. Only an Agent Plugins v1 portable package is installed,
 /// disabled, as upstream installs one.
 async fn install_from_plugin_catalogue(
@@ -243,7 +243,7 @@ async fn install_from_plugin_catalogue(
     let Some(catalogue) = access.read()? else {
         println!("{PLUGIN_CATALOGUE_MISSING}");
         println!(
-            "  Run `hermes plugins refresh`, then install '{}' again, or install from a URL or owner/repo.",
+            "  Run `reformed plugins refresh`, then install '{}' again, or install from a URL or owner/repo.",
             shown(name)
         );
         return Ok(());
@@ -261,8 +261,8 @@ async fn install_from_plugin_catalogue(
     let Some(entry) = catalogue.find(name) else {
         println!("  Plugin '{}' is not in the plugin catalogue.", shown(name));
         println!("  Try installing from a URL or GitHub repo instead:");
-        println!("    hermes plugins install https://github.com/user/repo");
-        println!("    hermes plugins install gh:user/repo");
+        println!("    reformed plugins install https://github.com/user/repo");
+        println!("    reformed plugins install gh:user/repo");
         return Ok(());
     };
     if let Some(removed) = catalogue.removed_match(&entry.name, Some(&entry.repo)) {
@@ -472,7 +472,7 @@ async fn update_from_plugin_catalogue(
         Ok(Some(false))
     };
     let Some(catalogue) = catalogue else {
-        return skip("a portable package, whose pinned commit is in the plugin catalogue; run `hermes plugins refresh` first".into());
+        return skip("a portable package, whose pinned commit is in the plugin catalogue; run `reformed plugins refresh` first".into());
     };
     let prior = hermes_agent::plugin_provenance::check(record, path, dir_name);
     let Some(recorded) = prior.entry.as_ref() else {

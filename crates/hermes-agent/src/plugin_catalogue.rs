@@ -1,6 +1,6 @@
 //! Upstream Hermes Agent's plugin catalogue, read by Reformed Agent.
 //!
-//! The catalogue is fetched only when a user runs `hermes plugins refresh`
+//! The catalogue is fetched only when a user runs `reformed plugins refresh`
 //! ([`refresh_from`]). Nothing fetches in the background. Every
 //! other command reads the cached copy ([`load_cached`]) with no network.
 //!

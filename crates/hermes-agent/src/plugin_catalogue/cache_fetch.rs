@@ -7,9 +7,32 @@ pub fn cache_path(hermes_home: &Path) -> PathBuf {
     hermes_home.join("cache").join("plugin-catalog.json")
 }
 
+// Apply the download limit to the bytes actually read, even if the cache grows.
+fn read_cache(path: &Path) -> std::io::Result<String> {
+    use std::io::{self, Read};
+
+    use hermes_config::pinned_dir::PinnedDir;
+
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = PinnedDir::open_existing(parent)?.ok_or(io::ErrorKind::NotFound)?;
+    let file = dir.open_regular_file(name)?;
+    let text = io::read_to_string(file.take(MAX_BYTES as u64 + 1))?;
+    if text.len() > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("catalogue exceeds {MAX_BYTES} bytes"),
+        ));
+    }
+    Ok(text)
+}
+
 /// The cached catalogue, read with no network; `None` when there is none.
 pub fn load_cached(cache_path: &Path) -> Result<Option<Catalogue>, String> {
-    match std::fs::read_to_string(cache_path) {
+    match read_cache(cache_path) {
         Ok(text) => Catalogue::parse(&text)
             .map(Some)
             .map_err(|error| format!("{}: {error}", cache_path.display())),

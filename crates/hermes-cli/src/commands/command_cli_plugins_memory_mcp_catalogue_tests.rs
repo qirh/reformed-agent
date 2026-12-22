@@ -1,4 +1,4 @@
-// Upstream's plugin catalogue through `hermes plugins`: refresh, search,
+// Upstream's plugin catalogue through `reformed plugins`: refresh, search,
 // show, and install and update by name, run in the isolated worker of
 // `command_cli_plugins_memory_mcp_coverage_gen.rs`. Every fixture is
 // synthetic, and the only network is a local mock server.
@@ -182,7 +182,7 @@ fn an_unreadable_catalogue_is_an_error_naming_refresh() {
     };
     assert_config_error(
         access.read().map(|_| ()),
-        "the plugin catalogue cannot be read (cache.json: not a plugin catalogue: EOF); run `hermes plugins refresh` to fetch it again",
+        "the plugin catalogue cannot be read (cache.json: not a plugin catalogue: EOF); run `reformed plugins refresh` to fetch it again",
     );
 }
 
@@ -258,12 +258,12 @@ fn plugin_catalogue_is_fetched_on_request_and_read_from_the_cache() {
         &stdout,
         &[
             // No catalogue yet: every action says how to get one.
-            "No plugin catalogue on this machine. `hermes plugins refresh` downloads it from hermes-agent.nousresearch.com on request.",
+            "No plugin catalogue on this machine. `reformed plugins refresh` downloads it from hermes-agent.nousresearch.com on request.",
             "\n[]\n",
             "Plugin 'handmade' is already installed.",
-            "  Run `hermes plugins refresh`, then install 'notes' again, or install from a URL or owner/repo.",
+            "  Run `reformed plugins refresh`, then install 'notes' again, or install from a URL or owner/repo.",
             "Plugin 'notes' not found.",
-            "    Skipped: a portable package, whose pinned commit is in the plugin catalogue; run `hermes plugins refresh` first.",
+            "    Skipped: a portable package, whose pinned commit is in the plugin catalogue; run `reformed plugins refresh` first.",
             // A plugin.yaml plugin is updated as before, catalogue or none.
             "  Checking updates for 'yamlonly'...\n    Skipped: plugin is not a git checkout.",
             "Checked 2 plugin(s); updated 0.",
@@ -311,6 +311,8 @@ fn plugin_catalogue_is_fetched_on_request_and_read_from_the_cache() {
             "  \u{2717} Not installed: 'old-notes' was removed from the plugin catalogue on 2026-09-28: Renamed to notes.",
             "  \u{2717} Not installed: 'gone' was removed from the plugin catalogue: no reason given",
             "  Plugin 'unlisted' is not in the plugin catalogue.",
+            "    reformed plugins install https://github.com/user/repo",
+            "    reformed plugins install gh:user/repo",
             "  Reformed Agent has the Mem0 memory provider built in; nothing to install.",
             "Plugin 'notes' is already installed.",
             // A package with no record is never updated.

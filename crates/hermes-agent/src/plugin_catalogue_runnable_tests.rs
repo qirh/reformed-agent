@@ -278,6 +278,8 @@ fn cache_path_is_in_the_home_s_cache_folder() {
 #[test]
 fn load_cached_reads_the_cache_without_the_network() {
     let dir = tempfile::tempdir().unwrap();
+    assert_eq!(load_cached(&cache_path(dir.path())), Ok(None));
+    assert!(!dir.path().join("cache").exists());
     let cache = dir.path().join("plugin-catalog.json");
     assert_eq!(load_cached(&cache), Ok(None));
     std::fs::write(
@@ -303,6 +305,23 @@ fn load_cached_reads_the_cache_without_the_network() {
     // A folder where the file should be cannot be read.
     let error = load_cached(dir.path()).unwrap_err();
     assert!(error.starts_with("cannot read "), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_catalogue_reads_a_regular_file_only() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let file = source.join("plugin-catalog.json");
+    std::fs::write(&file, json!({"entries": [entry_json("notes")]}).to_string()).unwrap();
+    let link = dir.path().join("alias.json");
+    symlink(&file, &link).unwrap();
+    assert!(load_cached(&link).is_err());
+    symlink(&source, dir.path().join("cache")).unwrap();
+    assert!(load_cached(&cache_path(dir.path())).is_err());
 }
 
 #[test]
