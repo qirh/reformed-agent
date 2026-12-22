@@ -189,13 +189,13 @@ pub(super) fn create_lock_file(dir: &Path, metadata: &LockHolderMetadata) -> io:
     let path = dir.join(UPDATE_LOCK_FILE);
     let payload = serialize_lock_holder(metadata);
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         let (dir_fd, mut file) = open_lock_for_create_unix(dir)?;
         write_new_lock_payload_in_dir(&dir_fd, &mut file, &payload)?;
         file
     };
     #[cfg(not(unix))]
-    let mut file = {
+    let file = {
         let mut file = open_lock_for_create(dir, &path)?;
         write_new_lock_payload(&path, &mut file, &payload)?;
         file
