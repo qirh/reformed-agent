@@ -4,7 +4,17 @@ use super::*;
 use crate::test_env_lock;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(key);
+    }
+    let out = cmd
         .arg("-C")
         .arg(dir)
         .args([
@@ -17,6 +27,11 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         ])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .expect("git output");
     assert!(out.status.success(), "git {args:?}: {out:?}");
@@ -60,8 +75,10 @@ fn text(words: &[&str], cwd: &Path, active: Option<&Active>) -> String {
 
 fn new_tree(root: &Path, name: &str) -> Active {
     match worktree(&args(&["new", name]), root, None).expect("worktree enter outcome") {
-        Outcome::Enter(tree, created) => {
+        Outcome::Enter(mut tree, created) => {
             assert!(created.contains("✓ Worktree created:"), "{created}");
+            // These fixtures model completed sessions.
+            drop(tree._lease.take().expect("locked ownership marker"));
             tree
         }
         other => panic!("expected a new tree, got {other:?}"),
@@ -95,6 +112,7 @@ fn status_shows_the_active_tree_and_unknown_subcommands_show_usage() {
     let tree = Active {
         path: root.join("t"),
         branch: "hermes/t".into(),
+        _lease: None,
     };
     let shown = text(&["SHOW"], &root, Some(&tree));
     assert!(shown.contains("Active worktree:") && shown.contains("Branch: hermes/t"));
@@ -380,8 +398,8 @@ fn worktree_config_checks_relative_non_utf8_and_corrupt_files() {
     assert!(!has_relative_include(
         format!("include.path\n{abs}\0other.key\nval\0").as_bytes()
     ));
-    assert!(mark_note(Ok(())).is_empty());
-    assert!(mark_note(Err("disk full".into())).contains("Could not mark"));
+    assert!(mark_note(None).is_empty());
+    assert!(mark_note(Some("disk full")).contains("Could not mark"));
 }
 
 struct PruneFixture {

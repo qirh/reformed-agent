@@ -174,6 +174,14 @@ User aliases take precedence over built-in short names, so naming an alias `sonn
 
 Commands support prefix matching: typing `/h` resolves to `/help`, `/mod` resolves to `/model`. When a prefix is ambiguous (matches multiple commands), the first match in registry order wins. Full command names and registered aliases always take priority over prefix matches.
 
+### Worktree scope
+
+A session keeps its worktree in use until it switches trees, starts another session or closes. Pruning skips trees in use by other sessions. It reports files or Git records it cannot check. Stop other programs writing to a tree before pruning it. Git can delete ignored files created after the final status check.
+
+Relative paths for project tools, including `cwd: "."`, start in the selected tree. Absolute paths still select the folder you name. The integrations, ops, harness and telemetry snapshots still describe the process folder.
+
+Desktop chats that allow workspace instructions also use their selected workspace for automatic coding mode, project memory and the code index. With coding tools available, a recognised project enables coding guidance and filters the skills shown.
+
 ## Messaging slash commands
 
 The messaging gateway supports the following built-in commands inside Telegram, Discord, Slack, WhatsApp, Signal, Email, Home Assistant, and Teams chats:

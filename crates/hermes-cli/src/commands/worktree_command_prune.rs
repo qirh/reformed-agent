@@ -65,19 +65,31 @@ fn locks_with_reasons_apply_only_to_their_worktree() {
 
 fn worktree_entries(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut entries: Vec<PathBuf> = match worktrees_dir(root) {
-        Some(dir) => std::fs::read_dir(dir)
-            .map(|dir| dir.filter_map(|e| e.ok().map(|e| e.path())).collect())
-            .unwrap_or_default(),
-        None if root.join(".worktrees").symlink_metadata().is_ok() => {
-            return Err(format!(
-                "✗ {} is not a folder in the repository.",
-                root.join(".worktrees").display()
-            ));
+        Some(dir) => super::entries(&dir)?,
+        None => {
+            let dir = root.join(".worktrees");
+            match dir.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => return Err(format!("Cannot inspect {}: {err}", dir.display())),
+                Ok(_) => {
+                    return Err(format!(
+                        "✗ {} is not a folder in the repository.",
+                        dir.display()
+                    ))
+                }
+            }
         }
-        None => Vec::new(),
     };
     entries.sort();
     Ok(entries)
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_worktree_metadata_is_not_an_empty_directory() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let error = worktree_entries(file.path()).unwrap_err();
+    assert!(error.contains("Cannot inspect"), "{error}");
 }
 
 fn resolve_trunk(root: &Path) -> Result<Option<&'static str>, String> {
@@ -147,18 +159,21 @@ pub(super) fn prune(root: &Path, active: Option<&Active>, dry_run: bool) -> Resu
         if active.as_ref() == Some(&canonical) || file {
             continue;
         }
-        prune_one(&ctx, &entry, &mut actions, &mut kept)?;
+        if let Err(err) = prune_one(&ctx, &entry, &mut actions, &mut kept) {
+            let name = entry.file_name().unwrap_or_default().to_string_lossy();
+            kept.push(format!("    {name}: {err}"));
+        }
     }
     let count = actions.len();
     let mut lines = actions;
     lines.push(match (count, dry_run) {
-        (0, _) => "  Nothing to reclaim: remaining trees carry real work.".to_string(),
+        (0, _) => "  Nothing to reclaim: no verified clean, unused trees.".to_string(),
         (n, true) => format!("  {n} action(s) planned."),
         (n, false) => format!("  {n} action(s) done."),
     });
     if !kept.is_empty() {
         lines.push(format!(
-            "  Preserved {} tree(s) with real work:",
+            "  Preserved or could not verify {} tree(s):",
             kept.len()
         ));
         lines.extend(kept);
@@ -192,14 +207,19 @@ pub(super) fn not_made_here(
     {
         return Some("Git operation in progress");
     }
-    let made = std::fs::read_to_string(admin.join(OWNER_MARK)).ok();
-    match made {
-        None => Some("not made by /worktree new"),
-        Some(made) if Some(made.trim_end()) != branch => {
-            Some("not on the branch /worktree new made")
-        }
-        Some(_) => None,
+    let Ok(mut file) = std::fs::File::open(admin.join(OWNER_MARK)) else {
+        return Some("not made by /worktree new");
+    };
+    if file.try_lock_shared().is_err() {
+        return Some("in use or cannot lock ownership marker");
     }
+    let mut made = String::new();
+    if std::io::Read::read_to_string(&mut file, &mut made).is_err()
+        || !branch.is_some_and(|branch| made.strip_suffix('\n') == Some(branch))
+    {
+        return Some("not on the branch /worktree new made");
+    }
+    None
 }
 
 /// Why `tree` must stay, or `None` when it is clean and merged.
@@ -217,10 +237,8 @@ fn judge(tree: &Path, trunk: Option<&str>) -> Result<Option<String>, String> {
     // `worktree remove` deletes ignored files, and the repository's
     // `status.showUntrackedFiles` could hide untracked ones, so both are
     // asked for. A status git cannot read counts as uncommitted work.
-    let args = ["--porcelain", "--ignored", "--untracked-files=normal"];
-    match read(tree, GitRead::Status, args, GIT_TIMEOUT)? {
-        (true, out) if out.is_empty() => {}
-        _ => return Ok(Some("uncommitted, untracked or ignored files".to_string())),
+    if !clean(tree)? {
+        return Ok(Some(DIRTY.to_string()));
     }
     let Some(trunk) = trunk else {
         return Ok(Some("no trunk to compare with".to_string()));
@@ -234,19 +252,41 @@ fn judge(tree: &Path, trunk: Option<&str>) -> Result<Option<String>, String> {
     Ok((!ok || !out.is_empty()).then(|| format!("commits not on {short}")))
 }
 
+const DIRTY: &str = "uncommitted, untracked or ignored files";
+
+fn clean(tree: &Path) -> Result<bool, String> {
+    let args = ["--porcelain", "--ignored", "--untracked-files=normal"];
+    let (ok, out) = read(tree, GitRead::Status, args, GIT_TIMEOUT)?;
+    Ok(ok && out.is_empty())
+}
+
 pub(super) fn remove(root: &Path, tree: &Path, name: &str, branch: &str) -> Result<String, String> {
     // Checked again just before git acts, for a folder swapped for a link.
     if !contained(root, tree) {
-        return Ok(format!("  kept {name}: no longer a folder in .worktrees"));
+        return Err("no longer a folder in .worktrees".into());
+    }
+    // Git refuses untracked work itself, but will silently delete ignored files.
+    if !clean(tree)? {
+        return Err(DIRTY.into());
     }
     if !write(root, WorktreeOp::Remove(tree), GIT_TIMEOUT)?.0 {
-        return Ok(format!("  failed to remove {name}"));
+        return Err("failed to remove worktree".into());
     }
-    if write(root, WorktreeOp::DeleteBranch(branch), GIT_TIMEOUT)?.0 {
-        Ok(format!("  removed {name} and branch {branch}"))
-    } else {
-        Ok(format!(
-            "  removed {name} (branch {branch} kept: not fully merged)"
-        ))
+    let deleted = write(root, WorktreeOp::DeleteBranch(branch), GIT_TIMEOUT);
+    Ok(removal_report(name, branch, deleted))
+}
+
+// Tree removal has already succeeded even if branch deletion times out.
+fn removal_report(name: &str, branch: &str, deleted: Result<(bool, String), String>) -> String {
+    match deleted {
+        Ok((true, _)) => format!("  removed {name} and branch {branch}"),
+        Ok((false, _)) => format!("  removed {name} (branch {branch} kept: not fully merged)"),
+        Err(err) => format!("  removed {name} (check branch {branch}: {err})"),
     }
+}
+
+#[test]
+fn a_branch_timeout_does_not_hide_a_removed_tree() {
+    let report = removal_report("task", "hermes/task", Err("timeout".to_string()));
+    assert_eq!(report, "  removed task (check branch hermes/task: timeout)");
 }

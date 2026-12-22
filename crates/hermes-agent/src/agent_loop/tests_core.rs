@@ -2025,6 +2025,10 @@ fn test_build_system_prompt_includes_workspace_project_memory_snapshot() {
     std::fs::write(memory.join("MEMORY.md"), "Worktree invariant beta")
         .expect("write selected memory");
     let mut config = agent.config.clone();
+    // Desktop chats that allow workspace instructions supply this folder.
+    std::fs::write(selected.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    config.platform = Some("desktop".into());
+    config.coding_context = "auto".into();
     config.workspace_dir = Some(selected.path().to_owned());
     config.code_index_enabled = true;
     let mut scoped = AgentLoop::new(
@@ -2037,7 +2041,14 @@ fn test_build_system_prompt_includes_workspace_project_memory_snapshot() {
         index.lock().expect("lock code index").workspace_root(),
         selected.path()
     );
-    let prompt = scoped.build_system_prompt("", &[], "gpt-4o");
+    let tools = [ToolSchema::new(
+        "read_file",
+        "Read",
+        JsonSchema::new("object"),
+    )];
+    let prompt = scoped.build_system_prompt("", &tools, "gpt-4o");
+    assert!(prompt.contains("You are a coding agent pairing"));
+    assert!(prompt.contains("Cargo.toml"));
     assert!(prompt.contains("Worktree invariant beta"));
     assert!(!prompt.contains("Project invariant alpha"));
 }

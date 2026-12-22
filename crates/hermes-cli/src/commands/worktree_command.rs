@@ -22,10 +22,12 @@ use hermes_core::git::{GitRead, WorktreeOp};
 use super::{emit_command_output, AgentError, App, CommandResult};
 
 /// The tree selected for one interactive session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Active {
     pub(crate) path: PathBuf,
     branch: String,
+    // Keep the ownership marker locked until the last session clone drops it.
+    _lease: Option<std::sync::Arc<std::fs::File>>,
 }
 
 const USAGE: &str = "Usage: /worktree [new [name] | list | prune [--dry-run]]";
@@ -305,18 +307,26 @@ fn create(root: &Path, raw: &str) -> Result<(Active, String), String> {
             path.display()
         ));
     }
-    let mut note = mark_note(mark(root, &path, &branch));
+    let marker = mark(root, &path, &branch);
+    let mut note = mark_note(marker.as_ref().err().map(String::as_str));
     if let Err(err) = ignore_worktrees(root) {
         use std::fmt::Write;
         let _ = write!(note, "\n  ⚠ Could not update .gitignore: {err}");
     }
-    Ok((Active { path, branch }, note))
+    Ok((
+        Active {
+            path,
+            branch,
+            _lease: marker.ok().map(std::sync::Arc::new),
+        },
+        note,
+    ))
 }
 
-fn mark_note(result: Result<(), String>) -> String {
-    match result {
-        Ok(()) => String::new(),
-        Err(err) => format!(
+fn mark_note(error: Option<&str>) -> String {
+    match error {
+        None => String::new(),
+        Some(err) => format!(
             "\n  ⚠ Could not mark it as this command's, so /worktree prune will keep it: {err}"
         ),
     }
@@ -324,15 +334,14 @@ fn mark_note(result: Result<(), String>) -> String {
 
 /// Writes [`OWNER_MARK`], holding `branch`, into the git admin folder of the
 /// tree `new` has just made.
-fn mark(root: &Path, tree: &Path, branch: &str) -> Result<(), String> {
+fn mark(root: &Path, tree: &Path, branch: &str) -> Result<std::fs::File, String> {
     use std::io::Write;
     let admin = admin_dir(&admin_dirs(root)?, tree).ok_or("its git admin folder was not found")?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(admin.join(OWNER_MARK))
-        .and_then(|mut file| writeln!(file, "{branch}"))
-        .map_err(|err| err.to_string())
+    let mut file =
+        std::fs::File::create_new(admin.join(OWNER_MARK)).map_err(|err| err.to_string())?;
+    file.try_lock().map_err(|err| err.to_string())?;
+    writeln!(file, "{branch}").map_err(|err| err.to_string())?;
+    Ok(file)
 }
 
 /// Each linked worktree's git admin folder with the canonical tree it
@@ -343,21 +352,33 @@ fn admin_dirs(root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let common = ok
         .then(|| git_bash_path(&out, cfg!(windows)))
         .ok_or("✗ Cannot find the repository's git folder.")?;
-    let admins = std::fs::read_dir(common.join("worktrees"))
-        .into_iter()
-        .flatten()
-        .flatten();
-    Ok(admins
-        .filter_map(|entry| {
-            let admin = entry.path();
-            let gitdir = std::fs::read_to_string(admin.join("gitdir")).ok()?;
-            // A relative `gitdir` (`worktree.useRelativePaths`) is relative to
-            // the admin folder.
-            let dotgit = admin.join(git_bash_path(gitdir.trim_end(), cfg!(windows)));
-            let tree = dotgit.parent()?.canonicalize().ok()?;
-            Some((admin, tree))
-        })
-        .collect())
+    let mut admins = Vec::new();
+    for admin in entries(&common.join("worktrees"))? {
+        let file = admin.join("gitdir");
+        let gitdir = std::fs::read_to_string(&file)
+            .map_err(|err| format!("Cannot read {}: {err}", file.display()))?;
+        // A relative gitdir is relative to the admin folder.
+        let dotgit = admin.join(git_bash_path(gitdir.trim_end(), cfg!(windows)));
+        let parent = dotgit.parent().ok_or("Invalid gitdir path.")?;
+        match parent.canonicalize() {
+            Ok(tree) => admins.push((admin, tree)),
+            // Git retains records of worktrees removed outside Git.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("Cannot resolve {}: {err}", parent.display())),
+        }
+    }
+    Ok(admins)
+}
+
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |err| format!("Cannot list {}: {err}", dir.display());
+    match std::fs::read_dir(dir) {
+        Ok(items) => items
+            .map(|item| item.map(|e| e.path()).map_err(failed))
+            .collect(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(failed(err)),
+    }
 }
 
 fn admin_dir(admins: &[(PathBuf, PathBuf)], tree: &Path) -> Option<PathBuf> {
