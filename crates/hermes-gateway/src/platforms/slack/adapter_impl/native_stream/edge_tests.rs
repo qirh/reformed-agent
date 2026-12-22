@@ -81,7 +81,7 @@ async fn call_api_normalizes_blank_error_codes_to_unknown() {
     )
     .await;
     let err = adapter
-        .call_api("reactions.add", &json!({"channel": "C1"}))
+        .slack_post("reactions.add", &json!({"channel": "C1"}))
         .await
         .expect_err("blank error");
     assert!(
