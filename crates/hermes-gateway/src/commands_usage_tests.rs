@@ -77,7 +77,10 @@ fn reload_subcommands_dispatch_and_unknown_or_bare_print_usage() {
     }
     for input in ["/reload", "/reload env", "/reload   "] {
         assert!(
-            matches!(handle_command(input), GatewayCommandResult::Reply(text) if text == RELOAD_USAGE),
+            matches!(
+                handle_command(input),
+                GatewayCommandResult::Reply(text) if text == RELOAD_USAGE
+            ),
             "{input:?}"
         );
     }
@@ -101,7 +104,10 @@ fn retired_reload_names_answer_one_line_hint_and_run_nothing() {
         assert_eq!(retired_command_notice(input).as_deref(), Some(notice));
         assert!(is_registered_command_name(input), "{input:?}");
         assert!(
-            matches!(handle_command(input), GatewayCommandResult::Reply(ref text) if text == notice),
+            matches!(
+                handle_command(input),
+                GatewayCommandResult::Reply(ref text) if text == notice
+            ),
             "{input:?}"
         );
     }

@@ -705,7 +705,7 @@ async fn disk_cleanup_reload_blueprint_suggestions_and_agents_edges() {
     let _ = handle_agents_command(&mut app, &["unknown"]).unwrap();
 
     // Reload MCP unchanged + forced rebuild errors + corrupt config.yaml.
-    let _ = handle_reload_command(&mut app, &["mcp"]).unwrap();
+    let _ = handle_reload_command(&mut app, &["mcp"]).expect("reload mcp");
     let model = app.current_model.clone();
     app.force_model_rebuild_failure_for_test(&model);
     assert!(handle_reload_command(&mut app, &["mcp"]).is_err());
@@ -720,7 +720,7 @@ async fn disk_cleanup_reload_blueprint_suggestions_and_agents_edges() {
             "terminal:\n  backend: unknown_backend\n",
         )
         .unwrap();
-        let _ = handle_reload_command(&mut app, &[]).unwrap();
+        let _ = handle_reload_command(&mut app, &[]).expect("reload bare");
         crate::test_env_lock::restore_var("HERMES_IGNORE_USER_CONFIG", prev_ignore);
     }
 

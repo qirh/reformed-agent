@@ -525,8 +525,8 @@ const RELOAD_COMMAND: CommandInfo = CommandInfo {
 
 /// Usage line for `/reload` without a known subcommand.
 pub const RELOAD_USAGE: &str = "Usage: /reload <mcp|skills>\n\
-/reload mcp — Reload MCP servers from config\n\
-/reload skills — Re-scan the skills directory for newly installed or removed skills";
+/reload mcp: Reload MCP servers from config\n\
+/reload skills: Rescan the skills directory for newly installed or removed skills";
 
 /// The one line every surface answers a retired command name with, else None.
 pub fn retired_command_notice(raw: &str) -> Option<String> {
@@ -842,9 +842,9 @@ pub fn handle_command(input: &str) -> GatewayCommandResult {
             "↩️ Resume state is loaded from the configured session store when available."
                 .to_string(),
         ),
-        "/reload" => match args.split_whitespace().next().map(str::to_ascii_lowercase) {
-            Some(sub) if sub == "mcp" => GatewayCommandResult::ReloadMcp,
-            Some(sub) if sub == "skills" => GatewayCommandResult::ReloadSkills,
+        "/reload" => match args.split_whitespace().next() {
+            Some(sub) if sub.eq_ignore_ascii_case("mcp") => GatewayCommandResult::ReloadMcp,
+            Some(sub) if sub.eq_ignore_ascii_case("skills") => GatewayCommandResult::ReloadSkills,
             _ => GatewayCommandResult::Reply(RELOAD_USAGE.to_string()),
         },
         "/provider" => {

@@ -99,10 +99,6 @@ async fn handle_quick_command(
                 rewritten.push_str(&extra);
             }
             let (alias_cmd, alias_args) = split_slash_command(&rewritten);
-            if let Some(notice) = hermes_gateway::commands::retired_command_notice(&alias_cmd) {
-                emit_command_output(app, notice);
-                return Ok(Some(QuickCommandDispatch::Handled));
-            }
             Ok(Some(QuickCommandDispatch::Alias {
                 cmd: alias_cmd,
                 args: alias_args,
@@ -192,6 +188,10 @@ pub async fn handle_slash_command(
         match dispatch {
             QuickCommandDispatch::Handled => return Ok(CommandResult::Handled),
             QuickCommandDispatch::Alias { cmd, args } => {
+                if let Some(notice) = hermes_gateway::commands::retired_command_notice(&cmd) {
+                    emit_command_output(app, notice);
+                    return Ok(CommandResult::Handled);
+                }
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 return dispatch_slash_command(app, &cmd, &arg_refs).await;
             }
