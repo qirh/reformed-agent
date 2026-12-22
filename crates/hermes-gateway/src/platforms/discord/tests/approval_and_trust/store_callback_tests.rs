@@ -408,6 +408,10 @@ fn prompt_store_skips_expired_or_resolved_and_dedups_updates() {
         now,
     );
     assert_eq!(store.len(), 1);
+    assert!(DiscordAdapter::parse_interaction_create(&json!({
+        "id": "i5", "application_id": "a1", "type": 300, "token": "t1"
+    }))
+    .is_none());
 }
 
 #[test]
@@ -459,8 +463,4 @@ fn prompt_store_checks_blank_ids_and_binding_before_expiry() {
         verify(&mut store, now, &dm_ev, &policy),
         Err(DiscordApprovalCallbackRejection::ChannelMismatch)
     );
-    assert!(DiscordAdapter::parse_interaction_create(&json!({
-        "id": "i5", "application_id": "a1", "type": 300, "token": "t1"
-    }))
-    .is_none());
 }
