@@ -571,13 +571,13 @@ mod tests {
             }
         }));
         assert_eq!(
-            yaml_string(&root, &["cron", "chronos", "portal_url"]).as_deref(),
+            yaml_string(root.as_ref(), &["cron", "chronos", "portal_url"]).as_deref(),
             Some("https://portal.example")
         );
         assert_eq!(
             env_or_yaml_u64(
                 "HERMES_TEST_CHRONOS_NONE",
-                &root,
+                root.as_ref(),
                 &["cron", "chronos", "token_leeway_seconds"],
                 30
             ),
@@ -879,13 +879,13 @@ cron:
             }
         }));
         assert_eq!(
-            yaml_string(&root, &["chronos", "enabled"]).as_deref(),
+            yaml_string(root.as_ref(), &["chronos", "enabled"]).as_deref(),
             Some("true")
         );
-        assert_eq!(yaml_string(&root, &["chronos", "blank"]), None);
-        assert_eq!(yaml_string(&root, &["chronos", "nested"]), None);
-        assert_eq!(yaml_string(&root, &["chronos", "list"]), None);
-        assert_eq!(yaml_string(&None, &["chronos"]), None);
+        assert_eq!(yaml_string(root.as_ref(), &["chronos", "blank"]), None);
+        assert_eq!(yaml_string(root.as_ref(), &["chronos", "nested"]), None);
+        assert_eq!(yaml_string(root.as_ref(), &["chronos", "list"]), None);
+        assert_eq!(yaml_string(None, &["chronos"]), None);
     }
 
     #[test]
@@ -953,7 +953,7 @@ cron:
             }]
         })
         .to_string();
-        let err = decoding_key_for_token(&Some("sym".to_string()), &oct_jwks)
+        let err = decoding_key_for_token(Some("sym"), &oct_jwks)
             .await
             .expect_err("symmetric jwk");
         assert!(err.to_string().contains("asymmetric signing keys"), "{err}");
