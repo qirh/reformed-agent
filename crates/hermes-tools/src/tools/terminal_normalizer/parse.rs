@@ -1,4 +1,4 @@
-fn strip_line_continuations(cmd: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn strip_line_continuations(cmd: &str) -> std::borrow::Cow<'_, str> {
     if !cmd.contains("\\\n") {
         return std::borrow::Cow::Borrowed(cmd);
     }
@@ -57,14 +57,6 @@ fn strip_line_continuations(cmd: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-pub(super) fn normalize_line_continuations(cmd: &str) -> std::borrow::Cow<'_, str> {
-    strip_line_continuations(cmd)
-}
-
-pub(super) fn split_command_statements(cmd: &str) -> Option<Vec<&str>> {
-    split_unquoted_statements(cmd)
-}
-
 /// Returns true when every non-empty top-level statement in `command` explicitly invokes
 /// `rtk`/`rtk.exe` directly or as the final stage of an unquoted, unescaped pipeline.
 /// Returns false conservatively when shell syntax cannot be classified reliably (e.g. unclosed quotes).
@@ -112,7 +104,7 @@ fn step_quote(b: &[u8], i: &mut usize, quote: &mut Option<u8>, prev_escaped: &mu
     false
 }
 
-fn split_unquoted_statements(cmd: &str) -> Option<Vec<&str>> {
+pub(super) fn split_unquoted_statements(cmd: &str) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let b = cmd.as_bytes();
     let mut start = 0usize;

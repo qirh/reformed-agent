@@ -321,3 +321,44 @@ fn truncates_long_utf8_build_excerpts_and_rejects_non_compiler_prose() {
         None
     );
 }
+
+#[test]
+fn handles_pytest_whitespace_symmetry_subtests_diffs_and_earliest_build_severity() {
+    assert_eq!(
+        summarize_diagnostic_header("=== 1 failed, 2 passed in 0.02s ===   \n"),
+        Some("[tests: 2 passed, 1 failed]".to_string())
+    );
+    assert_eq!(
+        summarize_diagnostic_header("=== 1 failed === \n"),
+        Some("[tests: 0 passed, 1 failed]".to_string())
+    );
+    assert_eq!(summarize_diagnostic_header("=== 1 failed in 0.02s\n"), None);
+    assert_eq!(summarize_diagnostic_header("1 failed in 0.02s ===\n"), None);
+    assert_eq!(
+        summarize_diagnostic_header(
+            "=== 1 subtests failed, 2 subtests passed, 1 subtests skipped in 0.1s ===\n"
+        ),
+        Some("[tests: 2 passed, 1 failed, 1 skipped]".to_string())
+    );
+    assert_eq!(
+        summarize_diagnostic_header("test result: pending\nerror: real failure\n"),
+        Some("[build: 1E 0W | first: error: real failure]".to_string())
+    );
+    let plain_diff = "--- a/log\n+++ b/log\n@@ -1 +1 @@\n test result: ok. 1 passed; 0 failed\n";
+    assert_eq!(
+        summarize_diagnostic_header(plain_diff),
+        Some("[diff: 1F +0/-0]".to_string())
+    );
+    let test_with_diff = "assertion failed: diff --git a/x b/x\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+    assert_eq!(
+        summarize_diagnostic_header(test_with_diff),
+        Some("[tests: 0 passed, 1 failed]".to_string())
+    );
+    assert_eq!(
+        summarize_diagnostic_header("src/main.c:10:5: warning: macro FOO(1): error: deprecated\n"),
+        Some(
+            "[build: 0E 1W | first: src/main.c:10:5: warning: macro FOO(1): error: deprecated]"
+                .to_string()
+        )
+    );
+}

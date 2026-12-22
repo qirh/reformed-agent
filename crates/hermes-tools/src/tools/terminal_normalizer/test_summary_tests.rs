@@ -444,3 +444,32 @@ fn rejects_non_test_js_wrappers_malformed_shell_and_cross_runner_output() {
         "compound command must detect failure from second runner"
     );
 }
+
+#[test]
+fn handles_wrapper_value_flags_redirs_and_shell_keywords() {
+    let cargo_fail = "test result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+    let pytest_fail = "=== 1 failed in 0.1s ===\n";
+    let js_fail = "Tests:       1 failed, 5 passed, 6 total\n";
+    for (cmd, out) in [
+        ("npm exec --package foo -- vitest run", js_fail),
+        ("uv run --group dev pytest", pytest_fail),
+        ("&>> out.log cargo test", cargo_fail),
+        ("<< EOF cargo test", cargo_fail),
+        ("<<< input cargo test", cargo_fail),
+        ("if cargo test; then echo ok; fi", cargo_fail),
+    ] {
+        assert!(
+            detect_hidden_test_failure(cmd, 0, out),
+            "must detect failure for `{cmd}`"
+        );
+    }
+    for (cmd, out) in [
+        ("npm exec --package vitest -- echo hi", js_fail),
+        ("uv run --group pytest echo hi", pytest_fail),
+    ] {
+        assert!(
+            !detect_hidden_test_failure(cmd, 0, out),
+            "must not false-positive for `{cmd}`"
+        );
+    }
+}

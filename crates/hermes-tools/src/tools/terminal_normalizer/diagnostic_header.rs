@@ -18,16 +18,15 @@ pub fn summarize_diagnostic_header(output: &str) -> Option<String> {
     let mut tests = TestTracker::default();
     let mut build = BuildTracker::default();
     for raw_line in output.lines() {
-        diff.feed(raw_line);
+        if diff.feed(raw_line) {
+            continue;
+        }
         let visible = raw_line.trim_end_matches('\r');
         let last_seg = visible.rsplit_once('\r').map_or(visible, |(_, tail)| tail);
         let trimmed = strip_leading_timestamp(last_seg);
         if !trimmed.is_empty() && !tests.feed(trimmed) {
             build.feed(trimmed.trim_end());
         }
-    }
-    if diff.git_headers > 0 {
-        return diff.format_badge();
     }
     tests
         .format_badge()
@@ -47,9 +46,9 @@ struct DiffTracker {
 }
 
 impl DiffTracker {
-    fn feed(&mut self, line: &str) {
+    fn feed(&mut self, line: &str) -> bool {
         if self.remaining != (0, 0) && self.feed_hunk(line) {
-            return;
+            return true;
         }
         self.remaining = (0, 0);
         if line.starts_with("diff --git ") {
@@ -63,6 +62,7 @@ impl DiffTracker {
             self.unified_files += 1;
         }
         self.saw_minus_header = line.starts_with("--- ");
+        false
     }
 
     fn feed_hunk(&mut self, line: &str) -> bool {
@@ -107,34 +107,44 @@ fn range_length(range: &str) -> usize {
         .map_or(1, |(_, n)| n.parse().unwrap_or(0))
 }
 
+fn parse_pytest_elapsed(elapsed: &str) -> Option<()> {
+    let elapsed = if let Some((seconds, clock)) = elapsed.split_once(" (") {
+        let mut fields = clock.strip_suffix(')')?.split(':');
+        for _ in 0..3 {
+            parse_ascii_u64(fields.next()?)?;
+        }
+        if fields.next().is_some() {
+            return None;
+        }
+        seconds
+    } else {
+        elapsed
+    };
+    let seconds = elapsed.strip_suffix('s')?;
+    if let Some((whole, fraction)) = seconds.split_once('.') {
+        parse_ascii_u64(whole)?;
+        parse_ascii_u64(fraction)?;
+    } else {
+        parse_ascii_u64(seconds)?;
+    }
+    Some(())
+}
+
 /// Quiet pytest omits the surrounding equals signs but retains the elapsed time.
 pub(super) fn pytest_counts(line: &str) -> Option<(u64, u64, u64)> {
-    if !line.starts_with("===") && !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+    let line = line.trim_end();
+    let has_lead = line.starts_with("===");
+    if has_lead != line.ends_with("===") {
+        return None;
+    }
+    if !has_lead && !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
     let body = line.trim_matches('=').trim();
     let counts = if let Some((counts, elapsed)) = body.rsplit_once(" in ") {
-        let elapsed = if let Some((seconds, clock)) = elapsed.split_once(" (") {
-            let mut fields = clock.strip_suffix(')')?.split(':');
-            for _ in 0..3 {
-                parse_ascii_u64(fields.next()?)?;
-            }
-            if fields.next().is_some() {
-                return None;
-            }
-            seconds
-        } else {
-            elapsed
-        };
-        let seconds = elapsed.strip_suffix('s')?;
-        if let Some((whole, fraction)) = seconds.split_once('.') {
-            parse_ascii_u64(whole)?;
-            parse_ascii_u64(fraction)?;
-        } else {
-            parse_ascii_u64(seconds)?;
-        }
+        parse_pytest_elapsed(elapsed)?;
         counts
-    } else if line.starts_with("===") && line.ends_with("===") {
+    } else if has_lead {
         body
     } else {
         return None;
@@ -144,9 +154,9 @@ pub(super) fn pytest_counts(line: &str) -> Option<(u64, u64, u64)> {
         let (number, status) = item.trim().split_once(' ')?;
         let n = parse_ascii_u64(number)?;
         match status {
-            "passed" => passed = passed.saturating_add(n),
-            "failed" | "error" | "errors" => failed = failed.saturating_add(n),
-            "skipped" => skipped = skipped.saturating_add(n),
+            "passed" | "subtests passed" => passed = passed.saturating_add(n),
+            "failed" | "error" | "errors" | "subtests failed" => failed = failed.saturating_add(n),
+            "skipped" | "subtests skipped" => skipped = skipped.saturating_add(n),
             "warning" | "warnings" | "deselected" | "xfailed" | "xpassed" | "rerun" | "reruns" => {}
             _ => return None,
         }
@@ -206,7 +216,7 @@ impl TestTracker {
     }
 
     fn feed_cargo_or_pytest(&mut self, trimmed: &str) -> bool {
-        if trimmed.starts_with("test result: ") {
+        if trimmed.starts_with("test result: ok.") || trimmed.starts_with("test result: FAILED.") {
             self.record(
                 count_before_keyword(trimmed, "passed"),
                 count_before_keyword(trimmed, "failed"),
@@ -411,6 +421,7 @@ fn classify_build_located(trimmed: &str) -> Option<BuildSeverity> {
         (": warning TS", BuildSeverity::Warning),
         (" - warning TS", BuildSeverity::Warning),
     ];
+    let mut best: Option<(usize, BuildSeverity)> = None;
     for &(pat, sev) in PATTERNS {
         let Some((prefix, _)) = trimmed.split_once(pat) else {
             continue;
@@ -420,11 +431,11 @@ fn classify_build_located(trimmed: &str) -> Option<BuildSeverity> {
             .last()
             .is_some_and(|&b| b.is_ascii_digit() || b == b')')
             && (prefix.contains(':') || prefix.contains('('));
-        if valid {
-            return Some(sev);
+        if valid && best.is_none_or(|(pos, _)| prefix.len() < pos) {
+            best = Some((prefix.len(), sev));
         }
     }
-    None
+    best.map(|(_, sev)| sev)
 }
 
 fn compact_excerpt(text: &str, max_bytes: usize) -> Cow<'_, str> {

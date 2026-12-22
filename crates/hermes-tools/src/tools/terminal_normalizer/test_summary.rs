@@ -3,8 +3,8 @@
 use std::mem;
 
 use super::parse::{
-    executable_basename, normalize_line_continuations, split_command_statements,
-    split_unquoted_pipes, strip_leading_timestamp,
+    executable_basename, split_unquoted_pipes, split_unquoted_statements, strip_leading_timestamp,
+    strip_line_continuations,
 };
 
 #[path = "diagnostic_header.rs"]
@@ -38,9 +38,22 @@ const WRAPPER_VALUE_OPTS: &[(&str, &[&str])] = &[
     ("npx", &["-p", "--package"]),
     ("pnpx", &["-p", "--package"]),
     ("bunx", &["-p", "--package"]),
+    ("exec", &["-p", "--package", "-c", "--call"]),
+    ("dlx", &["-p", "--package"]),
     (
         "run",
-        &["--with", "-p", "--python", "--directory", "-C", "--project"],
+        &[
+            "--with",
+            "-p",
+            "--python",
+            "--directory",
+            "-C",
+            "--project",
+            "--group",
+            "--extra",
+            "--package",
+            "-w",
+        ],
     ),
     ("npm", &["--prefix", "-w", "--workspace", "--userconfig"]),
     ("pnpm", &["-C", "--dir", "-F", "--filter"]),
@@ -88,9 +101,11 @@ pub fn detect_hidden_test_failure(command: &str, exit_code: i32, stream: &str) -
         .any(|seg| segment_reports_failure(seg, runners))
 }
 
+const SHELL_KEYWORDS: &[&str] = &["if", "elif", "then", "else", "do", "while", "until", "!"];
+
 fn detect_invoked_runners(command: &str) -> u8 {
-    let normalized = normalize_line_continuations(command);
-    let Some(stmts) = split_command_statements(&normalized) else {
+    let normalized = strip_line_continuations(command);
+    let Some(stmts) = split_unquoted_statements(&normalized) else {
         return 0;
     };
     let mut mask = 0u8;
@@ -192,7 +207,10 @@ fn is_env_assignment(word: &str) -> bool {
 fn redir_skip_count(word: &str) -> usize {
     let stripped = word.trim_start_matches(|c: char| c.is_ascii_digit());
     let Some(rest) = stripped
-        .strip_prefix(">>")
+        .strip_prefix("&>>")
+        .or_else(|| stripped.strip_prefix("<<<"))
+        .or_else(|| stripped.strip_prefix(">>"))
+        .or_else(|| stripped.strip_prefix("<<"))
         .or_else(|| stripped.strip_prefix("&>"))
         .or_else(|| stripped.strip_prefix(['>', '<']))
     else {
@@ -245,7 +263,7 @@ fn classify_stage(stage: &str) -> u8 {
     let mut remaining = words.as_slice();
     while let [word, args @ ..] = remaining {
         remaining = args;
-        if is_env_assignment(word) {
+        if is_env_assignment(word) || SHELL_KEYWORDS.contains(&word.as_str()) {
             continue;
         }
         match redir_skip_count(word) {
@@ -351,17 +369,14 @@ fn classify_js_pkg_runner(exe: &str, args: &[String]) -> u8 {
         "run" => rest
             .first()
             .is_some_and(|s| s == "test" || s.starts_with("test:") || s.starts_with("test-")),
-        "exec" | "dlx" => classify_js_target(rest),
+        "exec" | "dlx" => classify_js_target(skip_flags(command.as_str(), rest)),
         _ => false,
     };
     u8::from(is_js) * RUNNER_JS
 }
 
 fn classify_js_target(args: &[String]) -> bool {
-    let Some(target) = args
-        .iter()
-        .find(|a| a.as_str() != "--" && !a.starts_with('-'))
-    else {
+    let Some(target) = args.first() else {
         return false;
     };
     let name = normalize_exe_name(target);
