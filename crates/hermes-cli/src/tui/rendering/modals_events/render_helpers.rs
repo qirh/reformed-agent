@@ -58,7 +58,7 @@ fn render_completions_popup(
         .map(|(i, cmd)| {
             let style = if selected == Some(i) {
                 Style::default()
-                    .fg(Color::Black)
+                    .fg(colors.background)
                     .bg(colors.status_bar_strong)
                     .add_modifier(Modifier::BOLD)
             } else {
@@ -207,7 +207,7 @@ fn render_picker_modal(
                 };
                 let row_style = if selected {
                     Style::default()
-                        .fg(Color::Black)
+                        .fg(colors.background)
                         .bg(colors.status_bar_strong)
                         .add_modifier(Modifier::BOLD)
                 } else {
@@ -217,7 +217,7 @@ fn render_picker_modal(
                 };
                 let detail_style = if selected {
                     Style::default()
-                        .fg(Color::Black)
+                        .fg(colors.background)
                         .bg(colors.status_bar_strong)
                 } else {
                     Style::default()
