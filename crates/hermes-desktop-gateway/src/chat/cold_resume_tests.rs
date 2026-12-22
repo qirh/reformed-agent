@@ -48,17 +48,9 @@ async fn cold_resume_requires_an_active_visible_message() {
 
 #[tokio::test]
 async fn cold_resume_checks_even_hidden_rows_after_a_match_before_subscribing() {
-    let home = tempfile::tempdir().unwrap();
-    let chat = unclaimed_gateway(home.path(), CLOSED);
-    let store = SessionPersistence::new(home.path());
-    save(
-        &store,
-        &[Message::assistant("first"), Message::system("last")],
-    );
-    assert!(store.has_chat_messages("cold").unwrap());
     let (outbox, _events) = tokio::sync::mpsc::unbounded_channel();
     let conn = Conn::new(1, outbox, false);
-    let db = rusqlite::Connection::open(store.db_path()).unwrap();
+    let rows = [Message::assistant("first"), Message::system("last")];
     for assignment in [
         "role = x'ff'",
         "content = x'ff'",
@@ -67,14 +59,15 @@ async fn cold_resume_checks_even_hidden_rows_after_a_match_before_subscribing() 
         "tool_calls = x'ff'",
         "reasoning_content = CAST(x'ff' AS TEXT)",
     ] {
-        save(
-            &store,
-            &[Message::assistant("first"), Message::system("last")],
-        );
-        db.execute_batch(&format!(
-            "UPDATE messages SET {assignment} WHERE role = 'system'"
-        ))
-        .unwrap();
+        // An incremental save refuses to overwrite a row it cannot read.
+        let home = tempfile::tempdir().unwrap();
+        let chat = unclaimed_gateway(home.path(), CLOSED);
+        let store = SessionPersistence::new(home.path());
+        save(&store, &rows);
+        assert!(store.has_chat_messages("cold").unwrap());
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let sql = format!("UPDATE messages SET {assignment} WHERE role = 'system'");
+        assert_eq!(db.execute(&sql, []).unwrap(), 1);
         let expected = saved_rows(&chat, "cold").await.unwrap_err();
         assert_eq!(expected.0, RESUME_STORAGE);
         let result = chat
@@ -82,6 +75,10 @@ async fn cold_resume_checks_even_hidden_rows_after_a_match_before_subscribing() 
             .await;
         assert_eq!(result.unwrap_err(), expected, "{assignment}");
         assert!(!chat.lock_sessions().contains_key("cold"));
+        assert!(store
+            .persist_session("cold", &rows, Some("m"), Some("desktop"), None, None)
+            .is_err());
+        assert_eq!(saved_rows(&chat, "cold").await.unwrap_err(), expected);
     }
 }
 

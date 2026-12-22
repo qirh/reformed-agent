@@ -333,6 +333,13 @@ fn incremental_flush_detects_null_vs_empty_and_metadata_divergence() {
 }
 
 #[test]
+fn incremental_flush_reports_a_missing_message_table() {
+    let conn = Connection::open_in_memory().unwrap();
+    let error = SessionPersistence::active_message_prefix(&conn, "missing", &[]).unwrap_err();
+    assert!(error.to_string().contains("no such table: messages"));
+}
+
+#[test]
 fn incremental_flush_propagates_read_and_delete_errors() {
     let (_dir, store, conn) = setup_store();
     let initial = vec![Message::user("alpha"), Message::assistant("bravo")];

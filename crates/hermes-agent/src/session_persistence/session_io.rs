@@ -719,15 +719,17 @@ impl SessionPersistence {
         }
     }
 
-    fn serialize_tool_calls(message: &Message) -> Option<String> {
+    fn serialize_tool_calls(message: &Message) -> serde_json::Result<Option<String>> {
         message
             .tool_calls
             .as_ref()
-            .map(|tc| serde_json::to_string(tc).unwrap_or_default())
+            .map(serde_json::to_string)
+            .transpose()
     }
 
     fn row_matches_message(row: &rusqlite::Row<'_>, message: &Message) -> rusqlite::Result<bool> {
-        let calls = Self::serialize_tool_calls(message);
+        let calls = Self::serialize_tool_calls(message)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
         let expected = [
             Some(Self::stored_role(message.role)),
             message.content.as_deref(),
@@ -794,7 +796,7 @@ impl SessionPersistence {
 
         for (msg, created_at) in messages {
             let role = Self::stored_role(msg.role);
-            let tool_calls_json = Self::serialize_tool_calls(msg);
+            let tool_calls_json = Self::serialize_tool_calls(msg)?;
 
             stmt.execute(rusqlite::params![
                 session_id,
