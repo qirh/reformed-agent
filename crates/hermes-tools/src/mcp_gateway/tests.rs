@@ -494,10 +494,12 @@ fn json_size_counts_escaped_bytes_and_never_treats_invalid_keys_as_free() {
         serialized_json_bytes(&sample),
         serde_json::to_vec(&sample).unwrap().len()
     );
-    assert_eq!(
-        serialized_json_bytes(&HashMap::from([((0, 1), true)])),
-        usize::MAX
-    );
+    let invalid = HashMap::from([((0, 1), true)]);
+    assert_eq!(serialized_json_bytes(&invalid), usize::MAX);
+    assert!(matches!(
+        encode_response(&invalid),
+        Err(ToolError::ExecutionFailed(message)) if message.starts_with("encoding MCP response:")
+    ));
 }
 
 #[tokio::test]

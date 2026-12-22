@@ -187,17 +187,15 @@ impl ToolHandler for McpGateway {
                     .and_then(Value::as_u64)
                     .map_or(DEFAULT_LIMIT, |n| (n as usize).clamp(1, MAX_LIMIT));
                 let detail = parse_search_detail(params.get("detail"))?;
-                Ok(
-                    registry.with_scoped_definitions(&scope, |schemas, max_chars| {
-                        search(schemas, query, limit, detail, max_chars)
-                    }),
-                )
+                registry.with_scoped_definitions(&scope, |schemas, max_bytes| {
+                    search(schemas, query, limit, detail, max_bytes)
+                })
             }
             Some("inspect") => {
                 let requested = parse_inspect_names(&params)?;
-                Ok(registry.with_scoped_definitions(&scope, |schemas, _| {
-                    inspect(schemas, &requested).to_string()
-                }))
+                registry.with_scoped_definitions(&scope, |schemas, _| {
+                    encode_response(&inspect(schemas, &requested))
+                })
             }
             Some("call") => execute_call(&registry, &scope, &params).await,
             _ => Err(ToolError::InvalidParams(
@@ -408,6 +406,11 @@ pub fn serialized_json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     result.map_or(usize::MAX, |()| count.0)
 }
 
+fn encode_response(value: &impl serde::Serialize) -> Result<String, ToolError> {
+    serde_json::to_string(value)
+        .map_err(|err| ToolError::ExecutionFailed(format!("encoding MCP response: {err}")))
+}
+
 fn lossless_entry(schema: &ToolSchema) -> Value {
     json!({
         "name": schema.name,
@@ -423,7 +426,7 @@ fn search(
     limit: usize,
     detail: SearchDetail,
     max_bytes: usize,
-) -> String {
+) -> Result<String, ToolError> {
     let tokens = query_tokens(query, |name| {
         schemas.iter().any(|s| s.name.eq_ignore_ascii_case(name))
     });
@@ -452,7 +455,7 @@ fn search(
             tools: hits.iter().map(|(_, schema)| *schema).collect(),
         };
         if detail == SearchDetail::Full || serialized_json_bytes(&full) <= max_bytes {
-            return json!(full).to_string();
+            return encode_response(&full);
         }
     }
     let mut index = format!(r#"{{"detail":"index","total":{total},"tools":["#);
@@ -468,7 +471,7 @@ fn search(
         index.push_str(&card);
     }
     index.push_str("]}");
-    index
+    Ok(index)
 }
 
 /// Fetch exact, untruncated descriptions and input schemas for specific in-scope tools.
