@@ -32,9 +32,9 @@ pub(super) fn constant_time_eq(left: &str, right: &str) -> bool {
     }
     let mut diff = 0u8;
     for (&lhs, &rhs) in left_bytes.iter().zip(right_bytes.iter()) {
-        diff |= lhs ^ rhs;
+        diff |= std::hint::black_box(lhs ^ rhs);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn optional_non_empty_str<'a>(
@@ -146,10 +146,16 @@ fn validate_container(
     if c_ts != Some(meta.message_ts) || c_channel != Some(channel_id) {
         return Err(SlackApprovalRejection::ContainerMismatch);
     }
-    if container
-        .get("thread_ts")
-        .is_some_and(|val| !val.is_null() && val.as_str().map(str::trim) != meta.thread_ts)
-    {
+    let c_thread = match container.get("thread_ts") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(
+            val.as_str()
+                .map(str::trim)
+                .filter(|ts| !ts.is_empty())
+                .ok_or(SlackApprovalRejection::ContainerMismatch)?,
+        ),
+    };
+    if c_thread != meta.thread_ts {
         return Err(SlackApprovalRejection::ContainerMismatch);
     }
     Ok(())

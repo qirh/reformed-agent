@@ -326,56 +326,63 @@ fn invisible_command_characters_allow_only_deny() {
     }
 }
 
-#[test]
-fn control_line_separator_and_bidi_hazards_force_deny_only_and_escape_preview() {
+fn assert_hazard_card(
+    command: &str,
+    expected: SlackVerbatimHazard,
+    fragment: &str,
+    raw_char: char,
+    escaped_token: &str,
+) {
     let opts = SlackApprovalCardOptions {
         allow_session: true,
         allow_permanent: true,
         max_section_units: SLACK_APPROVAL_SECTION_BUDGET,
     };
-    for (command, expected, fragment, raw_char, escaped_token) in [
-        (
-            "echo safe\rrm -rf /",
-            SlackVerbatimHazard::ControlCharacter,
-            "control",
-            '\r',
-            "\\u{000d}",
-        ),
-        (
-            "echo a\u{2028}rm -rf /",
-            SlackVerbatimHazard::LineSeparator,
-            "line separator",
-            '\u{2028}',
-            "\\u{2028}",
-        ),
-        (
-            "echo \u{202e}evil",
-            SlackVerbatimHazard::BidiControl,
-            "bidirectional",
-            '\u{202e}',
-            "\\u{202e}",
-        ),
-    ] {
-        assert_eq!(detect_slack_verbatim_hazard(command), Some(expected));
-        assert!(expected.to_string().contains(fragment));
-        let req = sample_request(command, "reason `tick`\r\u{202e}spoof", true);
-        let card = render_slack_approval_card(&req, &opts);
-        assert!(card.is_deny_only());
-        assert_eq!(
-            card.render_mode,
-            SlackApprovalRenderMode::DenyOnlyUnsafe(expected)
-        );
-        assert_eq!(action_ids_from_card(&card), vec!["hermes_approval:deny"]);
-        let (section, _) = section_text_from_card(&card);
-        assert!(section.contains("Only Deny is offered"));
-        assert!(section.contains(escaped_token));
-        assert!(!section.contains(raw_char));
-        let reason = card.blocks[2]["elements"][0]["text"]
-            .as_str()
-            .expect("reason text");
-        assert!(reason.contains("\\u{000d}") && reason.contains("\\u{202e}"));
-        assert!(!reason.contains('\r') && !reason.contains('\u{202e}') && !reason.contains('`'));
-    }
+    assert_eq!(detect_slack_verbatim_hazard(command), Some(expected));
+    assert!(expected.to_string().contains(fragment));
+    let card = render_slack_approval_card(
+        &sample_request(command, "reason `tick`\r\u{202e}spoof", true),
+        &opts,
+    );
+    assert!(card.is_deny_only());
+    assert_eq!(
+        card.render_mode,
+        SlackApprovalRenderMode::DenyOnlyUnsafe(expected)
+    );
+    assert_eq!(action_ids_from_card(&card), vec!["hermes_approval:deny"]);
+    let (section, _) = section_text_from_card(&card);
+    assert!(section.contains("Only Deny is offered") && section.contains(escaped_token));
+    assert!(!section.contains(raw_char));
+    let reason = card.blocks[2]["elements"][0]["text"]
+        .as_str()
+        .expect("reason text");
+    assert!(reason.contains("\\u{000d}") && reason.contains("\\u{202e}"));
+    assert!(!reason.contains('\r') && !reason.contains('\u{202e}') && !reason.contains('`'));
+}
+
+#[test]
+fn control_line_separator_and_bidi_hazards_force_deny_only_and_escape_preview() {
+    assert_hazard_card(
+        "echo safe\rrm -rf /",
+        SlackVerbatimHazard::ControlCharacter,
+        "control",
+        '\r',
+        "\\u{000d}",
+    );
+    assert_hazard_card(
+        "echo a\u{2028}rm -rf /",
+        SlackVerbatimHazard::LineSeparator,
+        "line separator",
+        '\u{2028}',
+        "\\u{2028}",
+    );
+    assert_hazard_card(
+        "echo \u{202e}evil",
+        SlackVerbatimHazard::BidiControl,
+        "bidirectional",
+        '\u{202e}',
+        "\\u{202e}",
+    );
 }
 
 #[test]

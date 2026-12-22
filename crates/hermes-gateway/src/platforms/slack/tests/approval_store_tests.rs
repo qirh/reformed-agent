@@ -339,12 +339,27 @@ fn container_mismatches_are_rejected() {
     wrong_channel.container = Some(serde_json::json!({
         "message_ts": "1.1", "channel_id": "C_OTHER", "thread_ts": "1.0"
     }));
-    let mut wrong_thread = base;
+    let mut wrong_thread = base.clone();
     wrong_thread.container = Some(serde_json::json!({
         "message_ts": "1.1", "channel_id": "C1", "thread_ts": "9.9"
     }));
+    let mut missing_thread = base.clone();
+    missing_thread.container = Some(serde_json::json!({
+        "message_ts": "1.1", "channel_id": "C1"
+    }));
+    let mut bad_thread_type = base;
+    bad_thread_type.container = Some(serde_json::json!({
+        "message_ts": "1.1", "channel_id": "C1", "thread_ts": 123
+    }));
 
-    for payload in [missing, wrong_ts, wrong_channel, wrong_thread] {
+    for payload in [
+        missing,
+        wrong_ts,
+        wrong_channel,
+        wrong_thread,
+        missing_thread,
+        bad_thread_type,
+    ] {
         assert_eq!(
             store.verify_interaction(&payload, 0).expect("verify"),
             SlackApprovalVerification::Rejected(SlackApprovalRejection::ContainerMismatch)

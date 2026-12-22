@@ -312,20 +312,54 @@ fn truncate_utf8_bytes(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(bounded)]
 }
 
+fn is_non_human_message(raw: &serde_json::Value) -> bool {
+    raw.get("bot_id").is_some()
+        || raw.get("bot_profile").is_some()
+        || raw.get("app_id").is_some()
+        || raw.get("subtype").is_some_and(|value| {
+            !value.is_null()
+                && value
+                    .as_str()
+                    .is_none_or(|subtype| subtype == "bot_message")
+        })
+}
+
+fn has_consistent_bot_metadata(raw: &serde_json::Value, bot_id: &str) -> bool {
+    let profile_ok = match raw.get("bot_profile") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Object(obj)) => match obj.get("id") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(val) => val.as_str().map(str::trim) == Some(bot_id),
+        },
+        Some(_) => false,
+    };
+    let app_ok = match raw.get("app_id") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(val) => val.as_str().is_some_and(|id| !id.trim().is_empty()),
+    };
+    let subtype_ok = matches!(
+        raw.get("subtype"),
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_))
+    );
+    profile_ok && app_ok && subtype_ok
+}
+
 fn message_sender(
     raw: &serde_json::Value,
     allowlist: &SlackSenderAllowlist,
 ) -> (Option<String>, bool) {
-    // Even malformed bot metadata rules out verification as a human.
-    let (user, bot) = if raw.get("bot_id").is_some() {
+    // Even malformed bot, webhook, or app metadata rules out verification as a human.
+    let (user, bot) = if is_non_human_message(raw) {
         (None, json_non_empty_str(raw, "bot_id"))
     } else {
         (json_non_empty_str(raw, "user"), None)
     };
-    (
-        user.or(bot).map(str::to_owned),
-        allowlist.is_verified_sender(user, bot),
-    )
+    let verified = if let Some(bot_id) = bot {
+        has_consistent_bot_metadata(raw, bot_id) && allowlist.is_verified_sender(None, Some(bot_id))
+    } else {
+        allowlist.is_verified_sender(user, None)
+    };
+    (user.or(bot).map(str::to_owned), verified)
 }
 
 fn parse_context_message(
@@ -338,7 +372,13 @@ fn parse_context_message(
     let text = raw.get("text").and_then(serde_json::Value::as_str)?;
     let limit = (*remaining_bytes).min(max_message_bytes);
     let truncated = truncate_utf8_bytes(text, limit);
-    if truncated.is_empty() || truncated.contains('\0') {
+    if truncated.is_empty() {
+        if !text.is_empty() && *remaining_bytes <= max_message_bytes {
+            *remaining_bytes = 0;
+        }
+        return None;
+    }
+    if truncated.contains('\0') {
         return None;
     }
     let (author_id, verified) = message_sender(raw, allowlist);
@@ -360,11 +400,12 @@ pub fn build_slack_quoted_message(
     max_bytes: usize,
 ) -> Option<SlackQuotedMessage> {
     let ts = json_non_empty_str(raw, "ts").filter(|value| is_valid_slack_ts(value))?;
+    let bounded_max = max_bytes.min(MAX_SLACK_CONTEXT_MESSAGE_BYTES);
     let (author_id, verified) = message_sender(raw, allowlist);
     let text = raw
         .get("text")
         .and_then(serde_json::Value::as_str)
-        .map(|raw_text| truncate_utf8_bytes(raw_text, max_bytes))
+        .map(|raw_text| truncate_utf8_bytes(raw_text, bounded_max))
         .filter(|slice| !slice.is_empty() && !slice.contains('\0'))
         .map(str::to_owned);
     Some(SlackQuotedMessage {
@@ -398,11 +439,15 @@ fn filter_thread_messages<'a>(
             continue;
         }
         let is_root = compare_slack_ts(ts, thread_ts) == Ordering::Equal;
-        if !is_root
-            && !json_non_empty_str(message, "thread_ts").is_some_and(|parent| {
+        let matches_thread = match message.get("thread_ts") {
+            None | Some(serde_json::Value::Null) => is_root,
+            Some(serde_json::Value::String(raw_parent)) => {
+                let parent = raw_parent.trim();
                 is_valid_slack_ts(parent) && compare_slack_ts(parent, thread_ts) == Ordering::Equal
-            })
-        {
+            }
+            _ => false,
+        };
+        if !matches_thread {
             return Err(GatewayError::Platform(format!(
                 "Slack thread context contained foreign message {ts} outside thread {thread_ts}"
             )));
@@ -499,3 +544,7 @@ pub fn build_slack_thread_context(
 #[cfg(test)]
 #[path = "tests/thread_context_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/thread_context_edge_tests.rs"]
+mod edge_tests;

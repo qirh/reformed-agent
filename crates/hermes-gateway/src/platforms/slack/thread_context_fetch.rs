@@ -1,5 +1,7 @@
 //! Paginated Slack `conversations.replies` fetching for thread context.
 
+use std::collections::BTreeSet;
+
 use hermes_core::errors::GatewayError;
 
 use super::session_title::parse_slack_api_json;
@@ -36,6 +38,43 @@ fn build_replies_query(
     query
 }
 
+fn extract_next_cursor(page: &serde_json::Value) -> Result<Option<String>, GatewayError> {
+    let next_cursor = match page.get("response_metadata") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(meta)) => match meta.get("next_cursor") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) => Some(value.trim())
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned),
+            _ => {
+                return Err(GatewayError::SendFailed(
+                    "Slack conversations.replies returned an invalid cursor".into(),
+                ))
+            }
+        },
+        _ => {
+            return Err(GatewayError::SendFailed(
+                "Slack conversations.replies returned invalid response_metadata".into(),
+            ))
+        }
+    };
+    let has_more = match page.get("has_more") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(GatewayError::SendFailed(
+                "Slack conversations.replies returned invalid has_more".into(),
+            ));
+        }
+    };
+    if next_cursor.is_none() && has_more {
+        return Err(GatewayError::SendFailed(
+            "Slack conversations.replies returned more replies without a cursor".into(),
+        ));
+    }
+    Ok(next_cursor)
+}
+
 impl SlackAdapter {
     async fn fetch_replies_page(
         &self,
@@ -50,7 +89,10 @@ impl SlackAdapter {
             .send()
             .await
             .map_err(|err| {
-                GatewayError::ConnectionFailed(format!("Slack conversations.replies failed: {err}"))
+                GatewayError::ConnectionFailed(format!(
+                    "Slack conversations.replies failed: {}",
+                    err.without_url()
+                ))
             })?;
         let page = parse_slack_api_json("conversations.replies", resp).await?;
         let messages = page
@@ -62,22 +104,7 @@ impl SlackAdapter {
                 )
             })?
             .clone();
-        let next_cursor = match page.pointer("/response_metadata/next_cursor") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(value)) => Some(value.trim())
-                .filter(|cursor| !cursor.is_empty())
-                .map(str::to_owned),
-            _ => {
-                return Err(GatewayError::SendFailed(
-                    "Slack conversations.replies returned an invalid cursor".into(),
-                ))
-            }
-        };
-        if next_cursor.is_none() && page["has_more"] == true {
-            return Err(GatewayError::SendFailed(
-                "Slack conversations.replies returned more replies without a cursor".into(),
-            ));
-        }
+        let next_cursor = extract_next_cursor(&page)?;
         Ok((messages, next_cursor))
     }
 
@@ -107,11 +134,19 @@ impl SlackAdapter {
         let mut cursor: Option<String> = None;
         let mut raw_messages = Vec::new();
 
+        let mut seen_cursors = BTreeSet::new();
         for _ in 0..max_pages {
             let query =
                 build_replies_query(channel, thread_ts, before_ts, oldest, cursor.as_deref());
             let (messages, next_cursor) = self.fetch_replies_page(&endpoint, &query).await?;
             raw_messages.extend(messages);
+            if let Some(ref next) = next_cursor {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(GatewayError::SendFailed(
+                        "Slack conversations.replies returned a repeated cursor".into(),
+                    ));
+                }
+            }
             cursor = next_cursor;
             if cursor.is_none() {
                 break;

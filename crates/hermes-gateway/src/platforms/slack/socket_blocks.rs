@@ -180,8 +180,6 @@ pub struct InteractivePayload {
     pub message: Option<serde_json::Value>,
     #[serde(default)]
     pub container: Option<serde_json::Value>,
-    #[serde(default)]
-    pub response_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

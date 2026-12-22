@@ -369,3 +369,20 @@ async fn session_status_reports_status_mismatch_api_parse_and_transport_errors()
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn session_status_rejects_non_string_reported_agent_status() {
+    let server = MockServer::start().await;
+    mount_json_post(
+        &server,
+        "/agents.sessions.setStatus",
+        serde_json::json!({ "channel_id": "C4", "thread_ts": "1.1", "status": "processing" }),
+        serde_json::json!({ "ok": true, "agent_status": 123 }),
+    )
+    .await;
+    let err = test_adapter(server.uri())
+        .set_agent_session_status("C4", "1.1", "processing", None)
+        .await
+        .expect_err("non-string agent_status");
+    assert!(err.to_string().contains("invalid agent_status"));
+}

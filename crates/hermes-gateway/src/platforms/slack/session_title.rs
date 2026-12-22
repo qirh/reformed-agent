@@ -1,10 +1,8 @@
 //! Validated single-line Slack agent session and assistant thread titles.
 
 use std::fmt;
-use std::sync::LazyLock;
 
 use hermes_core::errors::GatewayError;
-use regex::Regex;
 use serde::de;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -147,11 +145,29 @@ pub(super) fn is_bidi_control(ch: char) -> bool {
 }
 
 pub(super) fn is_invisible_format(ch: char) -> bool {
-    // Include the reserved invisible operator and tag code points beyond Unicode Cf.
-    static FORMAT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[\p{Cf}\u{2065}\u{e0000}-\u{e007f}]").expect("valid format character regex")
-    });
-    FORMAT.is_match(ch.encode_utf8(&mut [0; 4]))
+    // Unicode General_Category=Format (Cf) plus reserved invisible operator U+2065 and tag block.
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 fn check_title_character(ch: char) -> Result<(), SlackSessionTitleError> {
@@ -253,11 +269,14 @@ fn verify_reported_agent_status(
     response: &serde_json::Value,
     expected: &str,
 ) -> Result<(), GatewayError> {
-    let Some(reported) = response
-        .get("agent_status")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return Ok(());
+    let reported = match response.get("agent_status") {
+        None | Some(serde_json::Value::Null) => return Ok(()),
+        Some(serde_json::Value::String(value)) => value.as_str(),
+        Some(_) => {
+            return Err(GatewayError::SendFailed(
+                "Slack agents.sessions.setStatus returned invalid agent_status".into(),
+            ));
+        }
     };
     if reported != expected {
         return Err(GatewayError::SendFailed(format!(
@@ -281,7 +300,9 @@ impl SlackAdapter {
             .json(body)
             .send()
             .await
-            .map_err(|err| GatewayError::SendFailed(format!("Slack {method} failed: {err}")))?;
+            .map_err(|err| {
+                GatewayError::SendFailed(format!("Slack {method} failed: {}", err.without_url()))
+            })?;
         parse_slack_api_json(method, resp).await
     }
 

@@ -7,7 +7,8 @@ use super::tests::{build_callback_json, sample_request};
 use super::*;
 use crate::adapter::AdapterProxyConfig;
 use crate::platforms::slack::{
-    SlackConfig, SocketModeAction, SocketModeEnvelope, SocketModeSession,
+    SlackConfig, SlackSenderAllowlist, SlackThreadContextOptions, SocketModeAction,
+    SocketModeEnvelope, SocketModeSession,
 };
 
 fn test_adapter(api_base: String) -> SlackAdapter {
@@ -217,9 +218,15 @@ fn malformed_controls_still_receive_one_acknowledgement_each() {
 #[tokio::test]
 async fn send_approval_card_rejects_mismatched_slack_receipt_metadata() {
     for response in [
+        serde_json::json!({ "ok": true, "ts": "1.1", "message": { "thread_ts": "1.0" } }),
         serde_json::json!({ "ok": true, "channel": "C_WRONG", "ts": "1.1" }),
+        serde_json::json!({ "ok": true, "channel": "C1", "ts": "1.1" }),
         serde_json::json!({ "ok": true, "channel": "C1", "ts": "1.1", "message": { "thread_ts": "9.9" } }),
-        serde_json::json!({ "ok": true, "channel": "C1" }),
+        serde_json::json!({ "ok": true, "channel": "C1", "ts": "1.1", "message": { "thread_ts": "1.0" } }),
+        serde_json::json!({ "ok": true, "channel": "C1", "ts": "1.1", "message": { "thread_ts": "1.0", "bot_id": 123 } }),
+        serde_json::json!({ "ok": true, "channel": "C1", "ts": "1.1", "message": { "thread_ts": "1.0", "bot_id": "   " } }),
+        serde_json::json!({ "ok": true, "channel": "C1", "ts": "1.1", "message": { "thread_ts": "1.0", "bot_id": "B_WRONG" } }),
+        serde_json::json!({ "ok": true, "channel": "C1", "message": { "thread_ts": "1.0", "bot_id": "B_EXPECTED" } }),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -230,7 +237,9 @@ async fn send_approval_card_rejects_mismatched_slack_receipt_metadata() {
         let adapter = test_adapter(server.uri());
         let store = SlackApprovalCardStore::new();
         let req = sample_request("s1", "r1", "echo ok");
-        let target = SlackApprovalTarget::new("C1", "U1").with_thread_ts("1.0");
+        let target = SlackApprovalTarget::new("C1", "U1")
+            .with_thread_ts("1.0")
+            .with_expected_bot_id("B_EXPECTED");
         assert!(adapter
             .send_approval_card(
                 &store,
@@ -243,4 +252,243 @@ async fn send_approval_card_rejects_mismatched_slack_receipt_metadata() {
             .is_err());
         assert_eq!(store.pending_count().expect("count"), 0);
     }
+}
+
+#[tokio::test]
+async fn send_approval_card_binds_response_bot_id_and_rejects_non_null_root_thread_ts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "channel": "C1", "ts": "2.1", "message": { "bot_id": "B_AUTO" }
+        })))
+        .mount(&server)
+        .await;
+    let adapter = test_adapter(server.uri());
+    let store = SlackApprovalCardStore::new();
+    let req = sample_request("s1", "r1", "echo ok");
+    let target = SlackApprovalTarget::new("C1", "U1");
+    let sent = adapter
+        .send_approval_card(
+            &store,
+            &target,
+            &req,
+            &SlackApprovalCardOptions::default(),
+            0,
+        )
+        .await
+        .expect("send binds bot_id");
+    assert_eq!(sent.message_ts, "2.1");
+    let val = extract_first_button_value(&server).await;
+    let wrong_bot = build_callback_json(
+        SlackApprovalChoice::Once.action_id(),
+        &val,
+        "U1",
+        "C1",
+        "2.1",
+        None,
+        Some("B_OTHER"),
+    );
+    assert_eq!(
+        store.verify_interaction(&wrong_bot, 1).expect("verify"),
+        SlackApprovalVerification::Rejected(SlackApprovalRejection::BotMismatch)
+    );
+}
+
+#[tokio::test]
+async fn send_approval_card_rejects_non_null_root_thread_ts() {
+    let store = SlackApprovalCardStore::new();
+    let req = sample_request("s1", "r1", "echo ok");
+    let target = SlackApprovalTarget::new("C1", "U1");
+    let bad_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "channel": "C1", "ts": "2.2", "message": { "thread_ts": 123 }
+        })))
+        .mount(&bad_server)
+        .await;
+    assert!(test_adapter(bad_server.uri())
+        .send_approval_card(
+            &store,
+            &target,
+            &req,
+            &SlackApprovalCardOptions::default(),
+            0
+        )
+        .await
+        .is_err());
+    let bad_bot = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "channel": "C1", "ts": "2.3", "message": { "bot_id": "  " }
+        })))
+        .mount(&bad_bot)
+        .await;
+    assert!(test_adapter(bad_bot.uri())
+        .send_approval_card(
+            &store,
+            &target,
+            &req,
+            &SlackApprovalCardOptions::default(),
+            0
+        )
+        .await
+        .is_err());
+}
+
+#[test]
+fn register_validates_card_invariants_and_replaces_duplicate_without_eviction() {
+    let store = SlackApprovalCardStore::with_max_pending(2);
+    let req = sample_request("s1", "r1", "echo ok");
+    let target = SlackApprovalTarget::new("C1", "U1");
+    let c1 = render_slack_approval_card(&req, &SlackApprovalCardOptions::default());
+    let c2 = render_slack_approval_card(&req, &SlackApprovalCardOptions::default());
+    store.register(&c1, &target, "1.1", &req, 0).expect("c1");
+    store.register(&c2, &target, "1.2", &req, 0).expect("c2");
+    store.register(&c1, &target, "1.3", &req, 10).expect("dup");
+    assert_eq!(store.pending_count().expect("count"), 2);
+    let tok2 = c2.button_tokens.get(&SlackApprovalChoice::Once).expect("t");
+    let cb2 = build_callback_json(
+        SlackApprovalChoice::Once.action_id(),
+        &format!("{}:{tok2}", c2.prompt_id),
+        "U1",
+        "C1",
+        "1.2",
+        None,
+        None,
+    );
+    assert!(matches!(
+        store.verify_interaction(&cb2, 10).expect("c2 intact"),
+        SlackApprovalVerification::Verified(_)
+    ));
+}
+
+#[test]
+fn register_rejects_invalid_card_invariants_and_blank_request_ids() {
+    let store = SlackApprovalCardStore::new();
+    let req = sample_request("s1", "r1", "echo ok");
+    let target = SlackApprovalTarget::new("C1", "U1");
+    let c1 = render_slack_approval_card(&req, &SlackApprovalCardOptions::default());
+    let mut bad_colon = c1.clone();
+    bad_colon.prompt_id = "bad:id".into();
+    let mut bad_tokens = c1.clone();
+    bad_tokens.button_tokens.clear();
+    let mut bad_colon_tok = c1.clone();
+    bad_colon_tok
+        .button_tokens
+        .insert(SlackApprovalChoice::Once, "tok:bad".into());
+    let mut bad_ws_tok = c1.clone();
+    bad_ws_tok
+        .button_tokens
+        .insert(SlackApprovalChoice::Once, " tok ".into());
+    let mut no_deny = c1.clone();
+    no_deny.offered_choices.remove(&SlackApprovalChoice::Deny);
+    no_deny.button_tokens.remove(&SlackApprovalChoice::Deny);
+    let mut bad_deny_only = c1.clone();
+    bad_deny_only.render_mode = SlackApprovalRenderMode::DenyOnlyTruncated { total_chars: 10 };
+    for invalid in [
+        bad_colon,
+        bad_tokens,
+        bad_colon_tok,
+        bad_ws_tok,
+        no_deny,
+        bad_deny_only,
+    ] {
+        assert!(store.register(&invalid, &target, "1.4", &req, 0).is_err());
+    }
+    for bad_req in [
+        sample_request(" ", "r1", "echo ok"),
+        sample_request("s1", " ", "echo ok"),
+    ] {
+        assert!(store.register(&c1, &target, "1.4", &bad_req, 0).is_err());
+    }
+}
+
+#[tokio::test]
+async fn send_approval_card_rejects_blank_request_and_non_object_message_before_binding() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "channel": "C1", "ts": "2.4", "message": "not-an-object"
+        })))
+        .mount(&server)
+        .await;
+    let adapter = test_adapter(server.uri());
+    let store = SlackApprovalCardStore::new();
+    let target = SlackApprovalTarget::new("C1", "U1");
+    let blank_req = sample_request(" ", "r1", "echo ok");
+    assert!(adapter
+        .send_approval_card(
+            &store,
+            &target,
+            &blank_req,
+            &SlackApprovalCardOptions::default(),
+            0
+        )
+        .await
+        .is_err());
+    assert!(server.received_requests().await.expect("reqs").is_empty());
+    let req = sample_request("s1", "r1", "echo ok");
+    assert!(adapter
+        .send_approval_card(
+            &store,
+            &target,
+            &req,
+            &SlackApprovalCardOptions::default(),
+            0
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn fetch_thread_context_rejects_repeated_cursor_and_bad_metadata_and_redacts_url() {
+    let allowlist = SlackSenderAllowlist::from_user_ids(["U_OWNER"]);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [{"ts": "10.000", "user": "U_OWNER", "text": "Start"}],
+            "response_metadata": { "next_cursor": "stuck-cursor" }
+        })))
+        .mount(&server)
+        .await;
+    let err = test_adapter(server.uri())
+        .fetch_thread_context(
+            "C1",
+            "10.000",
+            "10.005",
+            &allowlist,
+            &SlackThreadContextOptions::default(),
+        )
+        .await
+        .expect_err("repeated cursor must fail fast");
+    assert!(err.to_string().contains("repeated cursor"), "{err}");
+    assert_eq!(server.received_requests().await.expect("reqs").len(), 2);
+
+    let opts = SlackThreadContextOptions::default();
+    for body in [
+        serde_json::json!({ "ok": true, "messages": [], "response_metadata": "not-an-object" }),
+        serde_json::json!({ "ok": true, "messages": [], "has_more": "true" }),
+    ] {
+        let bad_meta = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/conversations.replies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&bad_meta)
+            .await;
+        let res = test_adapter(bad_meta.uri())
+            .fetch_thread_context("C1", "10.000", "10.005", &allowlist, &opts)
+            .await;
+        assert!(res.is_err());
+    }
+    let err = test_adapter("http://127.0.0.1:1/secret-path".into())
+        .fetch_thread_context("C1", "10.000", "10.005", &allowlist, &opts)
+        .await
+        .expect_err("unreachable endpoint must fail");
+    assert!(!err.to_string().contains("secret-path"), "{err}");
 }

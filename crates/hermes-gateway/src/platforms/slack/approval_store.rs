@@ -1,29 +1,19 @@
 //! Bound Slack Block Kit approval prompt state and callback verification.
 
-use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard};
 
 use hermes_core::errors::GatewayError;
-use hermes_tools::approval;
-use hermes_tools::approval::ApprovalChoice;
-use hermes_tools::approval::GatewayApprovalRequest;
+use hermes_tools::approval::{self, ApprovalChoice, GatewayApprovalRequest};
 
-use super::approval_callback::parse_callback;
-use super::approval_callback::validate_binding;
-use super::approval_callback::validate_choice_and_token;
-use super::approval_cards::escape_slack_mrkdwn;
-use super::approval_cards::render_slack_approval_card;
-use super::approval_cards::SlackApprovalCard;
-use super::approval_cards::SlackApprovalCardOptions;
-use super::approval_cards::SlackApprovalChoice;
-use super::approval_cards::SlackApprovalRenderMode;
+use super::approval_callback::{parse_callback, validate_binding, validate_choice_and_token};
+use super::approval_cards::{
+    escape_slack_mrkdwn, render_slack_approval_card, SlackApprovalCard, SlackApprovalCardOptions,
+    SlackApprovalChoice, SlackApprovalRenderMode,
+};
 use super::session_title::require_non_empty_field;
-use super::InteractivePayload;
-use super::SlackAdapter;
+use super::{InteractivePayload, SlackAdapter};
 
 /// Default lifetime (5 minutes) for an interactive Slack approval prompt.
 pub const DEFAULT_SLACK_APPROVAL_TTL_MS: i64 = 5 * 60 * 1_000;
@@ -95,41 +85,39 @@ impl SlackApprovalTarget {
 
 /// Reason a Slack interactive callback was rejected by approval verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
 #[must_use]
 pub enum SlackApprovalRejection {
-    NotApprovalAction = 0,
-    InvalidPayload = 1,
-    ContainerMismatch = 2,
-    BotMismatch = 3,
-    UnknownOrReplayedPrompt = 4,
-    ExpiredPrompt = 5,
-    ChannelMismatch = 6,
-    ThreadMismatch = 7,
-    MessageTsMismatch = 8,
-    UnauthorizedActor = 9,
-    UnofferedChoice = 10,
-    InvalidToken = 11,
+    NotApprovalAction,
+    InvalidPayload,
+    ContainerMismatch,
+    BotMismatch,
+    UnknownOrReplayedPrompt,
+    ExpiredPrompt,
+    ChannelMismatch,
+    ThreadMismatch,
+    MessageTsMismatch,
+    UnauthorizedActor,
+    UnofferedChoice,
+    InvalidToken,
 }
-
-const REJECTION_MESSAGES: [&str; 12] = [
-    "interactive payload is not an approval action",
-    "interactive approval payload is malformed",
-    "Slack container metadata does not match message or channel",
-    "message bot_id does not match expected bot",
-    "approval prompt is unknown or was already consumed",
-    "approval prompt has expired",
-    "callback channel does not match bound channel",
-    "callback thread does not match bound thread",
-    "callback message ts does not match bound prompt message",
-    "actor is not authorized to resolve this approval prompt",
-    "requested approval choice was not offered on this card",
-    "approval button token does not match offered choice",
-];
 
 impl fmt::Display for SlackApprovalRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(REJECTION_MESSAGES[*self as usize])
+        let message = match self {
+            Self::NotApprovalAction => "interactive payload is not an approval action",
+            Self::InvalidPayload => "interactive approval payload is malformed",
+            Self::ContainerMismatch => "Slack container metadata does not match message or channel",
+            Self::BotMismatch => "message bot_id does not match expected bot",
+            Self::UnknownOrReplayedPrompt => "approval prompt is unknown or was already consumed",
+            Self::ExpiredPrompt => "approval prompt has expired",
+            Self::ChannelMismatch => "callback channel does not match bound channel",
+            Self::ThreadMismatch => "callback thread does not match bound thread",
+            Self::MessageTsMismatch => "callback message ts does not match bound prompt message",
+            Self::UnauthorizedActor => "actor is not authorized to resolve this approval prompt",
+            Self::UnofferedChoice => "requested approval choice was not offered on this card",
+            Self::InvalidToken => "approval button token does not match offered choice",
+        };
+        f.write_str(message)
     }
 }
 
@@ -289,9 +277,10 @@ impl SlackApprovalCardStore {
     ) -> Result<(), GatewayError> {
         let validated = validate_target(target)?;
         let message_ts = require_non_empty_field("approval message_ts", message_ts)?.to_owned();
+        let prompt_id = validate_card_for_register(card, request)?;
         let mut entries = self.lock_entries()?;
         entries.retain(|_, prompt| prompt.expires_at_ms > now_ms);
-        if entries.len() >= self.max_pending {
+        if !entries.contains_key(prompt_id) && entries.len() >= self.max_pending {
             if let Some(evict_key) = entries
                 .iter()
                 .min_by_key(|(_, prompt)| prompt.expires_at_ms)
@@ -301,10 +290,10 @@ impl SlackApprovalCardStore {
             }
         }
         entries.insert(
-            card.prompt_id.clone(),
+            prompt_id.to_owned(),
             StoredApprovalPrompt {
-                session_key: request.session_key.clone(),
-                request_id: request.request_id.clone(),
+                session_key: request.session_key.trim().to_owned(),
+                request_id: request.request_id.trim().to_owned(),
                 channel_id: validated.channel_id,
                 thread_ts: validated.thread_ts,
                 message_ts,
@@ -401,33 +390,108 @@ impl SlackApprovalCardStore {
     }
 }
 
-fn validate_post_response(
-    response: &serde_json::Value,
-    target: &ValidatedTarget,
-) -> Result<String, GatewayError> {
-    if response
-        .get("channel")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|channel| channel != target.channel_id)
-    {
-        return Err(GatewayError::SendFailed(
-            "Slack chat.postMessage returned mismatched channel".into(),
+fn validate_card_for_register<'a>(
+    card: &'a SlackApprovalCard,
+    request: &GatewayApprovalRequest,
+) -> Result<&'a str, GatewayError> {
+    let prompt_id = require_non_empty_field("approval prompt_id", &card.prompt_id)?;
+    if prompt_id.contains(':') {
+        return Err(GatewayError::Platform(
+            "Slack approval prompt_id must not contain ':'".into(),
         ));
     }
-    if response.get("message").is_some_and(|msg| {
-        msg.get("thread_ts").and_then(serde_json::Value::as_str) != target.thread_ts.as_deref()
-    }) {
+    let _ = require_non_empty_field("approval session_key", &request.session_key)?;
+    let _ = require_non_empty_field("approval request_id", &request.request_id)?;
+    let deny_ok = card.offered_choices.contains(&SlackApprovalChoice::Deny)
+        && (!card.is_deny_only() || card.offered_choices.len() == 1);
+    let valid_tokens = deny_ok
+        && card.offered_choices.len() == card.button_tokens.len()
+        && card.offered_choices.iter().all(|choice| {
+            card.button_tokens
+                .get(choice)
+                .is_some_and(|tok| !tok.is_empty() && tok.trim() == tok && !tok.contains(':'))
+        });
+    if !valid_tokens {
+        return Err(GatewayError::Platform(
+            "Slack approval card choices and button_tokens are invalid".into(),
+        ));
+    }
+    Ok(prompt_id)
+}
+
+fn validate_post_thread_and_bot(
+    msg: Option<&serde_json::Value>,
+    target: &ValidatedTarget,
+) -> Result<Option<String>, GatewayError> {
+    let thread_matches = match (&target.thread_ts, msg) {
+        (Some(expected), Some(msg_obj)) => {
+            msg_obj.get("thread_ts").and_then(serde_json::Value::as_str) == Some(expected.as_str())
+        }
+        (Some(_), None) => false,
+        (None, Some(msg_obj)) => matches!(
+            msg_obj.get("thread_ts"),
+            None | Some(serde_json::Value::Null)
+        ),
+        (None, None) => true,
+    };
+    if !thread_matches {
         return Err(GatewayError::SendFailed(
             "Slack chat.postMessage returned mismatched thread_ts".into(),
         ));
     }
-    response
+    let response_bot_id = match msg.and_then(|msg_obj| msg_obj.get("bot_id")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => {
+            let id = val
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    GatewayError::SendFailed(
+                        "Slack chat.postMessage returned invalid bot_id".into(),
+                    )
+                })?;
+            Some(id.to_owned())
+        }
+    };
+    if let Some(expected) = &target.expected_bot_id {
+        if response_bot_id.as_deref() != Some(expected.as_str()) {
+            return Err(GatewayError::SendFailed(
+                "Slack chat.postMessage returned missing or mismatched bot_id".into(),
+            ));
+        }
+    }
+    Ok(response_bot_id)
+}
+
+fn validate_post_response(
+    response: &serde_json::Value,
+    target: &ValidatedTarget,
+) -> Result<(String, Option<String>), GatewayError> {
+    let channel = response
+        .get("channel")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim);
+    if channel != Some(target.channel_id.as_str()) {
+        return Err(GatewayError::SendFailed(
+            "Slack chat.postMessage returned missing or mismatched channel".into(),
+        ));
+    }
+    let raw_msg = response.get("message");
+    if raw_msg.is_some_and(|val| !val.is_null() && !val.is_object()) {
+        return Err(GatewayError::SendFailed(
+            "Slack chat.postMessage returned invalid message object".into(),
+        ));
+    }
+    let response_bot_id = validate_post_thread_and_bot(raw_msg.filter(|v| v.is_object()), target)?;
+    let ts = response
         .get("ts")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|ts| !ts.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| GatewayError::SendFailed("Slack chat.postMessage returned no ts".into()))
+        .ok_or_else(|| GatewayError::SendFailed("Slack chat.postMessage returned no ts".into()))?;
+    Ok((ts, response_bot_id))
 }
 
 impl SlackAdapter {
@@ -442,6 +506,7 @@ impl SlackAdapter {
     ) -> Result<SlackSentApprovalCard, GatewayError> {
         let validated = validate_target(target)?;
         let card = render_slack_approval_card(request, options);
+        let _ = validate_card_for_register(&card, request)?;
         let mut body = serde_json::json!({
             "channel": validated.channel_id,
             "text": card.fallback_text,
@@ -454,8 +519,12 @@ impl SlackAdapter {
             body["thread_ts"] = serde_json::Value::String(thread_ts.clone());
         }
         let response = self.post_slack_api_json("chat.postMessage", &body).await?;
-        let message_ts = validate_post_response(&response, &validated)?;
-        store.register(&card, target, &message_ts, request, now_ms)?;
+        let (message_ts, response_bot_id) = validate_post_response(&response, &validated)?;
+        let mut bound_target = target.clone();
+        if bound_target.expected_bot_id.is_none() {
+            bound_target.expected_bot_id = response_bot_id;
+        }
+        store.register(&card, &bound_target, &message_ts, request, now_ms)?;
         Ok(SlackSentApprovalCard {
             message_ts,
             prompt_id: card.prompt_id,
