@@ -126,7 +126,7 @@ impl FallbackStreamState {
         if self.thread_ts.is_none() {
             self.thread_ts = self.active_ts.clone();
         }
-        self.active_ts = (!ts.is_empty()).then_some(ts);
+        self.active_ts = normalize_optional_field(Some(&ts)).map(str::to_string);
         self.active_message_text = chunk.to_string();
         self.accumulated.push_str(chunk);
         self.chunks_sent += 1;
@@ -142,8 +142,8 @@ impl FallbackStreamState {
         let ts = adapter
             .post_blocks(&self.channel, blocks, FALLBACK_BLOCKS_LABEL, thread_target)
             .await?;
-        if self.active_ts.is_none() && !ts.is_empty() {
-            self.active_ts = Some(ts);
+        if self.active_ts.is_none() {
+            self.active_ts = normalize_optional_field(Some(&ts)).map(str::to_string);
         }
         Ok(())
     }
@@ -529,7 +529,10 @@ async fn finish_fallback_backend(
     final_delta: &str,
     blocks: Option<&Value>,
 ) -> Result<(), GatewayError> {
-    let start = fallback.accumulated.len() + pending_buffer.len();
+    let start = fallback
+        .accumulated
+        .len()
+        .saturating_add(pending_buffer.len());
     if can_coalesce {
         let combined = format!("{pending_buffer}{final_delta}");
         fallback.deliver_chunk(adapter, &combined).await?;

@@ -514,7 +514,12 @@ impl SlackAdapter {
         if !result.ok {
             return Err(slack_api_error(
                 method,
-                result.error.as_deref().map(str::trim).unwrap_or("unknown"),
+                result
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown"),
             ));
         }
 

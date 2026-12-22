@@ -49,11 +49,18 @@ async fn stop_stream_retry_with_exact_delivered_prefix_skips_empty_chunk() {
     )
     .await;
     let retry = SlackStopStreamOptions::new().with_final_text("ab");
-    let summary = adapter
+    adapter
         .stop_stream(&mut handle, &retry)
         .await
         .expect("retry");
-    assert_eq!((summary.chunks_sent, summary.content.as_str()), (1, "ab"));
+    assert_eq!(
+        (
+            handle.chunks_sent(),
+            handle.streamed_content(),
+            handle.is_stopped()
+        ),
+        (1, "ab", true)
+    );
 }
 
 #[tokio::test]
@@ -71,7 +78,7 @@ async fn fallback_blocks_only_finish_with_empty_ts_keeps_ts_none() {
             ),
             (
                 "/chat.postMessage",
-                json!({"channel": "C2", "text": "Attachment blocks", "blocks": blocks.to_json()}),
+                json!({"channel": "C2", "text": "Stream update", "blocks": blocks.to_json()}),
                 json!({"ok": true, "ts": ""}),
             ),
         ],
