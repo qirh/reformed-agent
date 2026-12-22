@@ -57,7 +57,7 @@ pub(super) fn read_bounded_utf8(
     let mut buf = Vec::new();
     reader.take(cap).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
-        return Err(oversized_suggestions_error(path));
+        return Err(oversized_suggestions_error(path, max_bytes));
     }
     String::from_utf8(buf)
         .map_err(|err| SuggestionError::Corrupted(format!("suggestions store is not UTF-8: {err}")))
@@ -71,14 +71,17 @@ fn ensure_regular_bounded(path: &Path, meta: &std::fs::Metadata) -> Result<(), S
         )));
     }
     if meta.len() > MAX_SUGGESTIONS_FILE_BYTES {
-        return Err(oversized_suggestions_error(path));
+        return Err(oversized_suggestions_error(
+            path,
+            MAX_SUGGESTIONS_FILE_BYTES,
+        ));
     }
     Ok(())
 }
 
-fn oversized_suggestions_error(path: &Path) -> SuggestionError {
+fn oversized_suggestions_error(path: &Path, limit: u64) -> SuggestionError {
     SuggestionError::Corrupted(format!(
-        "suggestions store exceeds {MAX_SUGGESTIONS_FILE_BYTES} bytes: {}",
+        "suggestions store exceeds {limit} bytes: {}",
         path.display()
     ))
 }

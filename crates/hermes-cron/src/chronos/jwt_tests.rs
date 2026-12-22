@@ -127,19 +127,15 @@ async fn rejects_duplicate_blank_and_missing_kids() {
     );
 
     let blank_jwks = json!({ "keys": [jwk] }).to_string();
-    let err = decoding_key_for_token_with_alg(
-        &Some("   ".to_string()),
-        &blank_jwks,
-        Some(Algorithm::ES256),
-    )
-    .await
-    .expect_err("blank kid must be rejected");
+    let err = decoding_key_for_token_with_alg(Some("   "), &blank_jwks, Algorithm::ES256)
+        .await
+        .expect_err("blank kid must be rejected");
     assert!(
         err.to_string().contains("key identifier is invalid"),
         "got: {err}"
     );
 
-    let err = decoding_key_for_token_with_alg(&None, &blank_jwks, Some(Algorithm::ES256))
+    let err = decoding_key_for_token_with_alg(None, &blank_jwks, Algorithm::ES256)
         .await
         .expect_err("missing kid on keyed single JWKS must be rejected");
     assert!(
@@ -148,7 +144,7 @@ async fn rejects_duplicate_blank_and_missing_kids() {
     );
 
     let empty_jwks = json!({ "keys": [] }).to_string();
-    let err = decoding_key_for_token_with_alg(&None, &empty_jwks, Some(Algorithm::ES256))
+    let err = decoding_key_for_token_with_alg(None, &empty_jwks, Algorithm::ES256)
         .await
         .expect_err("empty JWKS must be rejected");
     assert!(
@@ -168,25 +164,18 @@ async fn inline_single_jwk_enforces_kid_and_accepts_strict_sig_key() {
         .await
         .expect("strict inline JWK should verify");
 
-    let err = decoding_key_for_token_with_alg(
-        &Some("other-kid".to_string()),
-        &jwk.to_string(),
-        Some(Algorithm::ES256),
-    )
-    .await
-    .expect_err("mismatched inline kid must be rejected");
+    let err =
+        decoding_key_for_token_with_alg(Some("other-kid"), &jwk.to_string(), Algorithm::ES256)
+            .await
+            .expect_err("mismatched inline kid must be rejected");
     assert!(
         err.to_string().contains("did not contain matching kid"),
         "got: {err}"
     );
 
-    let err = decoding_key_for_token_with_alg(
-        &Some(" ".to_string()),
-        &jwk.to_string(),
-        Some(Algorithm::ES256),
-    )
-    .await
-    .expect_err("blank inline kid must be rejected");
+    let err = decoding_key_for_token_with_alg(Some(" "), &jwk.to_string(), Algorithm::ES256)
+        .await
+        .expect_err("blank inline kid must be rejected");
     assert!(
         err.to_string().contains("key identifier is invalid"),
         "got: {err}"

@@ -103,15 +103,18 @@ pub(super) async fn decoding_key_for_token_with_alg(
     jwks_or_key: &str,
     alg: Algorithm,
 ) -> Result<DecodingKey, CronError> {
+    let expected = expected_key_algorithm(alg).ok_or_else(|| {
+        CronError::Scheduler("Chronos token uses an unsupported signing algorithm".to_string())
+    })?;
     if looks_like_http_url(jwks_or_key) {
         let set = fetch_jwks(jwks_or_key).await?;
-        let jwk = select_jwk(&set, kid, alg)?;
+        let jwk = select_jwk(&set, kid, alg, expected)?;
         return jwk_to_decoding_key(jwk, "Chronos JWKS key invalid");
     }
 
     let source = jwks_or_key.trim();
     if source.starts_with('{') {
-        return decode_inline_source(kid, source, alg);
+        return decode_inline_source(kid, source, alg, expected);
     }
 
     DecodingKey::from_rsa_pem(source.as_bytes())
@@ -127,6 +130,7 @@ fn decode_inline_source(
     kid: Option<&str>,
     source: &str,
     alg: Algorithm,
+    expected: KeyAlgorithm,
 ) -> Result<DecodingKey, CronError> {
     let value: Value = serde_json::from_str(source).map_err(|_| {
         CronError::Scheduler("Chronos inline JWKS invalid: invalid JSON".to_string())
@@ -135,7 +139,7 @@ fn decode_inline_source(
         let set: JwkSet = serde_json::from_value(value).map_err(|_| {
             CronError::Scheduler("Chronos inline JWKS parse failed: invalid JWKS".to_string())
         })?;
-        let jwk = select_jwk(&set, kid, alg)?;
+        let jwk = select_jwk(&set, kid, alg, expected)?;
         return jwk_to_decoding_key(jwk, "Chronos JWKS key invalid");
     }
     let jwk: Jwk = serde_json::from_value(value).map_err(|_| {
@@ -145,7 +149,7 @@ fn decode_inline_source(
     // `kid` is a pinned key, used for any token as a PEM key is.
     let effective_kid = jwk.common.key_id.as_ref().and(kid);
     let set = JwkSet { keys: vec![jwk] };
-    let jwk = select_jwk(&set, effective_kid, alg)?;
+    let jwk = select_jwk(&set, effective_kid, alg, expected)?;
     jwk_to_decoding_key(jwk, "Chronos JWK key invalid")
 }
 
@@ -158,12 +162,13 @@ fn select_jwk<'a>(
     set: &'a JwkSet,
     kid: Option<&str>,
     alg: Algorithm,
+    expected: KeyAlgorithm,
 ) -> Result<&'a Jwk, CronError> {
     let jwk = match kid {
         Some(expected_kid) => find_unique_jwk(set, expected_kid)?,
         None => select_single_jwk(set)?,
     };
-    validate_jwk(jwk, alg)?;
+    validate_jwk(jwk, alg, expected)?;
     Ok(jwk)
 }
 
@@ -215,16 +220,13 @@ fn expected_key_algorithm(alg: Algorithm) -> Option<KeyAlgorithm> {
     }
 }
 
-fn validate_jwk(jwk: &Jwk, alg: Algorithm) -> Result<(), CronError> {
+fn validate_jwk(jwk: &Jwk, alg: Algorithm, expected: KeyAlgorithm) -> Result<(), CronError> {
     if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_)) {
         return Err(CronError::Scheduler(
             "Chronos fire tokens must use asymmetric signing keys".to_string(),
         ));
     }
     validate_key_use_and_ops(jwk)?;
-    let expected = expected_key_algorithm(alg).ok_or_else(|| {
-        CronError::Scheduler("Chronos token uses an unsupported signing algorithm".to_string())
-    })?;
     validate_key_params_for_alg(jwk, alg, expected)?;
     Ok(())
 }
