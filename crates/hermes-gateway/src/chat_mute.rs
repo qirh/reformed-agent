@@ -13,6 +13,7 @@
 //! never silence every chat. The next `/mute` logs a warning and replaces it.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
 
@@ -27,6 +28,21 @@ const MUTED: &str =
 
 /// `[start, end]`; `None` ends never.
 type Interval = (f64, Option<f64>);
+type Store = Map<String, Value>;
+
+/// Serialises store mutations within this process so concurrent `/mute` calls
+/// on different chats do not overwrite each other's updates.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_with(mutex: &Mutex<()>) -> std::io::Result<MutexGuard<'_, ()>> {
+    mutex
+        .lock()
+        .map_err(|_| std::io::Error::other("chat mute store lock poisoned"))
+}
+
+fn lock_store() -> std::io::Result<MutexGuard<'static, ()>> {
+    lock_with(&STORE_LOCK)
+}
 
 /// The store key for a chat.
 pub fn chat_key(platform: &str, chat_id: &str) -> String {
@@ -38,7 +54,7 @@ fn store_path(home: &Path) -> PathBuf {
 }
 
 /// The store; `None` when one exists but cannot be read as a JSON object.
-fn read(home: &Path) -> Option<Map<String, Value>> {
+fn read(home: &Path) -> Option<Store> {
     match std::fs::read_to_string(store_path(home)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
         result => match result
@@ -51,7 +67,7 @@ fn read(home: &Path) -> Option<Map<String, Value>> {
     }
 }
 
-fn load(home: &Path) -> Map<String, Value> {
+fn load(home: &Path) -> Store {
     read(home).unwrap_or_default()
 }
 
@@ -103,11 +119,18 @@ pub fn is_muted(home: &Path, key: &str, at: f64) -> bool {
         .any(|interval| is_live(interval, at))
 }
 
-/// Saves `rows` for `key`, dropping every interval that closed more than the
-/// retention period before `now` and every chat left without one.
-fn write(home: &Path, key: &str, rows: Vec<Interval>, now: f64) -> std::io::Result<()> {
+/// Saves `rows` for `key` into the previously read store `old`, dropping every
+/// interval that closed more than the retention period before `now` and every
+/// chat left without one. Callers must hold `STORE_LOCK`.
+fn write(
+    home: &Path,
+    old: Option<Store>,
+    key: &str,
+    rows: Vec<Interval>,
+    now: f64,
+) -> std::io::Result<()> {
     let path = store_path(home);
-    let old = read(home).unwrap_or_else(|| {
+    let old = old.unwrap_or_else(|| {
         tracing::warn!(path = %path.display(), "Unreadable chat mute store replaced");
         Map::new()
     });
@@ -138,21 +161,27 @@ pub fn set_mute(
     seconds: Option<f64>,
     at: f64,
 ) -> std::io::Result<Option<f64>> {
+    let _guard = lock_store()?;
     let until = seconds.map(|seconds| at + seconds);
-    let mut rows = intervals(load(home).get(key));
+    let old = read(home);
+    let mut rows = intervals(old.as_ref().and_then(|store| store.get(key)));
     close_open(&mut rows, at);
     rows.push((at, until));
-    write(home, key, rows, at)?;
+    write(home, old, key, rows, at)?;
     Ok(until)
 }
 
 /// Ends every mute open on `key` at `at`. False when the chat was not muted.
 pub fn clear_mute(home: &Path, key: &str, at: f64) -> std::io::Result<bool> {
-    let mut rows = intervals(load(home).get(key));
+    let _guard = lock_store()?;
+    let Some(old) = read(home) else {
+        return Ok(false);
+    };
+    let mut rows = intervals(old.get(key));
     if !close_open(&mut rows, at) {
         return Ok(false);
     }
-    write(home, key, rows, at)?;
+    write(home, Some(old), key, rows, at)?;
     Ok(true)
 }
 
@@ -221,216 +250,5 @@ pub fn now() -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn durations_follow_the_upstream_grammar() {
-        assert_eq!(parse_mute_duration(""), Some(None));
-        assert_eq!(parse_mute_duration(" On "), Some(None));
-        assert_eq!(parse_mute_duration("30"), Some(Some(1800.0)));
-        assert_eq!(parse_mute_duration("30 mins"), Some(Some(1800.0)));
-        assert_eq!(parse_mute_duration("2h"), Some(Some(7200.0)));
-        assert_eq!(parse_mute_duration("1 Day"), Some(Some(86400.0)));
-        for bad in [
-            "0",
-            "0m",
-            "-5",
-            "5w",
-            "h",
-            "abc",
-            "99999999999999999999d",
-            // Fits u64, but its seconds overflow.
-            "18446744073709551615m",
-        ] {
-            assert_eq!(parse_mute_duration(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn remaining_time_rounds_up() {
-        assert_eq!(format_remaining(7200.0, 0.0), "2h 0m");
-        assert_eq!(format_remaining(90061.0, 0.0), "1d 1h 2m");
-        assert_eq!(format_remaining(86400.0, 0.0), "1d 0h");
-        // `/mute 1499m` ends 59 minutes after a day.
-        assert_eq!(format_remaining(1499.0 * 60.0, 0.0), "1d 0h 59m");
-        assert_eq!(format_remaining(300.0, 0.5), "5m");
-        assert_eq!(format_remaining(10.0, 0.0), "1m");
-        assert_eq!(format_remaining(0.0, 50.0), "1m");
-    }
-
-    #[test]
-    fn mutes_toggle_per_chat_and_judge_by_time() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        let key = chat_key("telegram", "42");
-        assert!(handle_mute(home, &key, "", 1000.0).starts_with("🔇 Muted."));
-        assert!(is_muted(home, &key, 1000.0));
-        assert!(!is_muted(home, &key, 999.0));
-        assert!(!is_muted(home, &chat_key("telegram", "43"), 1000.0));
-        // A new duration keeps the start and moves the end.
-        assert_eq!(
-            handle_mute(home, &key, "1h", 1100.0),
-            "🔇 Muted for 1h 0m. I'll ignore messages in this chat until then; slash commands still work, and `/mute` again lifts it early."
-        );
-        assert!(is_muted(home, &key, 1000.0));
-        assert!(!is_muted(home, &key, 4700.0));
-        assert_eq!(handle_mute(home, &key, "", 2000.0), UNMUTED);
-        assert!(!is_muted(home, &key, 2000.0));
-        assert!(is_muted(home, &key, 1500.0), "earlier arrivals stay muted");
-        // Not muted: a bare /mute mutes again; a bad argument changes nothing.
-        assert_eq!(handle_mute(home, &key, "soon", 2100.0), USAGE);
-        assert!(!is_muted(home, &key, 2100.0));
-        assert_eq!(handle_mute(home, &key, "on", 2100.0), MUTED);
-        assert!(is_muted(home, &key, 2100.0));
-    }
-
-    #[test]
-    fn one_mute_is_live_after_the_clock_steps_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        assert_eq!(handle_mute(home, "a:1", "", 100.0), MUTED);
-        assert_eq!(handle_mute(home, "a:1", "", 90.0), MUTED);
-        assert_eq!(handle_mute(home, "a:1", "", 101.0), UNMUTED);
-        assert!(!is_muted(home, "a:1", 101.0));
-        assert!(!is_muted(home, "a:1", 1e12));
-    }
-
-    #[test]
-    fn closed_intervals_are_pruned_after_the_retention_period() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        set_mute(home, "a:1", Some(60.0), 0.0).unwrap();
-        set_mute(home, "b:2", None, 0.0).unwrap();
-        clear_mute(home, "b:2", 10.0).unwrap();
-        assert!(load(home).contains_key("a:1"));
-        set_mute(home, "c:3", None, 10_000.0).unwrap();
-        let store = load(home);
-        assert!(!store.contains_key("a:1") && !store.contains_key("b:2"));
-        assert!(!clear_mute(home, "a:1", 10_000.0).unwrap());
-    }
-
-    #[test]
-    fn a_broken_store_reads_as_nothing_muted() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        std::fs::write(store_path(home), "not json").unwrap();
-        assert!(!is_muted(home, "a:1", 0.0));
-        std::fs::write(
-            store_path(home),
-            r#"{"a:1": {"intervals": [[0, "x"], ["bad", 5], [1], 7]}, "b:2": 3,
-                "d:4": {"intervals": [[0, null]]}}"#,
-        )
-        .unwrap();
-        assert!(!is_muted(home, "a:1", 1.0), "a malformed row mutes nothing");
-        assert!(!is_muted(home, "b:2", 1.0));
-        // The next write drops the malformed rows and keeps the valid mute.
-        set_mute(home, "e:5", None, 1.0).unwrap();
-        assert!(!is_muted(home, "a:1", 1.0) && !load(home).contains_key("a:1"));
-        assert!(is_muted(home, "d:4", 1.0));
-        // A write over a broken store logs a warning and starts from nothing.
-        std::fs::write(store_path(home), "not json").unwrap();
-        set_mute(home, "c:3", None, 0.0).unwrap();
-        assert!(is_muted(home, "c:3", 0.0));
-        // A store that exists but cannot be read at all reads as nothing muted.
-        std::fs::remove_file(store_path(home)).unwrap();
-        std::fs::create_dir(store_path(home)).unwrap();
-        assert!(!is_muted(home, "c:3", 0.0));
-    }
-
-    #[test]
-    fn a_store_that_cannot_be_written_is_reported() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("file");
-        std::fs::write(&file, "").unwrap();
-        // A home below a file can be neither read nor written.
-        let home = file.join("home");
-        assert!(handle_mute(&home, "a:1", "", 1.0).starts_with("❌ Could not save the mute"));
-        assert!(handle_mute(&home, "a:1", "5m", 1.0).starts_with("❌ Could not save the mute"));
-        assert!(now() > 0.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_live_mute_that_cannot_be_lifted_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        set_mute(home, "a:1", None, 0.0).unwrap();
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap();
-        // Root ignores the mode, so there is nothing to test.
-        let ignored = std::fs::write(home.join("probe"), "").is_ok();
-        let reply = handle_mute(home, "a:1", "", 1.0);
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Reported, not left looking lifted.
-        assert!(
-            ignored || reply.starts_with("❌ Could not save the mute"),
-            "{reply}"
-        );
-        assert!(ignored || is_muted(home, "a:1", 1.0));
-    }
-
-    #[test]
-    fn chat_key_keeps_platforms_distinct_with_colon_chat_ids() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let home = tmp.path();
-        let telegram_topic = chat_key("telegram", "123:456");
-        let wecom_dm = chat_key("wecom_callback", "corp:user");
-        let matrix_room = chat_key("matrix", "!room:example.org");
-        assert_eq!(telegram_topic, "telegram:123:456");
-        assert_eq!(wecom_dm, "wecom_callback:corp:user");
-        assert_eq!(matrix_room, "matrix:!room:example.org");
-
-        set_mute(home, &telegram_topic, None, 10.0).expect("mute telegram topic");
-        assert!(
-            is_muted(home, &telegram_topic, 10.0),
-            "{telegram_topic} should be muted"
-        );
-        assert!(
-            !is_muted(home, &chat_key("telegram", "123"), 10.0),
-            "parent telegram chat must not inherit topic mute"
-        );
-        assert!(
-            !is_muted(home, &wecom_dm, 10.0),
-            "{wecom_dm} must stay unmuted"
-        );
-        assert!(
-            !is_muted(home, &matrix_room, 10.0),
-            "{matrix_room} must stay unmuted"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mute_store_is_owner_only_from_first_creation_and_tightens_existing_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let home = tmp.path();
-        let path = store_path(home);
-
-        set_mute(home, "telegram:42", None, 100.0).expect("create mute store");
-        let created_mode = std::fs::symlink_metadata(&path)
-            .expect("stat created store")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            created_mode, 0o600,
-            "first-created mute store must be owner-only, got {created_mode:#o}"
-        );
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .expect("loosen mode");
-        assert!(clear_mute(home, "telegram:42", 200.0).expect("clear mute"));
-        let updated_mode = std::fs::symlink_metadata(&path)
-            .expect("stat updated store")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            updated_mode, 0o600,
-            "rewritten mute store must tighten back to owner-only, got {updated_mode:#o}"
-        );
-    }
-}
+#[path = "chat_mute_tests.rs"]
+mod tests;
