@@ -58,6 +58,14 @@ pub struct ModalBackend {
     test_request_timeout: Option<Duration>,
 }
 
+fn resolve_api_root(env_value: Option<&str>) -> String {
+    env_value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| MODAL_API_ROOT.to_string())
+}
+
 impl ModalBackend {
     /// Create a new Modal backend.
     ///
@@ -72,11 +80,7 @@ impl ModalBackend {
         max_output_size: usize,
     ) -> Self {
         let api_token = api_token.or_else(|| std::env::var("MODAL_API_TOKEN").ok());
-        let api_root = std::env::var("MODAL_API_URL")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| MODAL_API_ROOT.to_string());
+        let api_root = resolve_api_root(std::env::var("MODAL_API_URL").ok().as_deref());
 
         Self {
             api_root,
@@ -308,5 +312,20 @@ impl TerminalBackend for ModalBackend {
         let data: ModalFileResponse = parse_json(resp, "Modal file_exists response").await?;
 
         Ok(data.exists.unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod api_root_tests {
+    use super::{resolve_api_root, MODAL_API_ROOT};
+
+    #[test]
+    fn resolve_api_root_uses_trimmed_override_or_default() {
+        assert_eq!(
+            resolve_api_root(Some("  http://127.0.0.1:8080  ")),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(resolve_api_root(Some("   ")), MODAL_API_ROOT);
+        assert_eq!(resolve_api_root(None), MODAL_API_ROOT);
     }
 }
