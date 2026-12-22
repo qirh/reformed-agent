@@ -739,7 +739,22 @@ impl SessionPersistence {
             message.reasoning_content.as_deref(),
         ];
         for (offset, value) in expected.iter().enumerate() {
-            if row.get::<_, Option<String>>(offset + 1)?.as_deref() != *value {
+            let index = offset + 1;
+            let cell = row.get_ref(index)?;
+            let stored = match cell.as_str_or_null() {
+                Ok(text) => text,
+                Err(error) => {
+                    // Report where to repair the record without exposing its contents.
+                    let id = row.get::<_, i64>(0)?;
+                    let column = row.as_ref().column_name(index)?;
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        index,
+                        cell.data_type(),
+                        format!("message {id}, column {column}: {error}").into(),
+                    ));
+                }
+            };
+            if stored != *value {
                 return Ok(false);
             }
         }

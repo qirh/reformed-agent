@@ -66,6 +66,11 @@ async fn cold_resume_checks_even_hidden_rows_after_a_match_before_subscribing() 
         save(&store, &rows);
         assert!(store.has_chat_messages("cold").unwrap());
         let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let id: i64 = db
+            .query_row("SELECT id FROM messages WHERE role = 'system'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
         let sql = format!("UPDATE messages SET {assignment} WHERE role = 'system'");
         assert_eq!(db.execute(&sql, []).unwrap(), 1);
         let expected = saved_rows(&chat, "cold").await.unwrap_err();
@@ -75,10 +80,29 @@ async fn cold_resume_checks_even_hidden_rows_after_a_match_before_subscribing() 
             .await;
         assert_eq!(result.unwrap_err(), expected, "{assignment}");
         assert!(!chat.lock_sessions().contains_key("cold"));
-        assert!(store
+        let error = store
             .persist_session("cold", &rows, Some("m"), Some("desktop"), None, None)
-            .is_err());
+            .unwrap_err()
+            .to_string();
+        let column = assignment.split_once(' ').unwrap().0;
+        assert!(
+            error.contains(&format!("message {id}, column {column}")),
+            "{error}"
+        );
+        assert!(!error.contains("first") && !error.contains("last"));
         assert_eq!(saved_rows(&chat, "cold").await.unwrap_err(), expected);
+        // Once the damaged field is repaired the next save can append normally.
+        let fix = match column {
+            "role" => "'system'",
+            "content" => "'last'",
+            _ => "NULL",
+        };
+        let repair = format!("UPDATE messages SET {column} = {fix} WHERE id = ?1");
+        assert_eq!(db.execute(&repair, [id]).unwrap(), 1);
+        let mut extended = rows.to_vec();
+        extended.push(Message::user("after repair"));
+        save(&store, &extended);
+        assert_eq!(store.load_session("cold").unwrap(), extended);
     }
 }
 
