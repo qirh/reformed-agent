@@ -327,9 +327,15 @@ async fn deadline_expiry_refuses_new_effects_and_drain_precedence_holds() {
             .expect_err("draining lease must report draining"),
         HostedEffectError::Draining
     );
-    let _ = short.mark_unconfirmed("mcp:tainted-after-drain", "dropped");
+}
+
+#[test]
+fn unconfirmed_taint_outranks_drain_and_deadline_and_max_ttl_does_not_panic() {
+    let expired = HostedEffectLease::with_deadline(Instant::now());
+    expired.begin_drain();
+    let _ = expired.mark_unconfirmed("mcp:tainted-after-drain", "dropped");
     assert_eq!(
-        short
+        expired
             .begin_effect("mcp:retry-after-taint")
             .expect_err("unconfirmed taint must outrank draining and deadline"),
         HostedEffectError::Unconfirmed {

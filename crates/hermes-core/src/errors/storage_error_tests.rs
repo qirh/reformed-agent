@@ -38,114 +38,68 @@ fn storage_failure_kind_identifiers_and_summaries_match_contract() {
 }
 
 #[test]
-fn raw_os_error_classifiers_handle_unix_and_windows_codes_without_cross_platform_bleed() {
-    let unix_cases = [
-        (UNIX_ENOSPC, Some(StorageFailureKind::DiskFull)),
-        (UNIX_EDQUOT, Some(StorageFailureKind::DiskFull)),
-        (UNIX_EROFS, Some(StorageFailureKind::ReadOnly)),
-        (UNIX_EIO, Some(StorageFailureKind::Unavailable)),
-        (UNIX_ENXIO, Some(StorageFailureKind::Unavailable)),
+fn raw_unix_os_error_classifier_isolates_unix_codes() {
+    use StorageFailureKind::*;
+    for (code, expected) in [
+        (UNIX_ENOSPC, Some(DiskFull)),
+        (UNIX_EDQUOT, Some(DiskFull)),
+        (UNIX_EROFS, Some(ReadOnly)),
+        (UNIX_EIO, Some(Unavailable)),
+        (UNIX_ENXIO, Some(Unavailable)),
         (WINDOWS_ERROR_HANDLE_DISK_FULL, None),
         (WINDOWS_ERROR_DISK_FULL, None),
         (WINDOWS_ERROR_DISK_QUOTA_EXCEEDED, None),
         (2, None),
-    ];
-    for (code, expected) in unix_cases {
-        assert_eq!(
-            classify_unix_os_error(code),
-            expected,
-            "unix code {code} classification mismatch"
-        );
+    ] {
+        assert_eq!(classify_unix_os_error(code), expected, "unix {code}");
     }
+}
 
-    let windows_cases = [
-        (
-            WINDOWS_ERROR_HANDLE_DISK_FULL,
-            Some(StorageFailureKind::DiskFull),
-        ),
-        (WINDOWS_ERROR_DISK_FULL, Some(StorageFailureKind::DiskFull)),
-        (
-            WINDOWS_ERROR_DISK_QUOTA_EXCEEDED,
-            Some(StorageFailureKind::DiskFull),
-        ),
-        (
-            WINDOWS_ERROR_WRITE_PROTECT,
-            Some(StorageFailureKind::ReadOnly),
-        ),
-        (
-            WINDOWS_ERROR_SHARING_VIOLATION,
-            Some(StorageFailureKind::Locked),
-        ),
-        (
-            WINDOWS_ERROR_LOCK_VIOLATION,
-            Some(StorageFailureKind::Locked),
-        ),
-        (
-            WINDOWS_ERROR_NOT_READY,
-            Some(StorageFailureKind::Unavailable),
-        ),
-        (
-            WINDOWS_ERROR_IO_DEVICE,
-            Some(StorageFailureKind::Unavailable),
-        ),
+#[test]
+fn raw_windows_os_error_classifier_isolates_windows_codes() {
+    use StorageFailureKind::*;
+    for (code, expected) in [
+        (WINDOWS_ERROR_HANDLE_DISK_FULL, Some(DiskFull)),
+        (WINDOWS_ERROR_DISK_FULL, Some(DiskFull)),
+        (WINDOWS_ERROR_DISK_QUOTA_EXCEEDED, Some(DiskFull)),
+        (WINDOWS_ERROR_WRITE_PROTECT, Some(ReadOnly)),
+        (WINDOWS_ERROR_SHARING_VIOLATION, Some(Locked)),
+        (WINDOWS_ERROR_LOCK_VIOLATION, Some(Locked)),
+        (WINDOWS_ERROR_NOT_READY, Some(Unavailable)),
+        (WINDOWS_ERROR_IO_DEVICE, Some(Unavailable)),
         (UNIX_ENOSPC, None),
         (UNIX_EDQUOT, None),
         (UNIX_EROFS, None),
         (UNIX_EIO, None),
         (UNIX_ENXIO, None),
         (2, None),
-    ];
-    for (code, expected) in windows_cases {
-        assert_eq!(
-            classify_windows_os_error(code),
-            expected,
-            "windows code {code} classification mismatch"
-        );
+    ] {
+        assert_eq!(classify_windows_os_error(code), expected, "win {code}");
     }
 }
 
 #[test]
 fn classify_io_error_detects_platform_codes() {
+    use StorageFailureKind::*;
     #[cfg(unix)]
     let os_cases = [
-        (libc::ENOSPC, Some(StorageFailureKind::DiskFull)),
-        (libc::EDQUOT, Some(StorageFailureKind::DiskFull)),
-        (libc::EROFS, Some(StorageFailureKind::ReadOnly)),
-        (libc::EIO, Some(StorageFailureKind::Unavailable)),
-        (libc::ENXIO, Some(StorageFailureKind::Unavailable)),
+        (libc::ENOSPC, Some(DiskFull)),
+        (libc::EDQUOT, Some(DiskFull)),
+        (libc::EROFS, Some(ReadOnly)),
+        (libc::EIO, Some(Unavailable)),
+        (libc::ENXIO, Some(Unavailable)),
         (libc::ENOENT, None),
     ];
     #[cfg(windows)]
     let os_cases = [
-        (
-            WINDOWS_ERROR_HANDLE_DISK_FULL,
-            Some(StorageFailureKind::DiskFull),
-        ),
-        (WINDOWS_ERROR_DISK_FULL, Some(StorageFailureKind::DiskFull)),
-        (
-            WINDOWS_ERROR_DISK_QUOTA_EXCEEDED,
-            Some(StorageFailureKind::DiskFull),
-        ),
-        (
-            WINDOWS_ERROR_WRITE_PROTECT,
-            Some(StorageFailureKind::ReadOnly),
-        ),
-        (
-            WINDOWS_ERROR_SHARING_VIOLATION,
-            Some(StorageFailureKind::Locked),
-        ),
-        (
-            WINDOWS_ERROR_LOCK_VIOLATION,
-            Some(StorageFailureKind::Locked),
-        ),
-        (
-            WINDOWS_ERROR_NOT_READY,
-            Some(StorageFailureKind::Unavailable),
-        ),
-        (
-            WINDOWS_ERROR_IO_DEVICE,
-            Some(StorageFailureKind::Unavailable),
-        ),
+        (WINDOWS_ERROR_HANDLE_DISK_FULL, Some(DiskFull)),
+        (WINDOWS_ERROR_DISK_FULL, Some(DiskFull)),
+        (WINDOWS_ERROR_DISK_QUOTA_EXCEEDED, Some(DiskFull)),
+        (WINDOWS_ERROR_WRITE_PROTECT, Some(ReadOnly)),
+        (WINDOWS_ERROR_SHARING_VIOLATION, Some(Locked)),
+        (WINDOWS_ERROR_LOCK_VIOLATION, Some(Locked)),
+        (WINDOWS_ERROR_NOT_READY, Some(Unavailable)),
+        (WINDOWS_ERROR_IO_DEVICE, Some(Unavailable)),
         (2, None),
     ];
     #[cfg(not(any(unix, windows)))]
@@ -153,8 +107,11 @@ fn classify_io_error_detects_platform_codes() {
     for (code, expected) in os_cases {
         #[cfg(unix)]
         assert_eq!(classify_unix_os_error(code), expected);
-        let err = io::Error::from_raw_os_error(code);
-        assert_eq!(classify_io_error(&err), expected, "os code {code}");
+        assert_eq!(
+            classify_io_error(&io::Error::from_raw_os_error(code)),
+            expected,
+            "os code {code}"
+        );
     }
 }
 
