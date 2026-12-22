@@ -30,6 +30,7 @@ use reqwest::Client;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::tools::image_gen::{ImageGenBackend, ImageGenCapabilities, ImageGenerateRequest};
@@ -389,7 +390,7 @@ pub struct XaiImageGenConfig {
 /// gateway).
 #[derive(Debug)]
 pub struct FalImageGenBackend {
-    client: Result<Client, String>,
+    client: OnceLock<Result<Client, String>>,
     transport: FalTransport,
     model_path: String,
 }
@@ -399,10 +400,7 @@ impl FalImageGenBackend {
     /// `fal-ai/flux/dev` as the default model.
     pub fn new(api_key: String) -> Self {
         Self {
-            client: http_ops::build_image_api_client(
-                "https://fal.run",
-                http_ops::FAL_IMAGE_TIMEOUT_SECS,
-            ),
+            client: OnceLock::new(),
             transport: FalTransport::Direct { api_key },
             model_path: DEFAULT_FAL_MODEL_PATH.into(),
         }
@@ -417,16 +415,24 @@ impl FalImageGenBackend {
     /// Construct a managed-mode backend from a resolved gateway config.
     pub fn from_managed(cfg: &ManagedToolGatewayConfig) -> Self {
         Self {
-            client: http_ops::build_image_api_client(
-                &cfg.gateway_origin,
-                http_ops::FAL_IMAGE_TIMEOUT_SECS,
-            ),
+            client: OnceLock::new(),
             transport: FalTransport::Managed {
                 gateway_origin: cfg.gateway_origin.clone(),
                 nous_token: cfg.nous_user_token.clone(),
             },
             model_path: DEFAULT_FAL_MODEL_PATH.into(),
         }
+    }
+
+    fn http_client(&self) -> Result<&Client, ToolError> {
+        let endpoint = match &self.transport {
+            FalTransport::Direct { .. } => "https://fal.run",
+            FalTransport::Managed { gateway_origin, .. } => gateway_origin.as_str(),
+        };
+        let cell = self.client.get_or_init(|| {
+            http_ops::build_image_api_client(endpoint, http_ops::FAL_IMAGE_TIMEOUT_SECS)
+        });
+        crate::backends::browser::http_guard::require_client(cell)
     }
 
     /// Resolve the best-available transport.

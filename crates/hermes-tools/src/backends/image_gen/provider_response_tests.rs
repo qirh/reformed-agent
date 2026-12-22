@@ -825,12 +825,12 @@ async fn managed_image_generation_normalises_images_and_reports_rejected_respons
     let server = MockServer::start().await;
     let image_url = format!("{}/fixture-artifact.png", server.uri());
     let provider = FalImageGenBackend {
-        client: Ok(Client::builder()
+        client: OnceLock::from(Ok(Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
-            .unwrap()),
+            .unwrap())),
         transport: FalTransport::Managed {
             gateway_origin: server.uri(),
             nous_token: "fixture-managed-image".into(),

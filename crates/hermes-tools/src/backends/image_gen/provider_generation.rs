@@ -6,7 +6,8 @@ impl ImageGenBackend for FalImageGenBackend {
         let url = http_ops::validate_image_api_url(&raw_url, "fal.ai API request failed")?;
         let (auth_name, auth_value) = self.transport.auth_header();
 
-        let resp = crate::backends::browser::http_guard::require_client(&self.client)?
+        let resp = self
+            .http_client()?
             .post(url)
             .header(auth_name, auth_value)
             .header("Content-Type", "application/json")
