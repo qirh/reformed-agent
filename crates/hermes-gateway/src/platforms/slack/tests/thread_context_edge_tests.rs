@@ -56,7 +56,7 @@ fn thread_context_clamps_quotes_checks_root_ts_and_zeroes_multibyte_budget() {
     let tight = SlackThreadContextOptions {
         max_total_bytes: 2,
         max_message_bytes: 2,
-        ..opts
+        ..opts.clone()
     };
     assert!(
         build_slack_thread_context(&utf8_msgs, "10.000", "10.005", &allowlist, &tight)
