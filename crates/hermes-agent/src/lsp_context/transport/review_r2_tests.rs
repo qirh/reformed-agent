@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncWrite, DuplexStream};
+use tokio::io::{AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::RpcTransport;
@@ -98,6 +98,30 @@ fn assert_rollback(client: &LspClient, uri: &str, expected: Option<i32>) {
         transport.doc_versions.lock().unwrap().get(uri).copied(),
         expected
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_diagnostics_do_not_turn_silence_or_disconnect_into_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    let (client, server, _) = connect_flag_client(dir.path()).await;
+    let uri = client.policy().path_to_uri(&file).unwrap();
+    client.notify_change(&uri, "fn main() {}").await.unwrap();
+    let malformed = make_notification(
+        "textDocument/publishDiagnostics",
+        json!({"uri": uri, "diagnostics": [{}]}),
+    );
+    send_val(&server, &malformed).await;
+    assert!(matches!(
+        client.diagnostics(&uri).await,
+        Err(LspError::Timeout { method, .. }) if method == "textDocument/publishDiagnostics"
+    ));
+    server.lock().await.shutdown().await.unwrap();
+    assert!(matches!(
+        client.diagnostics(&uri).await,
+        Err(LspError::Transport(message)) if message.contains("closed before publishing")
+    ));
 }
 
 #[tokio::test]

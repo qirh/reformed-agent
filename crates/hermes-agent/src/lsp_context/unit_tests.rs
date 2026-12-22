@@ -409,6 +409,12 @@ async fn spawned_child_lifecycle_stderr_and_kill_cleanup() {
         .expect("non-lsp child fails initialize");
     assert!(matches!(err, LspError::Transport(_)), "{err}");
 
+    let (exited, _out, _input) = SpawnedChild::spawn(&fail_spec, dir.path()).unwrap();
+    exited.wait_or_kill(Duration::from_secs(5)).await;
+    assert!(exited.child.lock().unwrap().is_none());
+    exited.wait_or_kill(Duration::ZERO).await;
+    assert!(exited.child.lock().unwrap().is_none());
+
     #[cfg(unix)]
     let sleeper = LspCommandSpec::new(vec!["sleep".to_string(), "5".to_string()]).unwrap();
     #[cfg(windows)]

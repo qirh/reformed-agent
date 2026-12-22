@@ -221,19 +221,7 @@ impl LspClient {
                 self.config.max_document_bytes
             )));
         }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| LspError::Transport(format!("failed to open {}: {e}", path.display())))?;
-        let mut text = String::new();
-        file.take(self.config.max_document_bytes.saturating_add(1))
-            .read_to_string(&mut text)
-            .await
-            .map_err(|e| LspError::Transport(format!("failed to read {}: {e}", path.display())))?;
-        if text.len() as u64 > self.config.max_document_bytes {
-            return Err(LspError::Transport(
-                "file grew beyond LSP document limit".into(),
-            ));
-        }
+        let text = read_document(path, self.config.max_document_bytes).await?;
         self.sync_text(path, uri, text).await
     }
 
@@ -403,4 +391,37 @@ impl LspClient {
             .map(SpawnedChild::stderr_lines)
             .unwrap_or_default()
     }
+}
+
+// A file can grow after the metadata check. Read one extra byte to detect it.
+async fn read_document(path: &Path, limit: u64) -> Result<String, LspError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| LspError::Transport(format!("failed to open {}: {e}", path.display())))?;
+    let mut text = String::new();
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut text)
+        .await
+        .map_err(|e| LspError::Transport(format!("failed to read {}: {e}", path.display())))?;
+    if text.len() as u64 > limit {
+        return Err(LspError::Transport(
+            "file grew beyond LSP document limit".into(),
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn document_growing_after_the_size_check_is_not_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.rs");
+    std::fs::write(&path, "abc").unwrap();
+    let limit = path.metadata().unwrap().len();
+    assert_eq!(read_document(&path, limit).await.unwrap(), "abc");
+    std::fs::write(&path, "abcd").unwrap();
+    assert!(matches!(
+        read_document(&path, limit).await,
+        Err(LspError::Transport(message)) if message.contains("grew beyond")
+    ));
 }

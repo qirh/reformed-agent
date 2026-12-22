@@ -377,11 +377,11 @@ fn dispatch_inbound(value: &Value, state: &InboundState) -> bool {
             true
         }
         RpcMessage::Request { id, method, params } => {
-            if let Ok(bytes) = serde_json::to_vec(&reply_for_server_request(id, &method, &params)) {
-                if state.reply_tx.try_send(bytes).is_err() {
-                    tracing::warn!(%method, "closing LSP transport after server reply queue overflow");
-                    return false;
-                }
+            let reply = reply_for_server_request(id, &method, &params);
+            let bytes = reply.to_string().into_bytes();
+            if state.reply_tx.try_send(bytes).is_err() {
+                tracing::warn!(%method, "closing LSP transport after server reply queue overflow");
+                return false;
             }
             true
         }

@@ -93,6 +93,26 @@ async fn cancelling_after_a_complete_write_removes_only_the_waiter() {
 }
 
 #[tokio::test]
+async fn only_the_matching_numeric_reply_completes_a_pending_request() {
+    let (mut server, reader) = tokio::io::duplex(4096);
+    let (mut sink, writer) = tokio::io::duplex(4096);
+    let transport = RpcTransport::start(reader, writer);
+    let (result, ()) = tokio::join!(
+        transport.request("initialize", Value::Null, Duration::from_secs(1)),
+        async {
+            let mut frames = FrameReader::new(&mut sink);
+            assert!(matches!(frames.read_frame().await.unwrap(), Frame::Body(_)));
+            let id = *transport.pending.lock().unwrap().keys().next().unwrap();
+            for wrong in [json!(id - 1), json!(id.to_string())] {
+                send_val(&mut server, &make_response_ok(wrong, json!("wrong"))).await;
+            }
+            send_val(&mut server, &make_response_ok(json!(id), json!("right"))).await;
+        }
+    );
+    assert_eq!(result.unwrap(), "right");
+}
+
+#[tokio::test]
 async fn malformed_replies_are_not_null_successes() {
     for reply in [
         json!({"id":1}),
