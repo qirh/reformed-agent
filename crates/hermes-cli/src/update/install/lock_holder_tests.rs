@@ -379,6 +379,28 @@ fn unix_symlink_parent_dir_is_refused_fail_closed() {
         inspect_lock_holder(&linked_dir.join(UPDATE_LOCK_FILE), 1_750_000_000),
         "symlink_parent",
     );
+
+    let file_parent = root.path().join("not-a-dir");
+    fs::write(&file_parent, b"file").expect("create regular file");
+    let file_err = super::super::lock(&file_parent)
+        .err()
+        .expect("file parent must refuse");
+    assert!(
+        !file_err.to_string().contains("symbolic link or junction"),
+        "{file_err}"
+    );
+
+    let loop_a = root.path().join("loop-a");
+    let loop_b = root.path().join("loop-b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).expect("symlink loop a");
+    std::os::unix::fs::symlink(&loop_a, &loop_b).expect("symlink loop b");
+    let loop_err = super::super::lock(&loop_a.join("child"))
+        .err()
+        .expect("symlink loop parent must refuse");
+    assert!(
+        loop_err.to_string().contains("symbolic link or junction"),
+        "{loop_err}"
+    );
 }
 
 #[cfg(unix)]

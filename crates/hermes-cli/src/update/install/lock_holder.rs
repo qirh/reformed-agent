@@ -120,7 +120,10 @@ fn open_lock_dir_unix(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
     rustix::fs::open(normalized, flags, Mode::empty()).map_err(|errno| {
-        if matches!(errno, rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) {
+        if matches!(errno, rustix::io::Errno::LOOP | rustix::io::Errno::MLINK)
+            || (errno == rustix::io::Errno::NOTDIR
+                && fs::symlink_metadata(normalized).is_ok_and(|meta| meta.file_type().is_symlink()))
+        {
             io::Error::new(
                 ErrorKind::InvalidInput,
                 "update lock directory must not be a symbolic link or junction",
