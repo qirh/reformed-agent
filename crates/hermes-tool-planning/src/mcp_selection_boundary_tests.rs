@@ -114,6 +114,34 @@ fn non_matching_tools_are_excluded_and_individual_field_weights_score_and_rank()
 }
 
 #[test]
+fn prompt_words_inside_other_names_do_not_displace_a_whole_name_component() {
+    let registry = Arc::new(ToolRegistry::new());
+    for name in ["mcp_linear_create_issue", "mcp_weather_forecast"] {
+        add_mcp_tool(&registry, name, "", JsonSchema::new("object"));
+    }
+    for (query, expected) in [
+        ("What is the weather in Paris?", "mcp_weather_forecast"),
+        ("Create a weather issue", "mcp_linear_create_issue"),
+        (
+            "Use mcp_weather_forecast to create an issue",
+            "mcp_weather_forecast",
+        ),
+        ("forec", "mcp_weather_forecast"),
+    ] {
+        let tools = select(
+            &GatewayConfig::default(),
+            &registry,
+            query,
+            &[],
+            Some(1),
+            None,
+        );
+        assert_eq!(tools.len(), 1, "{query}");
+        assert_eq!(tools[0].name, expected, "{query}");
+    }
+}
+
+#[test]
 fn soft_max_bytes_counts_exact_json_and_comma_framing() {
     let cfg = GatewayConfig::default();
     let reg = Arc::new(ToolRegistry::new());

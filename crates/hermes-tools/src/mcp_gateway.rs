@@ -324,9 +324,9 @@ pub fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
         return 0;
     }
     let name = schema.name.to_lowercase();
-    // A complete identifier outranks any partial name and parameter match (4 + 2).
-    if tokens == [name.as_str()] {
-        return 7;
+    // An explicit identifier wins even when embedded in an instruction.
+    if tokens.contains(&name) {
+        return usize::MAX;
     }
     let description = schema.description.to_lowercase();
     let params: Vec<_> = schema
@@ -338,10 +338,18 @@ pub fn search_score(schema: &ToolSchema, tokens: &[String]) -> usize {
         .collect();
     let mut score = 0;
     for token in tokens {
-        let by_name = name.contains(token);
+        // Short prompt words such as "is" and "in" occur inside unrelated names.
+        let by_name = if name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == token)
+        {
+            4
+        } else {
+            usize::from(name.contains(token))
+        };
         let by_param = params.iter().any(|param| param.contains(token));
-        score += usize::from(by_name) * 4 + usize::from(by_param) * 2;
-        if !by_name && !by_param && description.contains(token) {
+        score += by_name + usize::from(by_param) * 2;
+        if by_name == 0 && !by_param && description.contains(token) {
             score += 1;
         }
     }
