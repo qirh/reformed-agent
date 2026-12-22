@@ -139,7 +139,7 @@ fn prepare_oauth_http_client(
     Ok((url, client))
 }
 
-fn prepare_oauth_http_client_for(
+fn prepare_endpoint_http_client_for(
     raw_url: &str,
     timeout_secs: f64,
     operation: &str,

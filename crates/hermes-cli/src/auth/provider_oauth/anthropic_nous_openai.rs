@@ -114,7 +114,7 @@ where
     let (code_verifier, code_challenge) = build_oauth_pkce_pair();
     let auth_url =
         build_anthropic_authorize_url(&authorize_url, &client_id, &code_challenge, &code_verifier)?;
-    let (token_endpoint, client) = prepare_oauth_http_client_for(
+    let (token_endpoint, client) = prepare_endpoint_http_client_for(
         &token_url,
         timeout,
         "Anthropic OAuth token exchange failed",
@@ -427,7 +427,7 @@ fn build_nous_auth_state(
     Ok(state)
 }
 
-fn nous_oauth_url(mut portal: reqwest::Url, endpoint: &str) -> reqwest::Url {
+fn nous_portal_endpoint_url(mut portal: reqwest::Url, endpoint: &str) -> reqwest::Url {
     let path = format!(
         "{}/api/oauth/{endpoint}",
         portal.path().trim_end_matches('/')
@@ -440,13 +440,13 @@ pub async fn login_nous_device_code(
     options: NousDeviceCodeOptions,
 ) -> Result<NousAuthState, AgentError> {
     let cfg = resolve_nous_device_options(options);
-    let (portal, client) = prepare_oauth_http_client_for(
+    let (portal, client) = prepare_endpoint_http_client_for(
         &cfg.portal_base_url,
         cfg.timeout_secs,
         "Nous device code request failed",
     )?;
-    let token_url = nous_oauth_url(portal.clone(), "token");
-    let device_url = nous_oauth_url(portal, "device/code");
+    let token_url = nous_portal_endpoint_url(portal.clone(), "token");
+    let device_url = nous_portal_endpoint_url(portal, "device/code");
 
     println!("Starting Hermes login via Nous Portal...");
     println!("Portal: {}", device_url.origin().ascii_serialization());
@@ -490,10 +490,13 @@ async fn login_codex_device_code_for_urls(
     options: CodexDeviceCodeOptions,
 ) -> Result<CodexAuthState, AgentError> {
     let timeout_secs = default_http_timeout_seconds(options.timeout_seconds, 15.0);
-    let (issuer_url, issuer_client) =
-        prepare_oauth_http_client_for(issuer, timeout_secs, "failed to request codex device code")?;
+    let (issuer_url, issuer_client) = prepare_endpoint_http_client_for(
+        issuer,
+        timeout_secs,
+        "failed to request codex device code",
+    )?;
     let (token_endpoint, token_client) =
-        prepare_oauth_http_client_for(token_url, timeout_secs, "codex token exchange failed")?;
+        prepare_endpoint_http_client_for(token_url, timeout_secs, "codex token exchange failed")?;
     let issuer_base = issuer_url.as_str().trim_end_matches('/');
     login_codex_device_code_with_clients(
         &issuer_client,

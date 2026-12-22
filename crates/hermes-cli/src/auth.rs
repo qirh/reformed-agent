@@ -1198,7 +1198,7 @@ async fn refresh_nous_access_token_in(
     } else {
         state.client_id.trim().to_string()
     };
-    let (portal, client) = prepare_oauth_http_client_for(
+    let (portal, client) = prepare_endpoint_http_client_for(
         &state.portal_base_url,
         default_http_timeout_seconds(15.0, 15.0),
         "Nous OAuth refresh failed",
@@ -1206,7 +1206,7 @@ async fn refresh_nous_access_token_in(
     probe_auth_store_write(store)?;
 
     let response = client
-        .post(nous_oauth_url(portal, "token"))
+        .post(nous_portal_endpoint_url(portal, "token"))
         .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "refresh_token"),
