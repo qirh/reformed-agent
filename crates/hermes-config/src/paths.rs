@@ -212,7 +212,10 @@ fn holds_data(home: &Path) -> bool {
     // A dangling or inaccessible entry is not evidence that the profile is empty.
     HOME_DATA_MARKERS
         .iter()
-        .any(|marker| !absent(&home.join(marker)))
+        .any(|marker| match home.join(marker).symlink_metadata() {
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        })
 }
 
 /// ` Your earlier home ...` when `~/.hermes-agent-ultra` exists, else empty.
