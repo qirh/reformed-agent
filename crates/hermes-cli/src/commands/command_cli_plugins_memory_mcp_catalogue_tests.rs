@@ -75,7 +75,7 @@ fn catalogue_body() -> String {
                 "name": "notes",
                 "repo": "https://github.com/example/notes",
                 "sha": CATALOGUE_SHA,
-                "description": "Keeps notes. Portable Agent Plugins v1 package. \u{1b}[31mred",
+                "description": "Keeps notes. Portable Agent Plugins v1 package. \u{1b}[1mbold",
                 "maintainer": "example",
                 "title": "Notes",
                 "tier": "community",
@@ -287,7 +287,7 @@ fn plugin_catalogue_is_fetched_on_request_and_read_from_the_cache() {
             // Show prints the entry of a plugin that is not installed.
             "Plugin: notes (in the catalogue; not installed)",
             "Title:              Notes",
-            "Description:        Keeps notes. Portable Agent Plugins v1 package. \\u{1b}[31mred",
+            "Description:        Keeps notes. Portable Agent Plugins v1 package. \\u{1b}[1mbold",
             "Tier:               community",
             "Category:           tools",
             "Maintainer:         example",
