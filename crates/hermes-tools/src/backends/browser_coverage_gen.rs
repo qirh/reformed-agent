@@ -763,10 +763,7 @@ async fn cdp_client_and_browser_edge_paths() {
             Err(ToolError::ExecutionFailed("release boom".into()))
         }
     }
-    let failing = FailingRelease(CloudCdpConnection {
-        connection: Mutex::new(None),
-        client: Ok(reqwest::Client::new()),
-    });
+    let failing = FailingRelease(CloudCdpConnection::default());
     let _ = failing.cdp();
     let _ = failing.session_cdp_url().await;
     release_lost_session(&failing).await;
