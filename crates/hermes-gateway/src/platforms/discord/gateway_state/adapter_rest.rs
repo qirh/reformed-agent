@@ -232,7 +232,9 @@ impl DiscordAdapter {
         op: &str,
     ) -> Result<(), GatewayError> {
         self.ensure_liveness_healthy()?;
-        let path = format!("interactions/{interaction_id}/{interaction_token}/callback");
+        let id = validate_discord_path_segment(interaction_id, "interaction id")?;
+        let token = validate_discord_path_segment(interaction_token, "interaction token")?;
+        let path = format!("interactions/{id}/{token}/callback");
         self.send_json_request(reqwest::Method::POST, &path, body, op, op)
             .await?;
         Ok(())
@@ -305,15 +307,35 @@ impl DiscordAdapter {
     }
 }
 
+fn validate_discord_path_segment<'a>(value: &'a str, label: &str) -> Result<&'a str, GatewayError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
+        })
+    {
+        return Err(GatewayError::SendFailed(format!(
+            "Discord {label} contains invalid path characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
 async fn send_discord_rest_request(
     request: reqwest::RequestBuilder,
     transport_op: &str,
     api_op: &str,
 ) -> Result<reqwest::Response, GatewayError> {
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| GatewayError::SendFailed(format!("Discord {transport_op} failed: {e}")))?;
+    let resp = request.send().await.map_err(|e| {
+        GatewayError::SendFailed(format!(
+            "Discord {transport_op} failed: {}",
+            e.without_url()
+        ))
+    })?;
 
     if !resp.status().is_success() {
         let text = discord_response_text_limited(resp).await;
@@ -358,11 +380,12 @@ async fn discord_response_bytes_limited(
     limit_bytes: usize,
 ) -> Result<(Vec<u8>, bool), GatewayError> {
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| GatewayError::SendFailed(format!("Discord response read failed: {err}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        GatewayError::SendFailed(format!(
+            "Discord response read failed: {}",
+            err.without_url()
+        ))
+    })? {
         if body.len() + chunk.len() > limit_bytes {
             let remaining = limit_bytes.saturating_sub(body.len());
             body.extend_from_slice(&chunk[..remaining]);
@@ -413,7 +436,10 @@ async fn probe_discord_rest_liveness(
         .send()
         .await
         .map_err(|err| {
-            GatewayError::ConnectionFailed(format!("Discord liveness REST request failed: {err}"))
+            GatewayError::ConnectionFailed(format!(
+                "Discord liveness REST request failed: {}",
+                err.without_url()
+            ))
         })?;
     if resp.status().is_success() {
         return Ok(());

@@ -234,8 +234,12 @@ impl DiscordHistoryMessage {
         guild_id: Option<&str>,
     ) -> Option<Self> {
         let id = trust_context::non_empty_str(data.get("id"))?;
-        let (author_id, author_name, author_is_bot) = parse_history_author(data.get("author"));
-        let author_is_self = trust_context::author_matches_self(author_id.as_deref(), self_bot_id);
+        let (author_id, author_name, author_is_bot, author_is_self) =
+            trust_context::parse_message_author_identity(
+                data.get("author"),
+                data.get("webhook_id"),
+                self_bot_id,
+            );
         let author_role_ids = trust_context::extract_role_ids(data.get("member"));
         let author_role_guild_id = (!author_role_ids.is_empty())
             .then(|| {
@@ -250,7 +254,8 @@ impl DiscordHistoryMessage {
         let message_type = data
             .get("type")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u8;
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(0);
         let content = data
             .get("content")
             .and_then(serde_json::Value::as_str)
@@ -274,19 +279,6 @@ impl DiscordHistoryMessage {
             has_attachments,
         })
     }
-}
-
-fn parse_history_author(
-    author: Option<&serde_json::Value>,
-) -> (Option<String>, Option<String>, bool) {
-    let author_id = trust_context::non_empty_str(author.and_then(|a| a.get("id")));
-    let author_name = trust_context::non_empty_str(author.and_then(|a| a.get("global_name")))
-        .or_else(|| trust_context::non_empty_str(author.and_then(|a| a.get("username"))));
-    let author_is_bot = author
-        .and_then(|a| a.get("bot"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    (author_id, author_name, author_is_bot)
 }
 
 pub(super) fn discord_history_message_is_non_conversational(

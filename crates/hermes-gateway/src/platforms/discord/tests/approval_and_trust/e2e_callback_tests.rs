@@ -286,44 +286,72 @@ async fn approval_rest_validation_errors_fail_closed() {
         (
             "/channels/empty-id/messages",
             200,
-            json!({"id": " ", "channel_id": "empty-id"}).to_string(),
+            json!({"id": " ", "channel_id": "empty-id"}),
         ),
         (
             "/channels/wrong-ch/messages",
             200,
-            json!({"id": "m1", "channel_id": "other-ch"}).to_string(),
+            json!({"id": "m1", "channel_id": "other-ch", "author": {"id": "bot-self"}}),
         ),
         (
-            "/channels/fail-api/messages",
-            500,
-            "upstream error".to_string(),
+            "/channels/no-ch/messages",
+            200,
+            json!({"id": "m1", "channel_id": "", "author": {"id": "bot-self"}}),
         ),
         (
-            "/interactions/i-err/tok-err/callback",
-            503,
-            "callback error".to_string(),
+            "/channels/no-author/messages",
+            200,
+            json!({"id": "m1", "channel_id": "no-author"}),
         ),
+        ("/channels/fail-api/messages", 500, json!("upstream error")),
     ] {
         Mock::given(method("POST"))
             .and(path(route))
-            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
             .mount(&server)
             .await;
     }
-
     let adapter = loopback_adapter(&server, Some("app-1"));
     let req = approval_request("r1", "s1", "echo hi", "desc", false);
-    for ch in ["  ", "empty-id", "wrong-ch", "fail-api"] {
-        let opts = DiscordApprovalCardOptions::default();
+    for ch in [
+        "  ",
+        "../bad",
+        "ch/1",
+        "ch?x=1",
+        "empty-id",
+        "wrong-ch",
+        "no-ch",
+        "no-author",
+        "fail-api",
+    ] {
         assert!(adapter
-            .send_approval_request(ch, &req, None, opts)
+            .send_approval_request(ch, &req, None, DiscordApprovalCardOptions::default())
             .await
             .is_err());
     }
-    assert!(adapter
-        .respond_to_interaction_ephemeral("i-err", "tok-err", "denied")
-        .await
-        .is_err());
+}
+
+#[tokio::test]
+async fn interaction_callback_rest_and_path_errors_fail_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/interactions/i-err/tok-err/callback"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("callback error"))
+        .mount(&server)
+        .await;
+    let adapter = loopback_adapter(&server, Some("app-1"));
+    for (id, tok) in [
+        ("i-err", "tok-err"),
+        ("../bad", "tok"),
+        ("i1", "tok/evil"),
+        ("i1", "."),
+        ("i1", ".."),
+    ] {
+        assert!(adapter
+            .respond_to_interaction_ephemeral(id, tok, "denied")
+            .await
+            .is_err());
+    }
 }
 
 #[tokio::test]
@@ -336,10 +364,30 @@ async fn zero_and_overflowing_prompt_ttl_fail_before_posting() {
         authorized_actor_id: Some("   ".into()),
         ..DiscordApprovalCardOptions::default()
     };
-    assert!(adapter
-        .send_approval_request("ch-1", &req, None, blank_actor)
-        .await
-        .is_err());
+    let blank_guild = DiscordApprovalCardOptions {
+        guild_id: Some("   ".into()),
+        ..DiscordApprovalCardOptions::default()
+    };
+    for opts in [blank_actor, blank_guild] {
+        assert!(adapter
+            .send_approval_request("ch-1", &req, None, opts)
+            .await
+            .is_err());
+    }
+    for bad_req in [
+        approval_request("  ", "s1", "echo hi", "desc", false),
+        approval_request("r1", "  ", "echo hi", "desc", false),
+    ] {
+        assert!(adapter
+            .send_approval_request(
+                "ch-1",
+                &bad_req,
+                None,
+                DiscordApprovalCardOptions::default()
+            )
+            .await
+            .is_err());
+    }
     for bad_ttl in [Duration::ZERO, Duration::MAX] {
         let opts = DiscordApprovalCardOptions {
             prompt_ttl: bad_ttl,
@@ -363,14 +411,16 @@ async fn approval_transport_and_poisoned_store_errors_fail_closed() {
     bad_cfg.api_base_url = Some("invalid-base-url".into());
     let bad = DiscordAdapter::new(bad_cfg).expect("adapter");
     let req = approval_request("r1", "s1", "echo hi", "desc", false);
-    assert!(bad
+    let send_err = bad
         .send_approval_request("ch-1", &req, None, DiscordApprovalCardOptions::default())
         .await
-        .is_err());
-    assert!(bad
-        .respond_to_interaction_ephemeral("i1", "t1", "hi")
+        .expect_err("bad url send");
+    assert!(!send_err.to_string().contains("invalid-base-url"));
+    let cb_err = bad
+        .respond_to_interaction_ephemeral("i1", "secret-tok", "hi")
         .await
-        .is_err());
+        .expect_err("bad url callback");
+    assert!(!cb_err.to_string().contains("secret-tok"));
 
     let server = MockServer::start().await;
     mount_card_and_ephemeral_mocks(&server, "ok-ch", "m9").await;
@@ -389,6 +439,11 @@ async fn approval_transport_and_poisoned_store_errors_fail_closed() {
         .send_approval_request("ok-ch", &req, None, DiscordApprovalCardOptions::default())
         .await
         .is_err());
+    assert!(server
+        .received_requests()
+        .await
+        .expect("requests")
+        .is_empty());
     let ev = click("i1", "ok-ch", "m9", "op-1", "approval:id1:deny");
     assert!(adapter
         .handle_approval_callback(&ev, &DiscordInteractionAuthPolicy::default(), None)

@@ -373,3 +373,79 @@ fn prompt_store_evicts_expired_prompt_and_exposes_all_rejection_messages() {
         assert!(!rejection.ephemeral_message().is_empty());
     }
 }
+
+#[test]
+fn prompt_store_skips_expired_or_resolved_and_dedups_updates() {
+    let now = Instant::now();
+    let ttl = now + Duration::from_secs(10);
+    let mut store = DiscordApprovalPromptStore::with_limits(2, 2);
+    let policy = policy_with_users(&["op-1"]);
+    store.record(
+        prompt("past", "t-0", "m-0", &[DiscordApprovalAction::Deny], now),
+        now,
+    );
+    assert!(store.is_empty());
+    store.record(
+        prompt("p1", "t-1", "m-1", &[DiscordApprovalAction::Deny], ttl),
+        now,
+    );
+    store.record(
+        prompt("p2", "t-2", "m-2", &[DiscordApprovalAction::Deny], ttl),
+        now,
+    );
+    store.record(
+        prompt("p1", "t-1", "m-1", &[DiscordApprovalAction::Deny], ttl),
+        now,
+    );
+    assert_eq!(store.len(), 2);
+
+    let ev_p1 = click("i1", "t-1", "m-1", "op-1", "approval:p1:deny");
+    assert!(verify(&mut store, now, &ev_p1, &policy)
+        .expect("ok")
+        .is_some());
+    store.record(
+        prompt("p1", "t-1", "m-1", &[DiscordApprovalAction::Deny], ttl),
+        now,
+    );
+    assert_eq!(store.len(), 1);
+}
+
+#[test]
+fn prompt_store_checks_blank_ids_and_binding_before_expiry() {
+    let now = Instant::now();
+    let ttl = now + Duration::from_secs(10);
+    let mut store = DiscordApprovalPromptStore::new();
+    let policy = policy_with_users(&["op-1"]);
+    store.record(
+        prompt("p2", "t-2", "m-2", &[DiscordApprovalAction::Deny], ttl),
+        now,
+    );
+
+    let valid_p2 = click("i3", "t-2", "m-2", "op-1", "approval:p2:deny");
+    assert_eq!(
+        store.verify_and_consume(now, &valid_p2, Some("   "), &policy, None),
+        Err(DiscordApprovalCallbackRejection::InvalidCallback)
+    );
+    let wrong_ch = click("i2", "wrong", "m-2", "op-1", "approval:p2:deny");
+    assert_eq!(
+        verify(&mut store, ttl, &wrong_ch, &policy),
+        Err(DiscordApprovalCallbackRejection::ChannelMismatch)
+    );
+    assert_eq!(store.len(), 1);
+    assert_eq!(
+        verify(&mut store, ttl, &valid_p2, &policy),
+        Err(DiscordApprovalCallbackRejection::Expired)
+    );
+    let mut blank_bot = prompt("p3", "t-3", "m-3", &[DiscordApprovalAction::Deny], ttl);
+    blank_bot.bot_author_id = Some("  ".into());
+    store.record(blank_bot, now);
+    let ev_p3 = click("i4", "t-3", "m-3", "op-1", "approval:p3:deny");
+    assert_eq!(
+        verify(&mut store, now, &ev_p3, &policy),
+        Err(DiscordApprovalCallbackRejection::MessageMismatch)
+    );
+    assert!(DiscordAdapter::parse_interaction_create(&json!({
+        "id": "i5", "application_id": "a1", "type": 300, "token": "t1"
+    }))
+    .is_none());
+}

@@ -275,7 +275,9 @@ impl DiscordAdapter {
             .json(body)
             .send()
             .await
-            .map_err(|e| GatewayError::SendFailed(format!("Discord send failed: {e}")))
+            .map_err(|e| {
+                GatewayError::SendFailed(format!("Discord send failed: {}", e.without_url()))
+            })
     }
 
     /// Create a Discord forum post thread from message content.

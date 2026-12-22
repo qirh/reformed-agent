@@ -138,13 +138,20 @@ impl DiscordApprovalPromptStore {
     /// Record a newly sent approval prompt, pruning expired entries and bounding memory.
     pub fn record(&mut self, prompt: DiscordOfferedApprovalPrompt, now: Instant) {
         self.prune_expired(now);
-        while let Some(oldest) = (self.pending.len() >= self.max_pending)
-            .then(|| self.pending_order.pop_front())
-            .flatten()
-        {
-            self.pending.remove(&oldest);
+        if now >= prompt.expires_at || self.resolved.contains(&prompt.approval_id) {
+            return;
         }
         let id = prompt.approval_id.clone();
+        if self.pending.contains_key(&id) {
+            self.pending_order.retain(|existing| existing != &id);
+        } else {
+            while let Some(oldest) = (self.pending.len() >= self.max_pending)
+                .then(|| self.pending_order.pop_front())
+                .flatten()
+            {
+                self.pending.remove(&oldest);
+            }
+        }
         self.pending.insert(id.clone(), prompt);
         self.pending_order.push_back(id);
     }
@@ -180,12 +187,12 @@ impl DiscordApprovalPromptStore {
         let Entry::Occupied(entry) = self.pending.entry(parsed.approval_id) else {
             return Err(DiscordApprovalCallbackRejection::UnknownPrompt);
         };
+        verify_prompt_binding(entry.get(), interaction, &actor_user_id, parsed.action)?;
         if now >= entry.get().expires_at {
             let expired_id = entry.remove().approval_id;
             self.pending_order.retain(|id| id != &expired_id);
             return Err(DiscordApprovalCallbackRejection::Expired);
         }
-        verify_prompt_binding(entry.get(), interaction, &actor_user_id, parsed.action)?;
         let consumed = entry.remove();
         self.pending_order.retain(|id| id != &consumed.approval_id);
         self.record_resolved(consumed.approval_id.clone());
@@ -246,12 +253,11 @@ fn parse_approval_interaction(
     {
         return Err(DiscordApprovalCallbackRejection::InvalidCallback);
     }
-    if expected_application_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some_and(|expected_app| interaction.application_id.trim() != expected_app)
-    {
-        return Err(DiscordApprovalCallbackRejection::InvalidCallback);
+    if let Some(expected_app) = expected_application_id {
+        let expected_app = expected_app.trim();
+        if expected_app.is_empty() || interaction.application_id.trim() != expected_app {
+            return Err(DiscordApprovalCallbackRejection::InvalidCallback);
+        }
     }
     Ok(Some(parsed))
 }
@@ -326,21 +332,13 @@ fn verify_message_binding(
     if message_id != prompt.message_id {
         return Err(DiscordApprovalCallbackRejection::MessageMismatch);
     }
-    if prompt
-        .bot_author_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some_and(|expected_bot| {
-            interaction
-                .message_author_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                != Some(expected_bot)
-        })
-    {
-        return Err(DiscordApprovalCallbackRejection::MessageMismatch);
+    if let Some(expected_bot) = prompt.bot_author_id.as_deref() {
+        let expected_bot = expected_bot.trim();
+        if expected_bot.is_empty()
+            || normalized_opt(interaction.message_author_id.as_deref()) != Some(expected_bot)
+        {
+            return Err(DiscordApprovalCallbackRejection::MessageMismatch);
+        }
     }
     Ok(())
 }

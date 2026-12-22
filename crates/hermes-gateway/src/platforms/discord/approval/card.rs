@@ -189,11 +189,15 @@ fn is_valid_approval_id(approval_id: &str) -> bool {
 pub(in super::super) fn is_invisible_or_separator_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061c}'
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 

@@ -13,7 +13,7 @@ use super::super::core_config::{
     target_channel_id_for_metadata, DiscordAllowedMentions, DiscordSendMetadata,
 };
 use super::super::{
-    discord_response_json_limited, discord_response_text_limited, DiscordAdapter, DiscordMessage,
+    discord_response_json_limited, validate_discord_path_segment, DiscordAdapter, DiscordMessage,
     InteractionData,
 };
 use super::card::{
@@ -48,28 +48,16 @@ impl DiscordAdapter {
         options: DiscordApprovalCardOptions,
     ) -> Result<DiscordSentApprovalPrompt, GatewayError> {
         self.ensure_liveness_healthy()?;
-        if options
-            .authorized_actor_id
-            .as_deref()
-            .is_some_and(|id| id.trim().is_empty())
-        {
-            return Err(GatewayError::SendFailed(
-                "Discord approval actor ID cannot be blank".into(),
-            ));
-        }
-        let target_channel_id = target_channel_id_for_metadata(channel_id, metadata).trim();
-        if target_channel_id.is_empty() {
-            return Err(GatewayError::SendFailed(
-                "Discord approval prompt requires a target channel id".into(),
-            ));
-        }
-        let (now, expires_at) = resolve_prompt_expiry(options.prompt_ttl)?;
+        self.ensure_approval_store_healthy()?;
+        let (target_channel_id, now, expires_at) =
+            validate_approval_send_inputs(channel_id, request, metadata, &options)?;
 
         let approval_id = Uuid::new_v4().simple().to_string();
         let card = render_discord_approval_card(&approval_id, request, &options);
         let body = build_approval_message_payload(&card.content, card.components, metadata);
         let msg = self.post_approval_message(target_channel_id, &body).await?;
-        let message_id = validate_approval_message_response(&msg, target_channel_id)?;
+        let (message_id, bot_author_id) =
+            validate_approval_message_response(&msg, target_channel_id)?;
         let prompt = DiscordOfferedApprovalPrompt {
             approval_id: approval_id.clone(),
             request_id: request.request_id.clone(),
@@ -77,7 +65,7 @@ impl DiscordAdapter {
             channel_id: target_channel_id.to_string(),
             message_id: message_id.clone(),
             guild_id: options.guild_id,
-            bot_author_id: msg.author.map(|author| author.id),
+            bot_author_id: Some(bot_author_id),
             authorized_actor_id: options.authorized_actor_id,
             offered_choices: card.offered_choices.clone(),
             expires_at,
@@ -161,10 +149,6 @@ impl DiscordAdapter {
         interaction_token: &str,
         content: &str,
     ) -> Result<(), GatewayError> {
-        self.ensure_liveness_healthy()?;
-        let url = self.api_url(&format!(
-            "interactions/{interaction_id}/{interaction_token}/callback"
-        ));
         let body = serde_json::json!({
             "type": 4,
             "data": {
@@ -173,24 +157,13 @@ impl DiscordAdapter {
                 "allowed_mentions": { "parse": [], "replied_user": false },
             }
         });
-        let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| {
-                GatewayError::SendFailed(format!("Discord interaction response failed: {err}"))
-            })?;
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord interaction response API error: {text}"
-            )));
-        }
-        Ok(())
+        self.post_interaction_callback(
+            interaction_id,
+            interaction_token,
+            &body,
+            "interaction response",
+        )
+        .await
     }
 
     async fn post_approval_message(
@@ -198,25 +171,24 @@ impl DiscordAdapter {
         target_channel_id: &str,
         body: &serde_json::Value,
     ) -> Result<DiscordMessage, GatewayError> {
-        let url = self.api_url(&format!("channels/{target_channel_id}/messages"));
+        let path = format!("channels/{target_channel_id}/messages");
         let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(body)
-            .send()
-            .await
-            .map_err(|err| {
-                GatewayError::SendFailed(format!("Discord approval send failed: {err}"))
-            })?;
-        if !resp.status().is_success() {
-            let text = discord_response_text_limited(resp).await;
-            return Err(GatewayError::SendFailed(format!(
-                "Discord approval API error: {text}"
-            )));
-        }
+            .send_json_request(
+                reqwest::Method::POST,
+                &path,
+                body,
+                "approval send",
+                "approval",
+            )
+            .await?;
         discord_response_json_limited(resp).await
+    }
+
+    fn ensure_approval_store_healthy(&self) -> Result<(), GatewayError> {
+        let _store = self.approval_prompts.lock().map_err(|_| {
+            GatewayError::Platform("discord approval prompt store lock poisoned".into())
+        })?;
+        Ok(())
     }
 
     fn record_approval_prompt(
@@ -254,6 +226,43 @@ impl DiscordAdapter {
     }
 }
 
+fn validate_approval_send_inputs<'a>(
+    channel_id: &'a str,
+    request: &GatewayApprovalRequest,
+    metadata: Option<&'a DiscordSendMetadata>,
+    options: &DiscordApprovalCardOptions,
+) -> Result<(&'a str, Instant, Instant), GatewayError> {
+    if request.request_id.trim().is_empty() || request.session_key.trim().is_empty() {
+        return Err(GatewayError::SendFailed(
+            "Discord approval prompt requires non-empty request_id and session_key".into(),
+        ));
+    }
+    if options
+        .authorized_actor_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(GatewayError::SendFailed(
+            "Discord approval actor ID cannot be blank".into(),
+        ));
+    }
+    if options
+        .guild_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(GatewayError::SendFailed(
+            "Discord approval guild ID cannot be blank".into(),
+        ));
+    }
+    let target_channel_id = validate_discord_path_segment(
+        target_channel_id_for_metadata(channel_id, metadata),
+        "target channel id",
+    )?;
+    let (now, expires_at) = resolve_prompt_expiry(options.prompt_ttl)?;
+    Ok((target_channel_id, now, expires_at))
+}
+
 fn resolve_prompt_expiry(
     prompt_ttl: std::time::Duration,
 ) -> Result<(Instant, Instant), GatewayError> {
@@ -286,7 +295,7 @@ fn build_approval_message_payload(
 fn validate_approval_message_response(
     msg: &DiscordMessage,
     expected_channel_id: &str,
-) -> Result<String, GatewayError> {
+) -> Result<(String, String), GatewayError> {
     let message_id = msg.id.trim();
     if message_id.is_empty() {
         return Err(GatewayError::SendFailed(
@@ -294,12 +303,20 @@ fn validate_approval_message_response(
         ));
     }
     let returned_channel = msg.channel_id.trim();
-    if !returned_channel.is_empty() && returned_channel != expected_channel_id {
+    if returned_channel != expected_channel_id {
         return Err(GatewayError::SendFailed(format!(
             "Discord approval prompt channel mismatch: expected {expected_channel_id}, got {returned_channel}"
         )));
     }
-    Ok(message_id.to_string())
+    let bot_author_id = msg
+        .author
+        .as_ref()
+        .map(|author| author.id.trim())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            GatewayError::SendFailed("Discord approval prompt response missing author id".into())
+        })?;
+    Ok((message_id.to_string(), bot_author_id.to_string()))
 }
 
 fn approval_resolution_message(choice: ApprovalChoice, resolved_count: usize) -> &'static str {

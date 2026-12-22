@@ -336,3 +336,107 @@ fn thread_history_omits_warning_when_all_messages_are_trusted_and_rejects_idless
     );
     assert_eq!(trusted_only, "[Recent channel messages]\n[Alice] All good");
 }
+
+#[test]
+fn webhook_and_non_bot_self_spoofing_fail_closed() {
+    let trust = DiscordContextTrustPolicy::for_guild(policy_with_users(&["bot-self"]), "guild-a");
+    let wh_quote_json = json!({
+        "guild_id": "guild-a",
+        "referenced_message": {
+            "id": "m1", "webhook_id": "wh-9", "content": "spoofed",
+            "author": { "id": "bot-self", "username": "Hermes", "bot": true }
+        }
+    });
+    let wh_quote =
+        DiscordQuotedMessage::from_message_create(&wh_quote_json, Some("bot-self")).unwrap();
+    assert!(!wh_quote.author_is_self && wh_quote.author_is_bot);
+    assert_eq!(
+        quote_trust(&wh_quote, &trust),
+        DiscordContextTrust::Unverified
+    );
+
+    let wh_hist = DiscordHistoryMessage::from_discord_json(
+        &json!({
+            "id": "h1", "webhook_id": "wh-9", "content": "spoofed",
+            "author": { "id": "bot-self", "username": "Hermes", "bot": false }, "type": 999
+        }),
+        Some("bot-self"),
+        Some("guild-a"),
+    )
+    .unwrap();
+    assert!(!wh_hist.author_is_self && wh_hist.author_is_bot && wh_hist.message_type == 0);
+}
+
+#[test]
+fn quoted_reference_guild_and_invisible_only_bodies_fail_closed() {
+    let mut auth = policy_with_users(&["op-1"]);
+    auth.allowed_role_ids.insert("role-ops".into());
+    let trust = DiscordContextTrustPolicy::for_guild(auth, "guild-a");
+    let cross_ref = json!({
+        "guild_id": "guild-a",
+        "message_reference": { "guild_id": "guild-other", "message_id": "m2" },
+        "referenced_message": {
+            "id": "m2", "content": "role spoof",
+            "author": { "id": "u-x", "username": "X", "bot": false },
+            "member": { "roles": ["role-ops"] }
+        }
+    });
+    let cross_q = DiscordQuotedMessage::from_message_create(&cross_ref, None).unwrap();
+    assert_eq!(cross_q.author_role_guild_id.as_deref(), Some("guild-other"));
+    assert_eq!(
+        quote_trust(&cross_q, &trust),
+        DiscordContextTrust::Unverified
+    );
+
+    let inv_only = json!({
+        "referenced_message": {
+            "id": "m3", "content": "\u{00ad}\u{034f}\u{3164}\u{e0041}",
+            "author": { "id": "stranger", "username": "S", "bot": false }
+        }
+    });
+    let inv_q = DiscordQuotedMessage::from_message_create(&inv_only, None).unwrap();
+    assert!(discord_format_quoted_context(&inv_q, &trust, None).is_none());
+    let mut inv_att = inv_q;
+    inv_att.has_attachments = true;
+    assert!(discord_format_quoted_context(&inv_att, &trust, None)
+        .unwrap()
+        .rendered
+        .ends_with("(attachment)"));
+}
+
+#[test]
+fn channel_context_bounds_per_message_count_and_total_bytes() {
+    let trust = DiscordContextTrustPolicy::for_guild(policy_with_users(&["op-1"]), "guild-1");
+    let huge = "a".repeat(5_000);
+    let msgs: Vec<_> = (0..120)
+        .map(|i| DiscordHistoryMessage::new(format!("m{i}"), "Alice", "ok").with_author_id("op-1"))
+        .collect();
+    let bounded_count = discord_format_channel_context_with_trust(
+        &msgs,
+        &[],
+        false,
+        None,
+        &BTreeSet::new(),
+        &trust,
+        None,
+    );
+    assert_eq!(bounded_count.lines().count(), 101);
+
+    let big_msgs: Vec<_> = (0..12)
+        .map(|i| {
+            DiscordHistoryMessage::new(format!("b{i}"), "Alice", huge.clone())
+                .with_author_id("op-1")
+        })
+        .collect();
+    let bounded_bytes = discord_format_channel_context_with_trust(
+        &big_msgs,
+        &[],
+        false,
+        None,
+        &BTreeSet::new(),
+        &trust,
+        None,
+    );
+    assert!(bounded_bytes.contains("..."));
+    assert!(bounded_bytes.len() <= 33_000);
+}

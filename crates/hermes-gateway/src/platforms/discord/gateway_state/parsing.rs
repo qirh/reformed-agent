@@ -110,10 +110,11 @@ impl DiscordAdapter {
     pub fn parse_interaction_create(data: &serde_json::Value) -> Option<InteractionData> {
         let id = required_json_str(data, "id")?;
         let application_id = required_json_str(data, "application_id")?;
-        let interaction_type = data.get("type").and_then(serde_json::Value::as_u64)? as u8;
+        let interaction_type =
+            u8::try_from(data.get("type").and_then(serde_json::Value::as_u64)?).ok()?;
         let token = required_json_str(data, "token")?;
-        let channel_id = optional_json_str(data, "channel_id");
-        let guild_id = optional_json_str(data, "guild_id");
+        let channel_id = required_json_str(data, "channel_id");
+        let guild_id = required_json_str(data, "guild_id");
         let (user_id, user_is_bot, member_role_ids) = parse_interaction_actor(data);
         let cmd_data = data.get("data");
         let (command_name, custom_id, component_type) = parse_interaction_command_fields(cmd_data);
@@ -242,10 +243,6 @@ fn required_json_str(data: &serde_json::Value, key: &str) -> Option<String> {
     data.get(key)
         .and_then(serde_json::Value::as_str)
         .map(String::from)
-}
-
-fn optional_json_str(data: &serde_json::Value, key: &str) -> Option<String> {
-    required_json_str(data, key)
 }
 
 fn parse_mention_user_ids(mentions: Option<&serde_json::Value>) -> Vec<String> {
