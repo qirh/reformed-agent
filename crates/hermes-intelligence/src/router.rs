@@ -12,6 +12,8 @@ pub mod circuit_breaker;
 
 #[cfg(test)]
 mod circuit_breaker_tests;
+#[cfg(test)]
+mod stagnation_tests;
 
 pub use circuit_breaker::{
     provider_model_key, AdmissionDecision, CircuitBreakerConfig, CircuitState,
@@ -209,6 +211,7 @@ fn model_matches_requirements(
     requirements: &ModelRequirements,
     prompt_tokens: usize,
 ) -> bool {
+    let valid_cost = model.cost_per_input_token.is_finite() && model.cost_per_input_token >= 0.0;
     let has_caps = requirements
         .capabilities
         .iter()
@@ -220,11 +223,15 @@ fn model_matches_requirements(
     let fits_cost = requirements
         .max_cost
         .is_none_or(|max_cost| estimated_cost <= max_cost);
-    has_caps && fits_context && fits_cost
+    valid_cost && has_caps && fits_context && fits_cost
 }
 
 fn compare_candidates(a: &ModelInfo, b: &ModelInfo, prefer_fast: bool) -> Ordering {
-    let cost_ord = a.cost_per_input_token.total_cmp(&b.cost_per_input_token);
+    let cost_ord = if a.cost_per_input_token == b.cost_per_input_token {
+        Ordering::Equal
+    } else {
+        a.cost_per_input_token.total_cmp(&b.cost_per_input_token)
+    };
     let speed_ord = if prefer_fast {
         fastness_score(a).cmp(&fastness_score(b))
     } else {
@@ -456,6 +463,24 @@ mod tests {
             prefer_fast: false,
         };
         assert!(router.route("test", &req).is_err());
+    }
+
+    #[test]
+    fn router_rejects_non_finite_or_negative_costs_and_ties_signed_zero() {
+        let mut invalid = SmartModelRouter::new();
+        register_fixture(&mut invalid, "nan", 32, f64::NAN);
+        register_fixture(&mut invalid, "neg-nan", 32, -f64::NAN);
+        register_fixture(&mut invalid, "inf", 32, f64::INFINITY);
+        register_fixture(&mut invalid, "neg", 32, -0.01);
+        let req = ModelRequirements::default();
+        assert_eq!(invalid.route("hi", &req), Err(RouterError::NoModelMatched));
+
+        register_fixture(&mut invalid, "z-neg-zero", 32, -0.0);
+        register_fixture(&mut invalid, "a-pos-zero", 32, 0.0);
+        assert_eq!(
+            invalid.route("hi", &req).expect("zero-cost model matches"),
+            "a-pos-zero"
+        );
     }
 
     #[test]

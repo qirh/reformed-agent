@@ -45,7 +45,7 @@ fn normalize_key(key: &str) -> String {
 }
 
 fn clamped_until(now: Instant, duration: Duration) -> Instant {
-    now + duration.min(MAX_COOLDOWN)
+    now.checked_add(duration.min(MAX_COOLDOWN)).unwrap_or(now)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +253,7 @@ impl ProviderCircuitBreaker {
         match effective_state(entry, now) {
             CircuitState::Closed => true,
             CircuitState::HalfOpen { probes_used } => {
-                probes_used < self.config.max_half_open_probes
+                entry.failed_probes.saturating_add(probes_used) < self.config.max_half_open_probes
             }
             CircuitState::Open { .. } | CircuitState::NeedsAttention { .. } => false,
         }
@@ -282,7 +282,7 @@ impl ProviderCircuitBreaker {
         let victim = self
             .entries
             .iter()
-            .min_by_key(|(_, entry)| (entry.state != CircuitState::Closed, entry.last_touch))
+            .min_by_key(|(_, entry)| (eviction_tier(entry.state), entry.last_touch))
             .map(|(k, _)| k.clone());
         let _ = victim.and_then(|key| self.entries.remove(&key));
     }
@@ -296,6 +296,15 @@ impl ProviderCircuitBreaker {
 impl Default for ProviderCircuitBreaker {
     fn default() -> Self {
         Self::new(CircuitBreakerConfig::default())
+    }
+}
+
+fn eviction_tier(state: CircuitState) -> u8 {
+    match state {
+        CircuitState::Closed => 0,
+        CircuitState::Open { .. } => 1,
+        CircuitState::HalfOpen { .. } => 2,
+        CircuitState::NeedsAttention { .. } => 3,
     }
 }
 
@@ -318,7 +327,9 @@ fn admit_entry(
         CircuitState::Open { until } => AdmissionDecision::RejectedOpen {
             retry_after: until.saturating_duration_since(now),
         },
-        CircuitState::HalfOpen { probes_used } if probes_used < config.max_half_open_probes => {
+        CircuitState::HalfOpen { probes_used }
+            if entry.failed_probes.saturating_add(probes_used) < config.max_half_open_probes =>
+        {
             entry.outstanding_probes = probes_used + 1;
             entry.state = CircuitState::HalfOpen {
                 probes_used: entry.outstanding_probes,
@@ -360,7 +371,7 @@ fn record_failure_entry(
             };
         }
         CircuitState::HalfOpen { .. } | CircuitState::Open { .. } => {
-            entry.outstanding_probes -= 1;
+            entry.outstanding_probes = entry.outstanding_probes.saturating_sub(1);
             entry.failed_probes = entry.failed_probes.saturating_add(1);
             entry.state = if entry.failed_probes >= config.max_half_open_probes {
                 CircuitState::NeedsAttention {
@@ -454,7 +465,7 @@ impl StagnationTracker {
                 rotating_threshold,
                 max_recovery_cycles: config.max_recovery_cycles.max(1),
             },
-            window: VecDeque::with_capacity(window_size),
+            window: VecDeque::new(),
             recovery_cycles: 0,
         }
     }

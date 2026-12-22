@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use super::circuit_breaker::{
-    fnv1a_64, provider_model_key, AdmissionDecision, CircuitBreakerConfig, CircuitState,
-    ProviderCircuitBreaker, StagnationConfig, StagnationKind, StagnationTracker, StagnationVerdict,
+    provider_model_key, AdmissionDecision, CircuitBreakerConfig, CircuitState,
+    ProviderCircuitBreaker,
 };
 use super::{ModelCapability, ModelInfo, ModelRequirements, RouterError, SmartModelRouter};
 
@@ -203,6 +203,12 @@ fn half_open_probe_sweep_escalates_to_needs_attention_until_reset() {
         AdmissionDecision::HalfOpenProbe { probe_index: 0 }
     );
     assert_eq!(
+        breaker.admit("anthropic/claude", t_probe2),
+        AdmissionDecision::RejectedOpen {
+            retry_after: Duration::from_secs(20),
+        }
+    );
+    assert_eq!(
         breaker.record_failure("anthropic/claude", t_probe2 + Duration::from_secs(1)),
         CircuitState::NeedsAttention { failed_probes: 2 }
     );
@@ -316,6 +322,55 @@ fn bounded_capacity_evicts_closed_entries_before_open_entries() {
 }
 
 #[test]
+fn eviction_protects_needs_attention_and_half_open_over_open() {
+    let mut tiered = small_breaker(1, 10, 1, 2);
+    let t0 = Instant::now();
+    tiered.record_failure("escalated", t0);
+    let t1 = t0 + Duration::from_secs(10);
+    assert_eq!(
+        tiered.admit("escalated", t1),
+        AdmissionDecision::HalfOpenProbe { probe_index: 0 }
+    );
+    assert_eq!(
+        tiered.record_failure("escalated", t1),
+        CircuitState::NeedsAttention { failed_probes: 1 }
+    );
+    tiered.record_rate_limit("newer-open", Duration::from_secs(60), t1);
+    tiered.record_rate_limit("probing", Duration::from_secs(10), t1);
+    assert_eq!(tiered.state("newer-open", t1), CircuitState::Closed);
+    assert!(matches!(
+        tiered.state("escalated", t1),
+        CircuitState::NeedsAttention { .. }
+    ));
+
+    let t2 = t1 + Duration::from_secs(10);
+    assert_eq!(
+        tiered.admit("probing", t2),
+        AdmissionDecision::HalfOpenProbe { probe_index: 0 }
+    );
+    tiered.record_rate_limit("evicts-half-open", Duration::from_secs(60), t2);
+    assert_eq!(tiered.state("probing", t2), CircuitState::Closed);
+    assert!(matches!(
+        tiered.state("escalated", t2),
+        CircuitState::NeedsAttention { .. }
+    ));
+
+    let mut open_vs_half = small_breaker(1, 10, 2, 2);
+    open_vs_half.record_failure("probing", t0);
+    assert_eq!(
+        open_vs_half.admit("probing", t1),
+        AdmissionDecision::HalfOpenProbe { probe_index: 0 }
+    );
+    open_vs_half.record_rate_limit("open-victim", Duration::from_secs(60), t1);
+    open_vs_half.record_rate_limit("third", Duration::from_secs(60), t1);
+    assert_eq!(open_vs_half.state("open-victim", t1), CircuitState::Closed);
+    assert!(matches!(
+        open_vs_half.state("probing", t1),
+        CircuitState::HalfOpen { .. }
+    ));
+}
+
+#[test]
 fn select_healthy_model_fails_over_recovers_and_reports_all_unavailable() {
     let router = SmartModelRouter::with_default_models();
     let req = chat_requirements();
@@ -409,116 +464,43 @@ fn select_healthy_model_preserves_provider_probe_when_model_is_open() {
 }
 
 #[test]
-fn stagnation_detects_exact_repeat_and_resets_on_progress() {
-    let mut tracker = StagnationTracker::default();
-    assert_eq!(tracker.config(), StagnationConfig::default());
-    assert_eq!(tracker.window_len(), 0);
-    assert_eq!(tracker.recovery_cycles(), 0);
-    assert_eq!(fnv1a_64("alpha"), fnv1a_64("alpha"));
-    assert_ne!(fnv1a_64("alpha"), fnv1a_64("beta"));
-
-    let initial_verdicts = [
-        tracker.record_step("read_file", "path=a.rs", "err: enoent", false),
-        tracker.record_step("READ_FILE", "path=a.rs", "err: enoent", false),
-    ];
-    assert_eq!(initial_verdicts, [StagnationVerdict::Progressing; 2]);
-    assert_eq!(
-        tracker.record_step("read_file", " path=a.rs ", " err: enoent ", false),
-        StagnationVerdict::Stagnating {
-            streak: 3,
-            kind: StagnationKind::ExactRepeat,
-        }
-    );
-    assert_eq!(tracker.window_len(), 3);
-
-    assert_eq!(
-        tracker.record_step("write_file", "path=a.rs", "ok", true),
-        StagnationVerdict::Progressing
-    );
-    assert_eq!(tracker.window_len(), 0);
-    assert_eq!(
-        tracker.record_step("read_file", "path=a.rs", "err: enoent", false),
-        StagnationVerdict::Progressing
-    );
-}
-
-#[test]
-fn stagnation_detects_rotating_arguments_with_window_eviction() {
-    let mut tracker = StagnationTracker::new(StagnationConfig {
-        window_size: 4,
-        repeat_threshold: 3,
-        rotating_threshold: 3,
-        max_recovery_cycles: 2,
-    });
-
-    let warmup = [
-        ("search", "offset=0", "0 matches"),
-        ("status", "verbose=true", "idle"),
-        ("search", "offset=10", "0 matches"),
-    ];
-    for (tool, args, outcome) in warmup {
-        assert_eq!(
-            tracker.record_step(tool, args, outcome, false),
-            StagnationVerdict::Progressing
-        );
+fn select_healthy_model_caps_half_open_wave_by_prior_failed_probes() {
+    let mut router = SmartModelRouter::new();
+    for (name, provider, cost) in [("first", "p1", 1.0), ("second", "p2", 2.0)] {
+        router.register(ModelInfo {
+            name: name.into(),
+            provider: provider.into(),
+            context_window: 8_192,
+            cost_per_input_token: cost,
+            cost_per_output_token: cost,
+            capabilities: vec![ModelCapability::Chat],
+        });
     }
-
+    let mut breaker = small_breaker(1, 10, 2, 16);
+    let t0 = Instant::now();
+    breaker.record_failure("p1", t0);
+    let t1 = t0 + Duration::from_secs(10);
     assert_eq!(
-        tracker.record_step("search", "offset=20", "0 matches", false),
-        StagnationVerdict::Stagnating {
-            streak: 3,
-            kind: StagnationKind::RotatingArguments,
-        }
+        router
+            .select_healthy_model("hi", &chat_requirements(), &mut breaker, t1)
+            .expect("first wave probe")
+            .name,
+        "first"
     );
-
-    for idx in 0..3 {
-        let args = format!("step={idx}");
-        let outcome = format!("distinct-{idx}");
-        assert_eq!(
-            tracker.record_step("other", &args, &outcome, false),
-            StagnationVerdict::Progressing
-        );
-    }
-    assert_eq!(tracker.window_len(), 4);
-}
-
-#[test]
-fn stagnation_cyclic_recovery_cap_terminates_deterministically() {
-    let mut tracker = StagnationTracker::new(StagnationConfig {
-        window_size: 1,
-        repeat_threshold: 0,
-        rotating_threshold: 1,
-        max_recovery_cycles: 2,
-    });
-    assert_eq!(tracker.config().repeat_threshold, 2);
-    assert_eq!(tracker.config().rotating_threshold, 2);
-    assert_eq!(tracker.config().window_size, 2);
-
+    breaker.record_failure("p1", t1);
+    let t2 = t1 + Duration::from_secs(10);
     assert_eq!(
-        tracker.record_step("grep", "q=foo", "empty", false),
-        StagnationVerdict::Progressing
+        router
+            .select_healthy_model("hi", &chat_requirements(), &mut breaker, t2)
+            .expect("second wave allows one remaining probe")
+            .name,
+        "first"
     );
     assert_eq!(
-        tracker.record_recovery_cycle(),
-        StagnationVerdict::Progressing
-    );
-    assert_eq!(tracker.window_len(), 0);
-    assert_eq!(tracker.recovery_cycles(), 1);
-
-    assert_eq!(
-        tracker.record_recovery_cycle(),
-        StagnationVerdict::Exhausted { cycles: 2 }
-    );
-    assert_eq!(
-        tracker.record_step("grep", "q=bar", "ok", true),
-        StagnationVerdict::Exhausted { cycles: 2 }
-    );
-
-    tracker.reset();
-    assert_eq!(tracker.recovery_cycles(), 0);
-    assert_eq!(tracker.window_len(), 0);
-    assert_eq!(
-        tracker.record_step("grep", "q=bar", "ok", true),
-        StagnationVerdict::Progressing
+        router
+            .select_healthy_model("hi", &chat_requirements(), &mut breaker, t2)
+            .expect("remaining probe budget exhausted must fail over")
+            .name,
+        "second"
     );
 }
