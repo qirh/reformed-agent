@@ -1,15 +1,22 @@
 //! Real vision backend: call OpenAI-compatible multimodal API.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
-use base64::Engine;
 use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::tools::vision::VisionBackend;
 use hermes_core::ToolError;
+
+#[path = "vision_guard.rs"]
+mod guard;
+
+use guard::{
+    exec_err, extract_url_scheme, invalid, is_strict_loopback_vision_url,
+    read_local_image_data_url, validate_remote_image_url_content, MAX_LOCAL_IMAGE_BYTES,
+};
 
 /// Vision backend that calls an OpenAI-compatible vision endpoint.
 pub struct OpenAiVisionBackend {
@@ -89,26 +96,41 @@ impl OpenAiVisionBackend {
     }
 
     async fn encode_image_if_local(&self, image_url: &str) -> Result<Value, ToolError> {
-        if image_url.starts_with("http://") || image_url.starts_with("https://") {
-            if !validate_image_url_for_vision(image_url) {
-                return Err(ToolError::InvalidParams(format!(
-                    "Image URL is blocked by vision URL safety policy: {image_url}"
-                )));
-            }
-            Ok(json!({"type": "image_url", "image_url": {"url": image_url}}))
-        } else {
-            // Local file - read and base64 encode
-            let data = tokio::fs::read(image_url).await.map_err(|e| {
-                ToolError::ExecutionFailed(format!("Failed to read image '{}': {}", image_url, e))
-            })?;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
-            let mime = determine_image_mime_type(Path::new(image_url));
-            Ok(json!({
-                "type": "image_url",
-                "image_url": {"url": format!("data:{};base64,{}", mime, encoded)}
-            }))
+        if image_url.chars().any(char::is_control) {
+            return Err(invalid("Image URL contains invalid control characters"));
         }
+        let trimmed = image_url.trim();
+        if trimmed.is_empty() {
+            return Err(invalid("Image URL must not be empty"));
+        }
+        if let Some(scheme) = extract_url_scheme(trimmed) {
+            return validate_remote_image_url_content(trimmed, scheme);
+        }
+        let owned = trimmed.to_string();
+        map_blocking_join(
+            tokio::task::spawn_blocking(move || {
+                read_local_image_data_url(
+                    &owned,
+                    resolve_home_dir().as_deref(),
+                    cfg!(windows),
+                    MAX_LOCAL_IMAGE_BYTES,
+                )
+            })
+            .await,
+        )
     }
+}
+
+fn map_blocking_join(
+    res: Result<Result<Value, ToolError>, tokio::task::JoinError>,
+) -> Result<Value, ToolError> {
+    res.unwrap_or_else(|e| Err(exec_err(format!("Vision image task failed: {e}"))))
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    env_nonempty(&["HOME", "USERPROFILE"])
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
 }
 
 impl VisionEndpointConfig {
@@ -209,25 +231,6 @@ fn cloud_escalation_is_never() -> bool {
     })
 }
 
-fn is_strict_loopback_vision_url(raw: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return false;
-    }
-    parsed.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
-}
-
 fn default_vision_base_url(provider: &str) -> Option<&'static str> {
     match provider {
         "openai" => Some("https://api.openai.com/v1"),
@@ -275,47 +278,6 @@ fn provider_vision_api_key(provider: &str) -> Option<String> {
         _ => &[],
     };
     env_nonempty(keys)
-}
-
-pub(crate) fn determine_image_mime_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(|v| v.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        _ => "image/jpeg",
-    }
-}
-
-fn is_blocked_image_host(host: &str) -> bool {
-    let host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host == "metadata.google.internal"
-        || host == "metadata.goog"
-        || host == "metadata.internal"
-    {
-        return true;
-    }
-    host.parse::<IpAddr>()
-        .is_ok_and(|ip| crate::tools::url_safety::is_blocked_ip(&ip))
-}
-
-pub(crate) fn validate_image_url_for_vision(image_url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(image_url.trim()) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    parsed
-        .host_str()
-        .is_some_and(|host| !is_blocked_image_host(host))
 }
 
 pub(crate) fn vision_response_content(data: &Value) -> String {
@@ -387,6 +349,12 @@ impl VisionBackend for OpenAiVisionBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+
+    fn validate_image_url_for_vision(image_url: &str) -> bool {
+        extract_url_scheme(image_url)
+            .is_some_and(|scheme| validate_remote_image_url_content(image_url, scheme).is_ok())
+    }
 
     #[tokio::test]
     async fn vision_sends_a_local_image_as_a_data_url_and_decodes_the_response() {
@@ -519,34 +487,6 @@ mod tests {
     }
 
     #[test]
-    fn image_mime_type_matches_upstream_defaults() {
-        assert_eq!(
-            determine_image_mime_type(Path::new("photo.jpg")),
-            "image/jpeg"
-        );
-        assert_eq!(
-            determine_image_mime_type(Path::new("photo.jpeg")),
-            "image/jpeg"
-        );
-        assert_eq!(
-            determine_image_mime_type(Path::new("image.png")),
-            "image/png"
-        );
-        assert_eq!(
-            determine_image_mime_type(Path::new("anim.gif")),
-            "image/gif"
-        );
-        assert_eq!(
-            determine_image_mime_type(Path::new("modern.webp")),
-            "image/webp"
-        );
-        assert_eq!(
-            determine_image_mime_type(Path::new("unknown.bin")),
-            "image/jpeg"
-        );
-    }
-
-    #[test]
     fn image_url_validation_blocks_unsafe_schemes_and_hosts() {
         assert!(validate_image_url_for_vision(
             "https://example.com/image.jpg"
@@ -560,6 +500,9 @@ mod tests {
             "http://localhost:8080/image.png"
         ));
         assert!(!validate_image_url_for_vision("http://127.0.0.1/admin"));
+        for host in ["a.localhost", "localhost.localdomain"] {
+            assert!(!validate_image_url_for_vision(&format!("http://{host}/")));
+        }
         assert!(!validate_image_url_for_vision(
             "http://169.254.169.254/latest"
         ));
@@ -682,6 +625,34 @@ mod tests {
         assert_eq!(cfg.model, "local-vision-model");
     }
 
+    #[test]
+    fn lan_vision_servers_work_and_lan_image_urls_stay_refused() {
+        let _lock = crate::test_env::lock_env();
+        let _guard = EnvGuard::clear(&[
+            "AUXILIARY_VISION_PROVIDER",
+            "AUXILIARY_VISION_BASE_URL",
+            "AUXILIARY_VISION_API_KEY",
+            "AUXILIARY_VISION_MODEL",
+            "VISION_PROVIDER",
+            "HERMES_CLOUD_ESCALATION",
+        ]);
+        std::env::set_var("AUXILIARY_VISION_API_KEY", "vision-fixture-value");
+        for base_url in [
+            "http://192.168.1.50:8000/v1",
+            "http://10.0.0.5:11434/v1",
+            "http://100.64.0.7:11434/v1",
+        ] {
+            std::env::set_var("AUXILIARY_VISION_BASE_URL", base_url);
+            let backend = OpenAiVisionBackend::from_env().expect(base_url);
+            assert_eq!(backend.base_url, base_url);
+            let backend = OpenAiVisionBackend::new("k".into(), base_url.into(), "m".into());
+            assert!(backend.client.is_ok(), "{base_url}");
+        }
+        assert!(!validate_image_url_for_vision(
+            "http://192.168.1.50/image.png"
+        ));
+    }
+
     const ISOLATED_DEFAULTS: &str = "HERMES_TEST_VISION_ISOLATED_DEFAULTS";
 
     #[test]
@@ -799,7 +770,7 @@ mod tests {
         drop(closed);
         let img_dir = tempfile::tempdir().unwrap();
         let img = img_dir.path().join("x.png");
-        std::fs::write(&img, [0_u8, 1, 2]).unwrap();
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
         let err =
             OpenAiVisionBackend::new("k".into(), format!("http://{closed_addr}/v1"), "m".into())
                 .analyze(img.to_str().unwrap(), "what?")
@@ -853,3 +824,11 @@ mod tests {
 #[cfg(test)]
 #[path = "vision_ollama_tests.rs"]
 mod ollama_tests;
+
+#[cfg(test)]
+#[path = "vision_local_security_tests.rs"]
+mod local_security_tests;
+
+#[cfg(test)]
+#[path = "vision_mutants_tests.rs"]
+mod mutants_tests;

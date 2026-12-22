@@ -926,6 +926,9 @@ fn package_skill_tarball_into<W: std::io::Write>(
 #[path = "command_cli_chat_skills/search.rs"]
 mod skill_search;
 
+#[path = "command_cli_chat_skills/snapshot_ops.rs"]
+mod skill_snapshot;
+
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "command_cli_chat_skills_coverage_gen.rs"]
 mod coverage_gen_commands_command_cli_chat_skills;
@@ -1259,5 +1262,40 @@ mod cli_chat_skills_extra_tests {
     fn repo_root_for_skill_sync_from_falls_back_to_manifest_workspace_root() {
         let fallback = repo_root_for_skill_sync_from(None);
         assert!(fallback.join("Cargo.toml").is_file());
+    }
+}
+
+#[cfg(test)]
+mod skill_config_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn skills_config_leaves_an_unreadable_file_unchanged() {
+        let module = module_path!().split_once("::").unwrap().1;
+        if !crate::isolated_test_profile::enter(&format!(
+            "{module}::skills_config_leaves_an_unreadable_file_unchanged"
+        )) {
+            return;
+        }
+        std::env::set_var("HERMES_SKILLS_EXECUTION_TIER", "open");
+        let dir = hermes_config::hermes_home().join("skills").join("fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        for original in [
+            br#"{"region": "coast",}"#.as_slice(),
+            b"\xef\xbb\xbf{\"region\": \"coast\"}",
+            b"\xff\xfe{\0}\0",
+            b"[]",
+        ] {
+            std::fs::write(&path, original).unwrap();
+            for key in ["colour=blue", "region"] {
+                let action = Some("config".into());
+                let name = Some("fixture".into());
+                let result =
+                    handle_cli_skills(action, name, Some(key.into()), false, false, false).await;
+                assert!(result.is_err(), "{key}: {original:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
     }
 }

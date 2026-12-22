@@ -291,15 +291,12 @@ pub async fn handle_cli_mcp(
                     update_yaml_mcp_server(&config_dir, &srv, None, None, false, None, true)?;
                     println!("MCP server '{}' removed.", crate::mcp_config::redact_display(&srv));
                     if mcp_auth_path.exists() {
-                        let raw = tokio::fs::read_to_string(&mcp_auth_path)
-                            .await
-                            .unwrap_or_default();
-                        let mut auth: serde_json::Value =
-                            serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-                        if let Some(auth_obj) = auth.as_object_mut() {
-                            auth_obj.remove(&srv);
-                            let out = serde_json::to_string_pretty(&auth).unwrap_or_default();
-                            let _ = tokio::fs::write(&mcp_auth_path, out).await;
+                        let removed = read_json_object(&mcp_auth_path).and_then(|mut auth| {
+                            auth.remove(&srv);
+                            write_mcp_auth(&mcp_auth_path, &auth)
+                        });
+                        if let Err(e) = removed {
+                            eprintln!("Warning: any stored token for this server was not removed: {e}");
                         }
                     }
                 } else {
@@ -462,30 +459,15 @@ pub async fn handle_cli_mcp(
                     "Empty token; aborting mcp login".into(),
                 ));
             }
-            let mut auth: serde_json::Value = if mcp_auth_path.exists() {
-                let raw = tokio::fs::read_to_string(&mcp_auth_path)
-                    .await
-                    .map_err(|e| hermes_core::AgentError::Io(e.to_string()))?;
-                serde_json::from_str(&raw).unwrap_or(serde_json::json!({}))
-            } else {
-                serde_json::json!({})
-            };
-            if let Some(obj) = auth.as_object_mut() {
-                obj.insert(
-                    srv.clone(),
-                    serde_json::json!({
-                        "token": token,
-                        "updated_at": hermes_core::time::now_rfc3339(),
-                    }),
-                );
-            }
-            tokio::fs::write(
-                &mcp_auth_path,
-                serde_json::to_string_pretty(&auth)
-                    .map_err(|e| hermes_core::AgentError::Config(e.to_string()))?,
-            )
-            .await
-            .map_err(|e| hermes_core::AgentError::Io(e.to_string()))?;
+            let mut auth = read_json_object(&mcp_auth_path)?;
+            auth.insert(
+                srv.clone(),
+                serde_json::json!({
+                    "token": token,
+                    "updated_at": hermes_core::time::now_rfc3339(),
+                }),
+            );
+            write_mcp_auth(&mcp_auth_path, &auth)?;
             println!(
                 "Stored MCP auth token for '{}' in {}",
                 crate::mcp_config::redact_display(&srv),
@@ -888,6 +870,46 @@ fn unreal_mcp_status(config_dir: &Path) -> (bool, bool) {
     (from_json, from_yaml)
 }
 
+/// The JSON object stored at `path`, empty when there is no file. Any other
+/// content is an error, so that a later write cannot drop what the file holds.
+/// The error gives only a position, as the file may hold tokens.
+fn read_json_object(
+    path: &std::path::Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, hermes_core::AgentError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => {
+            return Err(hermes_core::AgentError::Io(format!(
+                "failed to read {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        hermes_core::AgentError::Config(format!(
+            "{} is not a valid JSON object (line {}, column {}); it was left unchanged. Correct or move it, then try again",
+            path.display(),
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+fn write_mcp_auth(
+    path: &std::path::Path,
+    auth: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), hermes_core::AgentError> {
+    let json = serde_json::to_vec_pretty(auth)
+        .map_err(|e| hermes_core::AgentError::Config(e.to_string()))?;
+    hermes_config::atomic_write_owner_only(path, &json)
+        .map_err(|e| hermes_core::AgentError::Io(e.to_string()))
+}
+
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "mcp_commands_coverage_gen.rs"]
 mod coverage_gen_commands_command_cli_plugins_memory_mcp_mcp_commands;
+
+#[cfg(test)]
+#[path = "mcp_auth_store_tests.rs"]
+mod mcp_auth_store_tests;
