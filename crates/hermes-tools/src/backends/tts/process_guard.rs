@@ -105,15 +105,19 @@ pub(super) fn finalize_process_wait(
     })
 }
 
+/// Terminates `child` and, on Unix, its process group.
+/// Callers must spawn `child` with `process_group(0)` on Unix; after reaping,
+/// `child.id()` is `None` and group signalling is skipped.
 fn kill_child_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(raw_pid) = child
         .id()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        .filter(|&pid| pid > 0)
+        .filter(|&pid| hermes_core::subprocess::validate_signal_group(pid).is_ok())
     {
-        // SAFETY: `raw_pid` is the process group leader created by `process_group(0)`,
-        // and the child has not yet been reaped so the kernel still holds this PGID.
+        // SAFETY: `validate_signal_group` rejects special IDs (<= 1) and our own group;
+        // `raw_pid` is the unreaped process group leader created by `process_group(0)`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let _ = libc::kill(-raw_pid, libc::SIGKILL);
         }
@@ -245,5 +249,28 @@ pub(super) fn map_command_error(err: ProcessRunError, provider_name: &str) -> To
             "TTS command provider '{provider_name}' timed out after {:.1}s",
             duration.as_secs_f64()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn kill_child_tree_handles_already_reaped_child() {
+        #[cfg(unix)]
+        let mut cmd = Command::new("true");
+        #[cfg(windows)]
+        let mut cmd = Command::new("cmd.exe");
+        #[cfg(windows)]
+        cmd.args(["/C", "exit 0"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .suppress_windows_console();
+        let mut child = cmd.spawn().expect("spawn exited child");
+        assert!(child.wait().await.expect("wait").success());
+        assert!(child.id().is_none());
+        kill_child_tree(&mut child);
     }
 }

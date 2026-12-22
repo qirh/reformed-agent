@@ -251,16 +251,8 @@ async fn temp_output_guard_removes_file_unless_disarmed_and_cancelled_process_dr
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn timeout_kills_subprocess_descendant_group() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let pid_file = tmp.path().join("child.pid");
-    let script = format!("sleep 10 & echo $! > '{}'; wait", pid_file.display());
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", &script]);
-    let res = run_bounded_process(cmd, None, proc_lim(200, 64)).await;
-    assert!(res.is_err());
-    let pid: libc::pid_t = tokio::fs::read_to_string(&pid_file)
+async fn assert_descendant_exits(pid_file: &Path) {
+    let pid: libc::pid_t = tokio::fs::read_to_string(pid_file)
         .await
         .expect("pid file")
         .trim()
@@ -276,4 +268,48 @@ async fn timeout_kills_subprocess_descendant_group() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(dead, "descendant pid {pid} survived process-group kill");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timeout_kills_subprocess_descendant_group() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("child.pid");
+    let script = format!("sleep 10 & echo $! > '{}'; wait", pid_file.display());
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", &script]);
+    let res = run_bounded_process(cmd, None, proc_lim(200, 64)).await;
+    assert!(res.is_err());
+    assert_descendant_exits(&pid_file).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_drop_kills_subprocess_descendant_group() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("drop_child.pid");
+    let script = format!("sleep 10 & echo $! > '{}'; wait", pid_file.display());
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", &script]);
+    let mut fut = Box::pin(run_bounded_process(cmd, None, proc_lim(5_000, 64)));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut created = false;
+    tokio::select! {
+        _ = &mut fut => panic!("sleep child exited before cancellation"),
+        () = async {
+            while tokio::time::Instant::now() < deadline {
+                if tokio::fs::read_to_string(&pid_file)
+                    .await
+                    .is_ok_and(|s| s.ends_with('\n') && s.trim().parse::<libc::pid_t>().is_ok())
+                {
+                    created = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    assert!(created, "descendant pid file was not written");
+    drop(fut);
+    assert_descendant_exits(&pid_file).await;
 }
