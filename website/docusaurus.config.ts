@@ -24,6 +24,7 @@ const softwareApplicationJsonLd = {
   '@context': 'https://schema.org',
   '@type': 'SoftwareApplication',
   name: 'Reformed Agent',
+  softwareVersion: '0.25.2',
   applicationCategory: 'DeveloperApplication',
   operatingSystem: 'Linux, macOS, Windows',
   license: 'https://github.com/yungSNAT/reformed-agent/blob/main/LICENSE',
