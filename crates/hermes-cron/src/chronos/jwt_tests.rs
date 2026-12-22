@@ -127,7 +127,7 @@ async fn rejects_duplicate_blank_and_missing_kids() {
     );
 
     let blank_jwks = json!({ "keys": [jwk] }).to_string();
-    let err = decoding_key_for_token_with_alg(Some("   "), &blank_jwks, Algorithm::ES256)
+    let err = decoding_key_for_token_with_alg(Some("   "), &blank_jwks, Some(Algorithm::ES256))
         .await
         .expect_err("blank kid must be rejected");
     assert!(
@@ -135,7 +135,7 @@ async fn rejects_duplicate_blank_and_missing_kids() {
         "got: {err}"
     );
 
-    let err = decoding_key_for_token_with_alg(None, &blank_jwks, Algorithm::ES256)
+    let err = decoding_key_for_token_with_alg(None, &blank_jwks, Some(Algorithm::ES256))
         .await
         .expect_err("missing kid on keyed single JWKS must be rejected");
     assert!(
@@ -144,7 +144,7 @@ async fn rejects_duplicate_blank_and_missing_kids() {
     );
 
     let empty_jwks = json!({ "keys": [] }).to_string();
-    let err = decoding_key_for_token_with_alg(None, &empty_jwks, Algorithm::ES256)
+    let err = decoding_key_for_token_with_alg(None, &empty_jwks, Some(Algorithm::ES256))
         .await
         .expect_err("empty JWKS must be rejected");
     assert!(
@@ -164,16 +164,19 @@ async fn inline_single_jwk_enforces_kid_and_accepts_strict_sig_key() {
         .await
         .expect("strict inline JWK should verify");
 
-    let err =
-        decoding_key_for_token_with_alg(Some("other-kid"), &jwk.to_string(), Algorithm::ES256)
-            .await
-            .expect_err("mismatched inline kid must be rejected");
+    let err = decoding_key_for_token_with_alg(
+        Some("other-kid"),
+        &jwk.to_string(),
+        Some(Algorithm::ES256),
+    )
+    .await
+    .expect_err("mismatched inline kid must be rejected");
     assert!(
         err.to_string().contains("did not contain matching kid"),
         "got: {err}"
     );
 
-    let err = decoding_key_for_token_with_alg(Some(" "), &jwk.to_string(), Algorithm::ES256)
+    let err = decoding_key_for_token_with_alg(Some(" "), &jwk.to_string(), Some(Algorithm::ES256))
         .await
         .expect_err("blank inline kid must be rejected");
     assert!(
@@ -185,11 +188,11 @@ async fn inline_single_jwk_enforces_kid_and_accepts_strict_sig_key() {
 #[tokio::test]
 async fn accepts_es384_and_rsa_alg_checks_and_rejects_unsupported_or_mismatched_algs() {
     let p384 = p384_jwk();
-    decoding_key_for_token_with_alg(None, &p384.to_string(), Algorithm::ES384)
+    decoding_key_for_token_with_alg(None, &p384.to_string(), Some(Algorithm::ES384))
         .await
         .expect("P-384 JWK matches ES384");
 
-    let err = decoding_key_for_token_with_alg(None, &p384.to_string(), Algorithm::HS256)
+    let err = decoding_key_for_token_with_alg(None, &p384.to_string(), Some(Algorithm::HS256))
         .await
         .expect_err("HS256 is unsupported");
     assert!(
@@ -197,7 +200,7 @@ async fn accepts_es384_and_rsa_alg_checks_and_rejects_unsupported_or_mismatched_
         "got: {err}"
     );
 
-    let err = decoding_key_for_token_with_alg(None, &p384.to_string(), Algorithm::RS256)
+    let err = decoding_key_for_token_with_alg(None, &p384.to_string(), Some(Algorithm::RS256))
         .await
         .expect_err("EC key is incompatible with RS256");
     assert!(
@@ -208,7 +211,7 @@ async fn accepts_es384_and_rsa_alg_checks_and_rejects_unsupported_or_mismatched_
 
     let mut p384_with_alg = p384;
     p384_with_alg["alg"] = json!("ES384");
-    decoding_key_for_token_with_alg(None, &p384_with_alg.to_string(), Algorithm::ES384)
+    decoding_key_for_token_with_alg(None, &p384_with_alg.to_string(), Some(Algorithm::ES384))
         .await
         .expect("P-384 JWK with alg ES384 matches ES384");
 
@@ -218,13 +221,13 @@ async fn accepts_es384_and_rsa_alg_checks_and_rejects_unsupported_or_mismatched_
         (Algorithm::RS512, "RS512"),
     ] {
         let rsa_jwk = json!({ "kty": "RSA", "n": "AQAB", "e": "AQAB", "alg": name }).to_string();
-        decoding_key_for_token_with_alg(None, &rsa_jwk, alg)
+        decoding_key_for_token_with_alg(None, &rsa_jwk, Some(alg))
             .await
             .unwrap_or_else(|err| panic!("RSA JWK with alg {name} must match {alg:?}: {err}"));
     }
 
     let rs256_jwk = json!({ "kty": "RSA", "n": "AQAB", "e": "AQAB", "alg": "RS256" }).to_string();
-    let err = decoding_key_for_token_with_alg(None, &rs256_jwk, Algorithm::RS384)
+    let err = decoding_key_for_token_with_alg(None, &rs256_jwk, Some(Algorithm::RS384))
         .await
         .expect_err("RS256 JWK must not verify RS384");
     assert!(err.to_string().contains("algorithm mismatch"), "got: {err}");
