@@ -196,7 +196,7 @@ fn parse_rejects_invalid_timestamps_versions_and_roots_fail_closed() {
 
 #[test]
 fn lock_metadata_accepts_exact_limits_and_rejects_one_more_byte() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join(UPDATE_LOCK_FILE);
     let now = 1_750_000_000;
     let holder = LockHolderMetadata {
@@ -206,14 +206,15 @@ fn lock_metadata_accepts_exact_limits_and_rejects_one_more_byte() {
     };
     let mut bytes = serialize_lock_holder(&holder);
     bytes.resize(MAX_LOCK_FILE_BYTES, b' ');
-    fs::write(&path, &bytes).unwrap();
+    fs::write(&path, &bytes).expect("write exact-limit lock");
     assert_eq!(
         inspect_lock_holder(&path, now),
         LockHolderState::Active(holder)
     );
     bytes.push(b' ');
-    fs::write(&path, &bytes).unwrap();
-    let metadata = fs::metadata(&path).unwrap();
+    fs::write(&path, &bytes).expect("write oversized lock");
+    assert_corrupt(inspect_lock_holder(&path, now), "oversized_lock_file");
+    let metadata = fs::metadata(&path).expect("oversized lock metadata");
     assert!(validate_lock_file_metadata(&metadata).is_err());
 }
 
@@ -287,13 +288,20 @@ fn bounded_reader_and_writer_helpers_enforce_limits_and_cleanup() {
     assert!(io_err.contains("simulated read failure"), "{io_err}");
 
     let dir = tempfile::tempdir().expect("tempdir");
-    for (name, fail_on_flush, expected) in [
-        ("partial-write.lock", false, "simulated write failure"),
-        ("partial-flush.lock", true, "simulated flush failure"),
+    for (fail_on_flush, expected) in [
+        (false, "simulated write failure"),
+        (true, "simulated flush failure"),
     ] {
-        let partial = dir.path().join(name);
+        let partial = dir.path().join(UPDATE_LOCK_FILE);
         fs::write(&partial, b"").expect("create partial file");
         let mut writer = FailingWriter { fail_on_flush };
+        #[cfg(unix)]
+        let write_err = {
+            let dir_fd = open_lock_dir_unix(dir.path()).expect("open temp dir");
+            write_new_lock_payload_in_dir(&dir_fd, &mut writer, b"payload")
+                .expect_err("failing writer errors")
+        };
+        #[cfg(not(unix))]
         let write_err = write_new_lock_payload(&partial, &mut writer, b"payload")
             .expect_err("failing writer errors");
         assert!(write_err.to_string().contains(expected), "{write_err}");
@@ -367,7 +375,6 @@ fn unix_symlink_parent_dir_is_refused_fail_closed() {
         .expect("trailing-slash symlink parent must refuse")
         .to_string()
         .contains("symbolic link or junction"));
-    assert!(validate_lock_parent(&trailing_slash).is_err());
     assert_corrupt(
         inspect_lock_holder(&linked_dir.join(UPDATE_LOCK_FILE), 1_750_000_000),
         "symlink_parent",
@@ -427,6 +434,8 @@ fn windows_junction_parent_and_lock_reparse_are_refused_fail_closed() {
         parent_err.to_string().contains("symbolic link or junction"),
         "{parent_err}"
     );
+    let trailing_backslash = PathBuf::from(format!("{}\\", junction_dir.display()));
+    assert!(validate_lock_parent(&trailing_backslash).is_err());
     assert_corrupt(
         inspect_lock_holder(&junction_dir.join(UPDATE_LOCK_FILE), 1_750_000_000),
         "junction_parent",

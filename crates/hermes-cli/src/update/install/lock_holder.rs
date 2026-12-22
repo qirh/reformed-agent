@@ -87,9 +87,12 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Refuses a missing, non-directory, or symlinked parent folder. On Windows `is_symlink`
-/// covers symbolic links and junctions only, so a folder carrying another reparse tag
-/// (a cloud-sync placeholder such as OneDrive) is still accepted, as before.
+/// Refuses a missing, non-directory, or symlinked parent folder on non-Unix
+/// hosts. On Windows `is_symlink` covers symbolic links and junctions only, so a
+/// folder carrying another reparse tag (such as a cloud-sync placeholder) is
+/// still accepted. Note: Windows leaf opens use `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// whilst parent-directory validation remains path-based.
+#[cfg(not(unix))]
 pub(super) fn validate_lock_parent(dir: &Path) -> io::Result<()> {
     let normalized = dir.components().as_path();
     let meta = fs::symlink_metadata(normalized)?;
@@ -117,7 +120,7 @@ fn open_lock_dir_unix(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
     rustix::fs::open(normalized, flags, Mode::empty()).map_err(|errno| {
-        if errno == rustix::io::Errno::LOOP {
+        if matches!(errno, rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) {
             io::Error::new(
                 ErrorKind::InvalidInput,
                 "update lock directory must not be a symbolic link or junction",
@@ -128,39 +131,51 @@ fn open_lock_dir_unix(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
     })
 }
 
-fn open_lock_for_create(dir: &Path, path: &Path) -> io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags};
-        let _ = path;
-        let dir_fd = open_lock_dir_unix(dir)?;
-        let flags = OFlags::WRONLY
-            .union(OFlags::CREATE)
-            .union(OFlags::EXCL)
-            .union(OFlags::NOFOLLOW)
-            .union(OFlags::CLOEXEC);
-        let fd = rustix::fs::openat(
-            &dir_fd,
-            UPDATE_LOCK_FILE,
-            flags,
-            Mode::RUSR.union(Mode::WUSR),
-        )?;
-        Ok(fs::File::from(fd))
-    }
-    #[cfg(not(unix))]
-    {
-        validate_lock_parent(dir)?;
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        opts.open(path)
-    }
+#[cfg(unix)]
+fn open_lock_for_create_unix(dir: &Path) -> io::Result<(std::os::fd::OwnedFd, fs::File)> {
+    use rustix::fs::{Mode, OFlags};
+    let dir_fd = open_lock_dir_unix(dir)?;
+    let flags = OFlags::WRONLY
+        .union(OFlags::CREATE)
+        .union(OFlags::EXCL)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    let fd = rustix::fs::openat(
+        &dir_fd,
+        UPDATE_LOCK_FILE,
+        flags,
+        Mode::RUSR.union(Mode::WUSR),
+    )?;
+    Ok((dir_fd, fs::File::from(fd)))
 }
 
+#[cfg(unix)]
+fn write_new_lock_payload_in_dir(
+    dir_fd: &std::os::fd::OwnedFd,
+    writer: &mut impl Write,
+    payload: &[u8],
+) -> io::Result<()> {
+    if let Err(err) = writer.write_all(payload).and_then(|()| writer.flush()) {
+        let _ = rustix::fs::unlinkat(dir_fd, UPDATE_LOCK_FILE, rustix::fs::AtFlags::empty());
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn open_lock_for_create(dir: &Path, path: &Path) -> io::Result<fs::File> {
+    validate_lock_parent(dir)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
+}
+
+#[cfg(not(unix))]
 fn write_new_lock_payload(path: &Path, writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     if let Err(err) = writer.write_all(payload).and_then(|()| writer.flush()) {
         let _ = fs::remove_file(path);
@@ -172,9 +187,19 @@ fn write_new_lock_payload(path: &Path, writer: &mut impl Write, payload: &[u8]) 
 /// Atomically creates `.hermes-update.lock` inside `dir` and writes `metadata`.
 pub(super) fn create_lock_file(dir: &Path, metadata: &LockHolderMetadata) -> io::Result<PathBuf> {
     let path = dir.join(UPDATE_LOCK_FILE);
-    let mut file = open_lock_for_create(dir, &path)?;
     let payload = serialize_lock_holder(metadata);
-    write_new_lock_payload(&path, &mut file, &payload)?;
+    #[cfg(unix)]
+    let mut file = {
+        let (dir_fd, mut file) = open_lock_for_create_unix(dir)?;
+        write_new_lock_payload_in_dir(&dir_fd, &mut file, &payload)?;
+        file
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let mut file = open_lock_for_create(dir, &path)?;
+        write_new_lock_payload(&path, &mut file, &payload)?;
+        file
+    };
     let _ = file.sync_all();
     Ok(path)
 }
@@ -333,6 +358,7 @@ fn parse_holder_fields(
 
 /// Reads and validates an existing lock file fail-closed without following symlinks.
 pub(super) fn inspect_lock_holder(path: &Path, now_unix: u64) -> LockHolderState {
+    #[cfg(not(unix))]
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(err) = validate_lock_parent(parent) {
             return LockHolderState::CorruptOrUnknown(err.to_string());
