@@ -674,25 +674,40 @@ impl SessionPersistence {
         Ok(restored)
     }
 
-    /// Batch insert messages into the database for FTS5 indexing.
+    /// Incrementally sync active session messages, preserving any matching prefix.
     fn flush_messages_to_session_db(
         conn: &rusqlite::Connection,
         session_id: &str,
         messages: &[Message],
     ) -> Result<(), AgentError> {
-        // Replace the live transcript while preserving inactive rewind audit rows.
-        conn.execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND active = 1",
-            rusqlite::params![session_id],
-        )
-        .map_err(|e| AgentError::Io(format!("Failed to clear old messages: {e}")))?;
+        // Replace only the diverged active tail while preserving inactive rewind audit rows.
+        let matched = Self::trim_diverged_active_messages(conn, session_id, messages)
+            .map_err(|e| AgentError::Io(format!("Failed to sync session messages: {e}")))?;
+        if matched == messages.len() {
+            return Ok(());
+        }
 
         let now = hermes_core::time::now_rfc3339();
         Self::insert_messages(
             conn,
             session_id,
-            messages.iter().map(|msg| (msg, now.as_str())),
+            messages[matched..].iter().map(|msg| (msg, now.as_str())),
         )
+    }
+
+    fn trim_diverged_active_messages(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        messages: &[Message],
+    ) -> rusqlite::Result<usize> {
+        let (matched, delete_from_id) = Self::active_message_prefix(conn, session_id, messages)?;
+        if let Some(first_diverged_id) = delete_from_id {
+            conn.execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND active = 1 AND id >= ?2",
+                rusqlite::params![session_id, first_diverged_id],
+            )?;
+        }
+        Ok(matched)
     }
 
     fn stored_role(role: MessageRole) -> &'static str {
@@ -704,42 +719,64 @@ impl SessionPersistence {
         }
     }
 
+    fn serialize_tool_calls(message: &Message) -> Option<String> {
+        message
+            .tool_calls
+            .as_ref()
+            .map(|tc| serde_json::to_string(tc).unwrap_or_default())
+    }
+
+    fn row_matches_message(row: &rusqlite::Row<'_>, message: &Message) -> rusqlite::Result<bool> {
+        let calls = Self::serialize_tool_calls(message);
+        let expected = [
+            Some(Self::stored_role(message.role)),
+            message.content.as_deref(),
+            message.tool_call_id.as_deref(),
+            message.name.as_deref(),
+            calls.as_deref(),
+            message.reasoning_content.as_deref(),
+        ];
+        for (offset, value) in expected.iter().enumerate() {
+            if row.get::<_, Option<String>>(offset + 1)?.as_deref() != *value {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Return `(matched_prefix_len, first_diverged_active_row_id)` in `id` order.
+    fn active_message_prefix(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        messages: &[Message],
+    ) -> rusqlite::Result<(usize, Option<i64>)> {
+        let mut stmt = conn.prepare(
+            "SELECT id, role, content, tool_call_id, name, tool_calls, reasoning_content
+             FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([session_id])?;
+        let mut matched = 0;
+        for message in messages {
+            let Some(row) = rows.next()? else {
+                return Ok((matched, None));
+            };
+            if !Self::row_matches_message(row, message)? {
+                return Ok((matched, Some(row.get(0)?)));
+            }
+            matched += 1;
+        }
+        let trailing_id = rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()?;
+        Ok((matched, trailing_id))
+    }
+
     /// Compare every persisted field in the same transaction that archives the rows.
     pub fn active_history_matches(
         tx: &rusqlite::Transaction<'_>,
         session_id: &str,
         messages: &[Message],
     ) -> rusqlite::Result<bool> {
-        let mut stmt = tx.prepare(
-            "SELECT role, content, tool_call_id, name, tool_calls, reasoning_content
-             FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id",
-        )?;
-        let mut rows = stmt.query([session_id])?;
-        for message in messages {
-            let Some(row) = rows.next()? else {
-                return Ok(false);
-            };
-            let calls = message
-                .tool_calls
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-            let expected = [
-                Some(Self::stored_role(message.role)),
-                message.content.as_deref(),
-                message.tool_call_id.as_deref(),
-                message.name.as_deref(),
-                calls.as_deref(),
-                message.reasoning_content.as_deref(),
-            ];
-            for (index, value) in expected.iter().enumerate() {
-                if row.get::<_, Option<String>>(index)?.as_deref() != *value {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(rows.next()?.is_none())
+        let (matched, diverged_id) = Self::active_message_prefix(tx, session_id, messages)?;
+        Ok(matched == messages.len() && diverged_id.is_none())
     }
 
     /// Insert active messages, each with the time it was recorded.
@@ -757,11 +794,7 @@ impl SessionPersistence {
 
         for (msg, created_at) in messages {
             let role = Self::stored_role(msg.role);
-
-            let tool_calls_json = msg
-                .tool_calls
-                .as_ref()
-                .map(|tc| serde_json::to_string(tc).unwrap_or_default());
+            let tool_calls_json = Self::serialize_tool_calls(msg);
 
             stmt.execute(rusqlite::params![
                 session_id,
