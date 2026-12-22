@@ -117,7 +117,7 @@ tools_config:
 
 The CLI ranks the query against names, parameter names and descriptions. Each selected tool keeps its entire definition. Explicitly enabled MCP tool names in scope stay pinned, count towards the byte budget and sit outside the count limit. If no pin matches, the top match can exceed the byte budget. A count limit of 0 keeps only pins. Disabled tools stay excluded.
 
-These limits apply to direct tools on `-q` and `chat --query`. They leave built-in tools, interactive sessions and gateway mode unchanged.
+These limits apply to direct tools on `-z` and `chat --query` outside the optional app runtime. They leave built-in tools, interactive sessions and gateway mode unchanged.
 
 ### Gateway tool mode
 
