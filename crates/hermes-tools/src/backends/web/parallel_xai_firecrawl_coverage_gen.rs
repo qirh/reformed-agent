@@ -7,12 +7,14 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ARTICLE_URL: &str = "https://docs.example.test/article";
 
-fn local_client() -> Client {
-    Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("build test HTTP client")
+fn local_client() -> OnceLock<Client> {
+    OnceLock::from(
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build test HTTP client"),
+    )
 }
 
 fn parallel_at(root: &str) -> ParallelWebBackend {

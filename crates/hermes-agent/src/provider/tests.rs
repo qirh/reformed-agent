@@ -126,3 +126,37 @@ fn build_restricted_http_client_fails_closed_and_supports_no_redirect_no_proxy()
     )
     .is_ok());
 }
+
+#[test]
+fn generic_provider_lazily_builds_and_resets_http_client() {
+    let provider = GenericProvider::new("http://127.0.0.1:1", "sk-test", "gpt-4o")
+        .with_optional_request_timeout_seconds(None)
+        .with_transport_policy(HttpTransportPolicy::SameOriginRedirect)
+        .unwrap();
+    assert!(provider.client.lock().unwrap().is_none());
+
+    let _ = provider.current_client();
+    assert!(provider.client.lock().unwrap().is_some());
+    let _ = provider.current_client();
+
+    let clone = provider.clone();
+    assert!(clone.client.lock().unwrap().is_some());
+
+    let timed = clone.with_optional_request_timeout_seconds(Some(15.0));
+    assert!(timed.client.lock().unwrap().is_none());
+    assert!(provider.client.lock().unwrap().is_some());
+
+    let _ = timed.current_client();
+    assert!(timed.client.lock().unwrap().is_some());
+
+    let direct = timed.with_direct_endpoint().unwrap();
+    assert!(direct.client.lock().unwrap().is_none());
+
+    let restricted = direct
+        .with_transport_policy(HttpTransportPolicy::NoRedirect)
+        .unwrap();
+    assert!(restricted.client.lock().unwrap().is_none());
+
+    restricted.refresh_client("test-refresh");
+    assert!(restricted.client.lock().unwrap().is_some());
+}

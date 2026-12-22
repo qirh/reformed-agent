@@ -335,7 +335,7 @@ impl ProviderFixtures {
         macro_rules! keyed_backend {
             ($backend:ident, $suffix:literal) => {
                 $backend {
-                    client: client.clone(),
+                    client: OnceLock::from(client.clone()),
                     api_key: TEST_KEY.into(),
                     base_url: format!("{base}/{}", $suffix),
                 }
@@ -348,16 +348,16 @@ impl ProviderFixtures {
             tavily_extract: keyed_backend!(TavilyExtractBackend, "tavily"),
             tavily_crawl: keyed_backend!(TavilyCrawlBackend, "tavily"),
             searxng: SearxngSearchBackend {
-                client: client.clone(),
+                client: OnceLock::from(client.clone()),
                 base_url: format!("{base}/searxng"),
             },
             brave: BraveFreeSearchBackend {
-                client: client.clone(),
+                client: OnceLock::from(client.clone()),
                 api_key: TEST_KEY.into(),
                 endpoint: format!("{base}/brave"),
             },
             ddg: DuckDuckGoSearchBackend {
-                client,
+                client: OnceLock::from(client),
                 endpoint: format!("{base}/ddg"),
                 timeout: Duration::from_secs(5),
             },

@@ -158,6 +158,22 @@ fn provider_http_client_builder(
     builder
 }
 
+pub(crate) fn cached_provider_http_client(
+    slot: &Mutex<Option<Client>>,
+    request_timeout: Option<Duration>,
+    policy: HttpTransportPolicy,
+) -> Client {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get_or_insert_with(|| {
+            build_provider_http_client_with_policy(request_timeout, policy)
+                .expect("provider HTTP client")
+        })
+        .clone()
+}
+
 #[cfg(test)]
 fn http_client_with_idle_timeout(request_timeout: Option<Duration>, idle: Duration) -> Client {
     provider_http_client_builder(request_timeout, idle)
