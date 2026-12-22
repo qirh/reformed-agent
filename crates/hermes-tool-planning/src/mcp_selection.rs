@@ -118,13 +118,19 @@ fn pick_lossless_mcp_tools(
     let (mut selected, unpinned): (Vec<ToolSchema>, Vec<ToolSchema>) = candidates
         .into_iter()
         .partition(|schema| request.pinned_tools.contains(&schema.name));
-    let tokens = query_tokens(request.query);
+    let tokens = query_tokens(request.query, |name| {
+        selected
+            .iter()
+            .chain(&unpinned)
+            .any(|s| s.name.eq_ignore_ascii_case(name))
+    });
     let normalized_query = request.query.trim().to_lowercase();
+    let list_all = !request.query.chars().any(char::is_alphanumeric);
     let mut ranked: Vec<(usize, ToolSchema)> = unpinned
         .into_iter()
         .filter_map(|schema| {
             let score = score_candidate(&schema, &normalized_query, &tokens);
-            (tokens.is_empty() || score > 0).then_some((score, schema))
+            (list_all || score > 0).then_some((score, schema))
         })
         .collect();
     ranked.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));

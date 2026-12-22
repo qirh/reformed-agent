@@ -154,11 +154,26 @@ async fn search_by_tool_name_ignores_the_common_prefix() {
         ("MCP_GITHUB_CREATE_ISSUE", "mcp_github_create_issue"),
         ("mcp_docs_search", "mcp_docs_search"),
         ("a documentation", "mcp_docs_search"),
+        ("mcp_ documentation", "mcp_docs_search"),
     ] {
         let found = gateway(&registry, json!({"action":"search", "query":query})).await;
         assert_eq!(found["total"], 1, "{query}");
         assert_eq!(found["tools"][0]["name"], name);
     }
+}
+
+#[tokio::test]
+async fn qualified_near_misses_find_relevant_tools_without_matching_the_prefix() {
+    let registry = gateway_registry();
+    for query in ["mcp_github_issue", "mcp_github_create_issues"] {
+        let found = gateway(&registry, json!({"action":"search", "query":query})).await;
+        assert_eq!(found["total"], 2, "{query}");
+        for tool in found["tools"].as_array().unwrap() {
+            assert!(tool["name"].as_str().unwrap().starts_with("mcp_github_"));
+        }
+    }
+    let empty = gateway(&registry, json!({"action":"search", "query":"mcp_*"})).await;
+    assert_eq!(empty["total"], 0);
 }
 
 #[tokio::test]
@@ -442,6 +457,37 @@ fn register_with_schema(
 }
 
 #[tokio::test]
+async fn auto_search_compares_the_serialized_utf8_bytes_with_the_result_budget() {
+    let registry = ToolRegistry::with_max_result_size(1_200);
+    let description = "账".repeat(700);
+    for name in ["mcp_books_query", "mcp_books_read"] {
+        register(&registry, name, "mcp-books", &description);
+    }
+    register_mcp_gateway(
+        &registry,
+        &["books".into()],
+        Arc::new(|_| ["mcp_books_query".into(), "mcp_books_read".into()].into()),
+    );
+    let full = gateway(
+        &registry,
+        json!({"action":"search","detail":"full","limit":1}),
+    )
+    .await;
+    let found = gateway(&registry, json!({"action":"search","limit":1})).await;
+    assert_eq!(full["tools"][0]["description"], description);
+    assert!(full.to_string().chars().count() < 1_200);
+    assert!(full.to_string().len() > 1_200);
+    assert_eq!(found["detail"], "index");
+    assert!(found.to_string().len() <= 1_200);
+    assert_eq!(found["tools"].as_array().unwrap().len(), 1);
+    let bounded = gateway(&registry, json!({"action":"search"})).await;
+    assert_eq!(bounded["total"], 2);
+    assert_eq!(bounded, found);
+    let index = gateway(&registry, json!({"action":"search","detail":"index"})).await;
+    assert_eq!(index["tools"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn wide_schemas_use_bounded_cards_and_stay_available_verbatim() {
     let registry = ToolRegistry::new();
     let name = "mcp_books_wide";
@@ -485,6 +531,7 @@ async fn wide_schemas_use_bounded_cards_and_stay_available_verbatim() {
 
 #[test]
 fn search_terms_preserve_identifiers_and_non_ascii_characters() {
+    let query_tokens = |query: &str| super::query_tokens(query, |name| name == "mcp_账_query");
     assert_eq!(
         query_tokens("MCP a 1 账 账 mcp_账_query!"),
         ["账", "mcp_账_query"]

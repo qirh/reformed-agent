@@ -76,6 +76,8 @@ fn non_matching_tools_are_excluded_and_individual_field_weights_score_and_rank()
         ("beta", "mcp_second"),
         ("gamma", "mcp_third"),
         ("MCP_SECOND", "mcp_second"),
+        ("mcp_second_extra", "mcp_second"),
+        ("mcp_ beta", "mcp_second"),
         ("a beta", "mcp_second"),
     ] {
         let req = McpSelectionRequest::new(query, &empty_pins);

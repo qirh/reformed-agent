@@ -292,15 +292,21 @@ fn parse_inspect_names(params: &Value) -> Result<Vec<String>, ToolError> {
     Ok(names)
 }
 
-/// Share query terms across direct selection and gateway discovery. Keep
-/// qualified identifiers whole so the common `mcp` prefix is never a hit.
-pub fn query_tokens(query: &str) -> Vec<String> {
+/// Keep registered identifiers whole. For near misses search by server and
+/// tool words, without treating the shared prefix as a match.
+pub fn query_tokens(query: &str, registered: impl Fn(&str) -> bool) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut tokens = Vec::new();
     for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_') {
         let lower = raw.to_lowercase();
-        let qualified = lower.starts_with("mcp_");
-        for part in lower.split(|c| !qualified && c == '_') {
+        let suffix = lower.strip_prefix("mcp_");
+        let qualified = suffix.is_some() && registered(&lower);
+        let term = if qualified {
+            &lower
+        } else {
+            suffix.unwrap_or(&lower)
+        };
+        for part in term.split(|c| !qualified && c == '_') {
             if !part.is_empty() && seen.insert(part.to_owned()) {
                 tokens.push(part.to_owned());
             }
@@ -396,14 +402,17 @@ fn search(
     query: &str,
     limit: usize,
     detail: SearchDetail,
-    max_chars: usize,
+    max_bytes: usize,
 ) -> String {
-    let tokens = query_tokens(query);
+    let tokens = query_tokens(query, |name| {
+        schemas.iter().any(|s| s.name.eq_ignore_ascii_case(name))
+    });
+    let list_all = !query.chars().any(char::is_alphanumeric);
     let mut hits: Vec<_> = schemas
         .into_iter()
         .filter_map(|schema| {
             let score = search_score(schema, &tokens);
-            (tokens.is_empty() || score > 0).then_some((score, schema))
+            (list_all || score > 0).then_some((score, schema))
         })
         .collect();
     hits.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
@@ -416,15 +425,26 @@ fn search(
             .map(|(_, schema)| lossless_entry(schema))
             .collect();
         let full = json!({"tools": tools, "total": total, "detail": "full"}).to_string();
-        if detail == SearchDetail::Full || full.chars().count() <= max_chars {
+        if detail == SearchDetail::Full || full.len() <= max_bytes {
             return full;
         }
     }
-    let cards: Vec<_> = hits
-        .into_iter()
-        .map(|(_, schema)| index_card(schema))
-        .collect();
-    json!({"tools": cards, "total": total, "detail": "index"}).to_string()
+    let mut index = format!(r#"{{"detail":"index","total":{total},"tools":["#);
+    for (i, (_, schema)) in hits.into_iter().enumerate() {
+        let card = index_card(schema).to_string();
+        // Count separators and the closing brackets. Never split a JSON card.
+        if detail == SearchDetail::Auto
+            && index.len() + usize::from(i > 0) + card.len() + 2 > max_bytes
+        {
+            break;
+        }
+        if i > 0 {
+            index.push(',');
+        }
+        index.push_str(&card);
+    }
+    index.push_str("]}");
+    index
 }
 
 /// Fetch exact, untruncated descriptions and input schemas for specific in-scope tools.
