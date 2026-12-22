@@ -26,136 +26,46 @@ pub fn resolve_query_tool_schemas(
     registry: &Arc<ToolRegistry>,
     query: Option<&str>,
 ) -> Vec<ToolSchema> {
+    let resolved = resolve_platform_tool_schemas(config, "cli", registry);
     let tools = &config.tools_config;
     let max_tools = tools.mcp_query_max_tools;
-    let soft_max_bytes = tools.mcp_query_max_bytes;
-    let Some(query) = query.filter(|_| max_tools.is_some() || soft_max_bytes.is_some()) else {
-        return resolve_platform_tool_schemas(config, "cli", registry);
+    let max_bytes = tools.mcp_query_max_bytes;
+    let Some(query) = query.filter(|_| max_tools.is_some() || max_bytes.is_some()) else {
+        return resolved;
     };
-    // The resolver applies the platform and disabled lists before pins.
-    let pinned_tools = tools
-        .enabled
-        .iter()
-        .map(|name| name.trim().to_owned())
-        .collect();
-    let request = McpSelectionRequest {
-        query,
-        pinned_tools: &pinned_tools,
-        max_tools,
-        soft_max_bytes,
-    };
-    select_platform_tool_schemas(config, "cli", registry, &request).schemas
-}
-
-/// Inputs for lossless MCP tool selection over a platform's allowed tools.
-#[derive(Debug, Clone, Copy)]
-pub struct McpSelectionRequest<'a> {
-    /// Turn or task text used for Unicode-safe lexical ranking.
-    pub query: &'a str,
-    /// In-scope MCP tool names that must always be included verbatim.
-    pub pinned_tools: &'a HashSet<String>,
-    /// Optional cap on non-pinned MCP tools emitted alongside built-ins.
-    pub max_tools: Option<usize>,
-    /// Optional soft serialized-JSON byte budget across emitted MCP tools.
-    /// Never truncates a tool and keeps at least the top matching tool when
-    /// one exists.
-    pub soft_max_bytes: Option<usize>,
-}
-
-impl<'a> McpSelectionRequest<'a> {
-    /// Create a lossless selection request with no tool count or byte cap.
-    #[must_use]
-    pub fn new(query: &'a str, pinned_tools: &'a HashSet<String>) -> Self {
-        Self {
-            query,
-            pinned_tools,
-            max_tools: None,
-            soft_max_bytes: None,
-        }
-    }
-}
-
-/// Output of [`select_platform_tool_schemas`] with exact serialized byte counts.
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpSelectionReport {
-    /// Deterministically sorted tool schemas (built-ins + verbatim selected MCP tools).
-    pub schemas: Vec<ToolSchema>,
-    /// Number of in-scope MCP tools before selection (0 in gateway mode).
-    pub total_mcp_candidates: usize,
-    /// Number of MCP tools emitted verbatim in `schemas`.
-    pub selected_mcp_count: usize,
-    /// Number of in-scope MCP tools omitted by selection.
-    pub omitted_mcp_count: usize,
-    /// Exact UTF-8 JSON byte length of `schemas`.
-    pub total_json_bytes: usize,
-    /// Exact UTF-8 JSON byte length of the selected MCP schemas alone.
-    pub mcp_json_bytes: usize,
-}
-
-/// Select in-scope platform tool schemas without mutating or truncating any
-/// emitted tool definition.
-///
-/// In gateway mode (`mcp_tool_mode: gateway`), returns the resolved platform
-/// tool schemas unchanged because the single `mcp` tool already replaces every
-/// MCP server tool. In direct mode, built-in tools are preserved verbatim,
-/// in-scope `pinned_tools` are kept verbatim, and remaining MCP candidates are
-/// ranked against `request.query` across tool names, parameter names and full
-/// descriptions (including trailing guidance suffixes).
-#[must_use]
-pub fn select_platform_tool_schemas(
-    config: &GatewayConfig,
-    platform: &str,
-    registry: &Arc<ToolRegistry>,
-    request: &McpSelectionRequest<'_>,
-) -> McpSelectionReport {
-    let resolved = resolve_platform_tool_schemas(config, platform, registry);
     if is_mcp_gateway_registered(registry) {
-        let total_json_bytes = serialized_json_bytes(&resolved);
-        return McpSelectionReport {
-            schemas: resolved,
-            total_mcp_candidates: 0,
-            selected_mcp_count: 0,
-            omitted_mcp_count: 0,
-            total_json_bytes,
-            mcp_json_bytes: 0,
-        };
+        return resolved;
     }
 
-    let (mut builtins, mcp_candidates): (Vec<ToolSchema>, Vec<ToolSchema>) = resolved
+    // Resolve the platform and disabled lists before applying any pins.
+    let pins: HashSet<_> = tools.enabled.iter().map(|name| name.trim()).collect();
+    let (mut builtins, candidates): (Vec<_>, Vec<_>) = resolved
         .into_iter()
         .partition(|schema| !is_mcp_server_tool(registry, &schema.name));
-    let total_mcp_candidates = mcp_candidates.len();
-    let selected_mcp = pick_lossless_mcp_tools(mcp_candidates, request);
-    let selected_mcp_count = selected_mcp.len();
-    let mcp_json_bytes = serialized_json_bytes(&selected_mcp);
-    builtins.extend(selected_mcp);
+    builtins.extend(pick_lossless_mcp_tools(
+        candidates, query, &pins, max_tools, max_bytes,
+    ));
     builtins.sort_by(|a, b| a.name.cmp(&b.name));
-    let total_json_bytes = serialized_json_bytes(&builtins);
-
-    McpSelectionReport {
-        schemas: builtins,
-        total_mcp_candidates,
-        selected_mcp_count,
-        omitted_mcp_count: total_mcp_candidates.saturating_sub(selected_mcp_count),
-        total_json_bytes,
-        mcp_json_bytes,
-    }
+    builtins
 }
 
 fn pick_lossless_mcp_tools(
     candidates: Vec<ToolSchema>,
-    request: &McpSelectionRequest<'_>,
+    query: &str,
+    pins: &HashSet<&str>,
+    max_tools: Option<usize>,
+    max_bytes: Option<usize>,
 ) -> Vec<ToolSchema> {
-    let (mut selected, unpinned): (Vec<ToolSchema>, Vec<ToolSchema>) = candidates
+    let (mut selected, unpinned): (Vec<_>, Vec<_>) = candidates
         .into_iter()
-        .partition(|schema| request.pinned_tools.contains(&schema.name));
-    let tokens = query_tokens(request.query, |name| {
+        .partition(|schema| pins.contains(schema.name.as_str()));
+    let tokens = query_tokens(query, |name| {
         selected
             .iter()
             .chain(&unpinned)
             .any(|s| s.name.eq_ignore_ascii_case(name))
     });
-    let list_all = !request.query.chars().any(char::is_alphanumeric);
+    let list_all = !query.chars().any(char::is_alphanumeric);
     let mut ranked: Vec<(usize, ToolSchema)> = unpinned
         .into_iter()
         .filter_map(|schema| {
@@ -168,29 +78,23 @@ fn pick_lossless_mcp_tools(
     let pin_satisfies_floor = selected
         .iter()
         .any(|schema| tokens.is_empty() || search_score(schema, &tokens) > 0);
-    let mut mcp_bytes = serialized_json_bytes(&selected);
-    let mut added_unpinned = 0usize;
+    let pinned = selected.len();
+    // A count-only limit does not need to serialise any schemas.
+    let mut used = max_bytes.map(|_| serialized_json_bytes(&selected));
     for (_, schema) in ranked {
-        if request.max_tools.is_some_and(|cap| added_unpinned >= cap) {
+        if max_tools.is_some_and(|cap| selected.len() - pinned >= cap) {
             break;
         }
-        let cand_bytes = serialized_json_bytes(&schema);
-        // `mcp_bytes` starts at 2 (`[]`); each item after the first adds 1 byte for `,`.
-        let framing = usize::from(!selected.is_empty());
-        let next_bytes = mcp_bytes.saturating_add(cand_bytes).saturating_add(framing);
-        let exceeds_budget = request
-            .soft_max_bytes
-            .is_some_and(|budget| next_bytes > budget);
-        if exceeds_budget && (pin_satisfies_floor || added_unpinned > 0) {
-            continue;
+        if let (Some(limit), Some(bytes)) = (max_bytes, &mut used) {
+            let next = bytes
+                .saturating_add(usize::from(!selected.is_empty()))
+                .saturating_add(serialized_json_bytes(&schema));
+            if next > limit && (pin_satisfies_floor || selected.len() > pinned) {
+                continue;
+            }
+            *bytes = next;
         }
-        mcp_bytes = next_bytes;
         selected.push(schema);
-        added_unpinned += 1;
     }
     selected
 }
-
-#[cfg(test)]
-#[path = "mcp_selection_boundary_tests.rs"]
-mod boundary_tests;

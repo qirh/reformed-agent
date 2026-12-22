@@ -1,17 +1,42 @@
 //! Tests and synthetic payload measurements for lossless MCP tool selection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use hermes_config::GatewayConfig;
 use hermes_core::{tool_schema, JsonSchema, ToolError, ToolHandler, ToolSchema};
-use hermes_tools::mcp_gateway::{register_mcp_gateway, MCP_GATEWAY_TOOL};
+use hermes_tools::mcp_gateway::{register_mcp_gateway, serialized_json_bytes, MCP_GATEWAY_TOOL};
 use hermes_tools::ToolRegistry;
 use serde_json::{json, Value};
 
-use crate::mcp_selection::{select_platform_tool_schemas, McpSelectionRequest};
+use crate::mcp_selection::resolve_query_tool_schemas;
 use crate::{platform_mcp_tool_names, resolve_platform_tool_schemas};
+
+#[path = "mcp_selection_boundary_tests.rs"]
+mod boundary_tests;
+
+fn select(
+    config: &GatewayConfig,
+    registry: &Arc<ToolRegistry>,
+    query: &str,
+    pins: &[&str],
+    max_tools: Option<usize>,
+    max_bytes: Option<usize>,
+) -> Vec<ToolSchema> {
+    let mut config = config.clone();
+    config.tools_config.enabled = pins.iter().map(|s| (*s).to_owned()).collect();
+    config.tools_config.mcp_query_max_tools = max_tools;
+    config.tools_config.mcp_query_max_bytes = max_bytes;
+    resolve_query_tool_schemas(&config, registry, Some(query))
+}
+
+fn mcp_tools(schemas: &[ToolSchema]) -> Vec<&ToolSchema> {
+    schemas
+        .iter()
+        .filter(|s| s.name.starts_with("mcp_"))
+        .collect()
+}
 
 struct DummyTool {
     schema: ToolSchema,
@@ -171,8 +196,6 @@ fn snapshot_registry(reg: &ToolRegistry) -> Vec<ToolSchema> {
 
 #[test]
 fn query_budgets_only_narrow_explicitly_configured_direct_queries() {
-    use crate::mcp_selection::resolve_query_tool_schemas;
-
     let (mut cfg, reg, originals) = large_description_fixture(false);
     let baseline = resolve_platform_tool_schemas(&cfg, "cli", &reg);
     let query = Some("operational");
@@ -198,8 +221,6 @@ fn query_budgets_only_narrow_explicitly_configured_direct_queries() {
 
 #[test]
 fn query_pins_cannot_restore_disabled_tools_or_expand_the_platform() {
-    use crate::mcp_selection::resolve_query_tool_schemas;
-
     let (mut cfg, reg, originals) = large_description_fixture(false);
     cfg.tools_config = serde_json::from_value(json!({
         "enabled": [" mcp_srv0_action_02 ", "mcp_srv0_action_03"],
@@ -226,39 +247,33 @@ fn lossless_selection_preserves_guidance_suffixes_builtins_and_registry() {
     assert!(baseline_bytes > 100_000, "baseline_bytes={baseline_bytes}");
 
     // Every single one of the 40 guidance suffixes can be selected losslessly.
-    let empty_pins = HashSet::new();
     for i in 0..40 {
         let query = format!("GUIDANCE_SUFFIX_{i:02}");
-        let mut req = McpSelectionRequest::new(&query, &empty_pins);
-        req.max_tools = Some(1);
-        let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
-        assert_eq!(report.total_mcp_candidates, 40);
-        assert_eq!(report.selected_mcp_count, 1);
-        assert_eq!(report.omitted_mcp_count, 39);
-        assert!(report.total_json_bytes < baseline_bytes / 15);
+        let report = select(&cfg, &reg, &query, &[], Some(1), None);
+        assert_eq!(mcp_tools(&baseline).len(), 40);
+        assert_eq!(mcp_tools(&report).len(), 1);
+        assert_eq!(baseline.len() - report.len(), 39);
+        assert!(serialized_json_bytes(&report) < baseline_bytes / 15);
         let expected_name = format!("mcp_srv{}_action_{i:02}", i / 10);
         let found = report
-            .schemas
             .iter()
             .find(|s| s.name == expected_name)
             .expect("selected matching MCP tool");
         assert_eq!(found, &originals[&expected_name], "must be 100% lossless");
         // All 5 built-ins preserved untouched.
         for builtin in ["patch", "read_file", "terminal", "web_search", "write_file"] {
-            assert!(report.schemas.iter().any(|s| s.name == builtin));
+            assert!(report.iter().any(|s| s.name == builtin));
         }
     }
 
     // Repeated call with pinned tool + max_tools=2 unpinned is deterministic and byte-identical.
-    let pins: HashSet<String> = ["mcp_srv0_action_00".to_string()].into();
-    let mut req = McpSelectionRequest::new("record_key_17", &pins);
-    req.max_tools = Some(2);
-    let first = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
-    let second = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
+    let pins = ["mcp_srv0_action_00"];
+    let first = select(&cfg, &reg, "record_key_17", &pins, Some(2), None);
+    let second = select(&cfg, &reg, "record_key_17", &pins, Some(2), None);
     assert_eq!(first, second);
-    assert_eq!(first.selected_mcp_count, 3); // 1 pinned + 2 ranked unpinned
-    assert!(first.schemas.iter().any(|s| s.name == "mcp_srv0_action_00"));
-    assert!(first.schemas.iter().any(|s| s.name == "mcp_srv1_action_17"));
+    assert_eq!(mcp_tools(&first).len(), 3); // 1 pinned + 2 ranked unpinned
+    assert!(first.iter().any(|s| s.name == "mcp_srv0_action_00"));
+    assert!(first.iter().any(|s| s.name == "mcp_srv1_action_17"));
     assert_eq!(snapshot_registry(&reg), before_registry);
 }
 
@@ -270,14 +285,10 @@ fn lossless_selection_handles_large_schemas_skewed_sizes_and_filters() {
         .len();
     assert!(baseline_bytes > 100_000, "baseline_bytes={baseline_bytes}");
 
-    let pins = HashSet::new();
-    let mut req = McpSelectionRequest::new("field_23_00", &pins);
-    req.max_tools = Some(1);
-    let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
-    assert_eq!(report.selected_mcp_count, 1);
-    assert!(report.total_json_bytes < baseline_bytes / 15);
+    let report = select(&cfg, &reg, "field_23_00", &[], Some(1), None);
+    assert_eq!(mcp_tools(&report).len(), 1);
+    assert!(serialized_json_bytes(&report) < baseline_bytes / 15);
     let selected = report
-        .schemas
         .iter()
         .find(|s| s.name == "mcp_schema2_query_23")
         .expect("matched by parameter property");
@@ -304,24 +315,15 @@ fn lossless_selection_handles_large_schemas_skewed_sizes_and_filters() {
         );
     }
     // Budget skips giant when a small tool matches first, keeping bytes tiny.
-    let mut small_req = McpSelectionRequest::new("small_query_token", &pins);
-    small_req.soft_max_bytes = Some(2_000);
-    let small_report = select_platform_tool_schemas(&cfg, "cli", &skew_reg, &small_req);
-    assert!(small_report.selected_mcp_count >= 1);
-    assert!(small_report.mcp_json_bytes <= 2_000);
-    assert!(!small_report
-        .schemas
-        .iter()
-        .any(|s| s.name == "mcp_skew_giant"));
+    let small_report = select(&cfg, &skew_reg, "small_query_token", &[], None, Some(2_000));
+    assert!(!mcp_tools(&small_report).is_empty());
+    assert!(serialized_json_bytes(&mcp_tools(&small_report)) <= 2_000);
+    assert!(!small_report.iter().any(|s| s.name == "mcp_skew_giant"));
 
     // Budget floor keeps the giant tool verbatim when it is the top match.
-    let mut giant_req = McpSelectionRequest::new("mcp_skew_giant", &pins);
-    giant_req.soft_max_bytes = Some(4_000);
-    giant_req.max_tools = Some(3);
-    let giant_report = select_platform_tool_schemas(&cfg, "cli", &skew_reg, &giant_req);
-    assert_eq!(giant_report.selected_mcp_count, 1);
+    let giant_report = select(&cfg, &skew_reg, "mcp_skew_giant", &[], Some(3), Some(4_000));
+    assert_eq!(mcp_tools(&giant_report).len(), 1);
     let giant = giant_report
-        .schemas
         .iter()
         .find(|s| s.name == "mcp_skew_giant")
         .expect("top-1 floor keeps giant verbatim");
@@ -329,61 +331,48 @@ fn lossless_selection_handles_large_schemas_skewed_sizes_and_filters() {
 
     // Empty query ranks alphabetically, so `mcp_skew_giant` is first and the
     // top-1 floor keeps it verbatim even when it exceeds `soft_max_bytes`.
-    let mut empty_req = McpSelectionRequest::new("   ---   ", &pins);
-    empty_req.soft_max_bytes = Some(1_000);
-    let empty_report = select_platform_tool_schemas(&cfg, "cli", &skew_reg, &empty_req);
-    assert!(empty_report.selected_mcp_count >= 1);
-    assert!(empty_report
-        .schemas
-        .iter()
-        .any(|s| s.name == "mcp_skew_giant"));
+    let empty_report = select(&cfg, &skew_reg, "   ---   ", &[], None, Some(1_000));
+    assert!(!mcp_tools(&empty_report).is_empty());
+    assert!(empty_report.iter().any(|s| s.name == "mcp_skew_giant"));
 
     // Disabled tool and disabled toolset remain excluded even if pinned.
     let mut filtered_cfg = GatewayConfig::default();
     filtered_cfg.tools_config.disabled = vec!["mcp_schema0_query_00".to_string()];
     filtered_cfg.agent.disabled_toolsets = vec!["mcp-schema1".to_string()];
-    let blocked_pins: HashSet<String> = [
-        "mcp_schema0_query_00".to_string(),
-        "mcp_schema1_query_10".to_string(),
-    ]
-    .into();
-    let filtered_req = McpSelectionRequest::new("schema0 query 00", &blocked_pins);
-    let filtered = select_platform_tool_schemas(&filtered_cfg, "cli", &reg, &filtered_req);
-    assert!(!filtered
-        .schemas
-        .iter()
-        .any(|s| s.name == "mcp_schema0_query_00"));
-    assert!(!filtered
-        .schemas
-        .iter()
-        .any(|s| s.name == "mcp_schema1_query_10"));
+    let filtered = select(
+        &filtered_cfg,
+        &reg,
+        "schema0 query 00",
+        &["mcp_schema0_query_00", "mcp_schema1_query_10"],
+        Some(usize::MAX),
+        None,
+    );
+    assert!(!filtered.iter().any(|s| s.name == "mcp_schema0_query_00"));
+    assert!(!filtered.iter().any(|s| s.name == "mcp_schema1_query_10"));
 }
 
 #[tokio::test]
 async fn measure_direct_selection_and_two_stage_gateway_losslessly() {
-    let pins = HashSet::new();
-
     // 1. Large descriptions fixture (~106 KB direct)
     let (d_cfg, d_reg, d_orig) = large_description_fixture(false);
     let d_base = serde_json::to_vec(&resolve_platform_tool_schemas(&d_cfg, "cli", &d_reg))
         .expect("json")
         .len();
-    let mut d_req3 = McpSelectionRequest::new("GUIDANCE_SUFFIX_12 srv1 action", &pins);
-    d_req3.max_tools = Some(3);
-    let d_sel3 = select_platform_tool_schemas(&d_cfg, "cli", &d_reg, &d_req3);
+    let d_sel3 = select(
+        &d_cfg,
+        &d_reg,
+        "GUIDANCE_SUFFIX_12 srv1 action",
+        &[],
+        Some(3),
+        None,
+    );
 
     let (g_cfg, g_reg, _) = large_description_fixture(true);
-    let g_report = select_platform_tool_schemas(
-        &g_cfg,
-        "cli",
-        &g_reg,
-        &McpSelectionRequest::new("anything", &pins),
-    );
-    assert_eq!(g_report.total_mcp_candidates, 0);
-    assert!(g_report.schemas.iter().any(|s| s.name == MCP_GATEWAY_TOOL));
+    let g_report = select(&g_cfg, &g_reg, "anything", &[], Some(1), None);
+    assert_eq!(mcp_tools(&g_report).len(), 0);
+    assert!(g_report.iter().any(|s| s.name == MCP_GATEWAY_TOOL));
     let g_prompt_mcp_only = serde_json::to_vec(
         &g_report
-            .schemas
             .iter()
             .find(|s| s.name == MCP_GATEWAY_TOOL)
             .expect("gateway"),
@@ -418,9 +407,14 @@ async fn measure_direct_selection_and_two_stage_gateway_losslessly() {
     let s_base = serde_json::to_vec(&resolve_platform_tool_schemas(&s_cfg, "cli", &s_reg))
         .expect("json")
         .len();
-    let mut s_req3 = McpSelectionRequest::new("field_23_00 schema2 query", &pins);
-    s_req3.max_tools = Some(3);
-    let s_sel3 = select_platform_tool_schemas(&s_cfg, "cli", &s_reg, &s_req3);
+    let s_sel3 = select(
+        &s_cfg,
+        &s_reg,
+        "field_23_00 schema2 query",
+        &[],
+        Some(3),
+        None,
+    );
 
     let (_sg_cfg, sg_reg, _) = large_schema_fixture(true);
     let sg_index_resp = sg_reg
@@ -441,8 +435,8 @@ async fn measure_direct_selection_and_two_stage_gateway_losslessly() {
     assert_eq!(sg_params, s_orig["mcp_schema2_query_23"].parameters);
 
     assert!(g_index_resp.len() < d_base / 15);
-    assert!(d_sel3.total_json_bytes < d_base / 5);
-    assert!(s_sel3.total_json_bytes < s_base / 5);
+    assert!(serialized_json_bytes(&d_sel3) < d_base / 5);
+    assert!(serialized_json_bytes(&s_sel3) < s_base / 5);
     assert!(sg_index_resp.len() < s_base / 15);
     assert!(g_prompt_mcp_only < 1_500);
 }
@@ -474,42 +468,47 @@ fn unrelated_pin_exhausting_budget_still_preserves_top_matching_tool() {
         JsonSchema::new("object"),
     );
 
-    let unrelated_pins: HashSet<String> = ["mcp_weather_forecast".to_string()].into();
-    let mut req = McpSelectionRequest::new("journal", &unrelated_pins);
-    req.max_tools = Some(1);
-    req.soft_max_bytes = Some(1);
-    let report = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
-    assert_eq!(report.selected_mcp_count, 2);
-    assert!(report
-        .schemas
-        .iter()
-        .any(|s| s.name == "mcp_weather_forecast"));
-    assert!(report.schemas.iter().any(|s| s.name == "mcp_journal_read"));
+    let report = select(
+        &cfg,
+        &reg,
+        "journal",
+        &["mcp_weather_forecast"],
+        Some(1),
+        Some(1),
+    );
+    assert_eq!(mcp_tools(&report).len(), 2);
+    assert!(report.iter().any(|s| s.name == "mcp_weather_forecast"));
+    assert!(report.iter().any(|s| s.name == "mcp_journal_read"));
 
     // Even when `max_tools` allows more, only the floor matching tool exceeds the exhausted budget.
-    req.max_tools = Some(2);
-    let report_cap2 = select_platform_tool_schemas(&cfg, "cli", &reg, &req);
-    assert_eq!(report_cap2.selected_mcp_count, 2);
+    let report_cap2 = select(
+        &cfg,
+        &reg,
+        "journal",
+        &["mcp_weather_forecast"],
+        Some(2),
+        Some(1),
+    );
+    assert_eq!(mcp_tools(&report_cap2).len(), 2);
 
     // When the pinned tool itself already matches the query, the soft budget stops extra tools.
-    let matching_pins: HashSet<String> = ["mcp_journal_write".to_string()].into();
-    let mut matching_pin_req = McpSelectionRequest::new("journal", &matching_pins);
-    matching_pin_req.max_tools = Some(2);
-    matching_pin_req.soft_max_bytes = Some(1);
-    let matching_pin_report = select_platform_tool_schemas(&cfg, "cli", &reg, &matching_pin_req);
-    assert_eq!(matching_pin_report.selected_mcp_count, 1);
+    let matching_pin_report = select(
+        &cfg,
+        &reg,
+        "journal",
+        &["mcp_journal_write"],
+        Some(2),
+        Some(1),
+    );
+    assert_eq!(mcp_tools(&matching_pin_report).len(), 1);
     assert!(matching_pin_report
-        .schemas
         .iter()
         .any(|s| s.name == "mcp_journal_write"));
 
     // Empty query with a pin already present satisfies the floor without adding over-budget tools.
-    let mut empty_pin_req = McpSelectionRequest::new("   ", &unrelated_pins);
-    empty_pin_req.soft_max_bytes = Some(1);
-    let empty_pin_report = select_platform_tool_schemas(&cfg, "cli", &reg, &empty_pin_req);
-    assert_eq!(empty_pin_report.selected_mcp_count, 1);
+    let empty_pin_report = select(&cfg, &reg, "   ", &["mcp_weather_forecast"], None, Some(1));
+    assert_eq!(mcp_tools(&empty_pin_report).len(), 1);
     assert!(empty_pin_report
-        .schemas
         .iter()
         .any(|s| s.name == "mcp_weather_forecast"));
 }

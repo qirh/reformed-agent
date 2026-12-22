@@ -12,8 +12,8 @@
     )
 )]
 
-pub mod mcp_selection;
-pub use mcp_selection::{select_platform_tool_schemas, McpSelectionReport, McpSelectionRequest};
+mod mcp_selection;
+pub use mcp_selection::resolve_query_tool_schemas;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

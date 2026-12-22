@@ -261,7 +261,7 @@ pub async fn handle_cli_chat_with_output(
             cron_backend
         };
         register_cronjob_tool(&tool_registry, cron_backend);
-        let mut schemas = hermes_tool_planning::mcp_selection::resolve_query_tool_schemas(
+        let mut schemas = hermes_tool_planning::resolve_query_tool_schemas(
             &config,
             &tool_registry,
             query.as_deref(),

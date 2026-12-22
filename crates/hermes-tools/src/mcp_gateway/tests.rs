@@ -531,6 +531,33 @@ async fn auto_search_compares_the_serialized_utf8_bytes_with_the_result_budget()
     assert_eq!(bounded, found);
     let index = gateway(&registry, json!({"action":"search","detail":"index"})).await;
     assert_eq!(index, bounded);
+    for request in [
+        json!({"action":"search","detail":"full","limit":50}),
+        json!({"action":"inspect","tools":["mcp_books_query","mcp_books_read"]}),
+    ] {
+        let error = gateway(&registry, request).await;
+        assert!(error["error"].as_str().unwrap().contains("one tool"));
+        assert!(error.to_string().len() <= 1_200);
+    }
+    let single = gateway(
+        &registry,
+        json!({"action":"inspect","tool":"mcp_books_query"}),
+    )
+    .await;
+    assert_eq!(single["tools"], full["tools"]);
+}
+
+#[test]
+fn full_search_accepts_an_exact_batch_and_rejects_one_byte_less() {
+    let left = tool_schema("mcp_a", "账", JsonSchema::new("object"));
+    let right = tool_schema("mcp_b", "Read", JsonSchema::new("object"));
+    let find = |max| search(vec![&right, &left], "", 2, SearchDetail::Full, max);
+    let full = find(usize::MAX).unwrap();
+    assert_eq!(find(full.len()).unwrap(), full);
+    assert!(matches!(
+        find(full.len() - 1),
+        Err(ToolError::ExecutionFailed(_))
+    ));
 }
 
 #[test]

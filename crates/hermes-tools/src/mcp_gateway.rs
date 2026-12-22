@@ -193,7 +193,9 @@ impl ToolHandler for McpGateway {
             }
             Some("inspect") => {
                 let requested = parse_inspect_names(&params)?;
-                registry.with_scoped_definitions(&scope, |schemas, _| inspect(schemas, &requested))
+                registry.with_scoped_definitions(&scope, |schemas, max_bytes| {
+                    inspect(schemas, &requested, max_bytes)
+                })
             }
             Some("call") => execute_call(&registry, &scope, &params).await,
             _ => Err(ToolError::InvalidParams(
@@ -449,7 +451,10 @@ fn search(
             total,
             tools: hits.iter().map(|(_, schema)| *schema).collect(),
         };
-        if detail == SearchDetail::Full || serialized_json_bytes(&full) <= max_bytes {
+        if detail == SearchDetail::Full {
+            return encode_definitions(&full, full.tools.len() == 1, max_bytes);
+        }
+        if serialized_json_bytes(&full) <= max_bytes {
             return encode_response(&full);
         }
     }
@@ -479,8 +484,26 @@ fn search(
     Ok(index)
 }
 
+// An explicit request for one tool must still be able to retrieve a wide schema.
+fn encode_definitions(
+    value: &impl serde::Serialize,
+    single: bool,
+    max_bytes: usize,
+) -> Result<String, ToolError> {
+    if !single && serialized_json_bytes(value) > max_bytes {
+        return Err(ToolError::ExecutionFailed(
+            "MCP definitions exceed the result limit. Request one tool at a time.".into(),
+        ));
+    }
+    encode_response(value)
+}
+
 /// Fetch exact, untruncated descriptions and input schemas for specific in-scope tools.
-fn inspect(schemas: Vec<&ToolSchema>, requested: &[String]) -> Result<String, ToolError> {
+fn inspect(
+    schemas: Vec<&ToolSchema>,
+    requested: &[String],
+    max_bytes: usize,
+) -> Result<String, ToolError> {
     #[derive(serde::Serialize)]
     struct Inspection<'a> {
         tools: Vec<&'a ToolSchema>,
@@ -498,7 +521,8 @@ fn inspect(schemas: Vec<&ToolSchema>, requested: &[String]) -> Result<String, To
             result.missing.push(name);
         }
     }
-    encode_response(&result)
+    let single = result.tools.len() == 1 && result.missing.is_empty();
+    encode_definitions(&result, single, max_bytes)
 }
 
 #[cfg(test)]
