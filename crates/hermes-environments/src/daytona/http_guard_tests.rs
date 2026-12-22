@@ -10,9 +10,8 @@ use tokio::time::timeout;
 use super::http_guard::{
     append_path_segments, build_bearer_header, build_client_from_builder, build_daytona_client,
     checked_response, classify_request_error, execute_response_limit, read_bounded_bytes,
-    read_bounded_error_body, redact_auth_material, resolve_toolbox_target,
-    validate_parsed_components, validate_sandbox_toolbox, DAYTONA_CONNECT_TIMEOUT,
-    MAX_DAYTONA_DOWNLOAD_BYTES, MAX_DAYTONA_ERROR_BYTES,
+    resolve_toolbox_target, validate_parsed_components, validate_sandbox_toolbox,
+    DAYTONA_CONNECT_TIMEOUT, MAX_DAYTONA_DOWNLOAD_BYTES,
 };
 use super::{DaytonaBackend, DOWNLOAD_LIMIT_HINT};
 use hermes_core::{AgentError, TerminalBackend};
@@ -243,14 +242,6 @@ fn validates_bearer_headers_redaction_limits_and_client_builder_errors() {
         "Bearer daytona-fixture-token"
     );
 
-    let sample = "Authorization: Bearer tok_alpha\nProxy-Authorization: Basic xyz\n{\"err\":\"bad Bearer tok_beta_0123456789abcdef\"}";
-    let redacted = redact_auth_material(sample);
-    assert!(!redacted.contains("tok_alpha") && !redacted.contains("tok_beta"));
-    assert!(!redacted.contains("Basic xyz"));
-    assert!(redacted.contains("Authorization: [REDACTED]"));
-    assert!(redacted.contains("Proxy-Authorization: [REDACTED]"));
-    assert!(redacted.ends_with("{\"err\":\"bad Bearer [REDACTED]\"}"));
-
     assert_eq!(execute_response_limit(64), (16 * 1024 + 64) * 1024);
     assert_eq!(execute_response_limit(4 << 20), (24 * 1024 + 64) * 1024);
 
@@ -337,13 +328,12 @@ async fn file_operations_enforce_download_cap_and_handle_statuses() {
 }
 
 #[tokio::test]
-async fn error_bodies_and_timeouts_are_bounded_and_redacted() {
+async fn error_statuses_drop_response_bodies_and_timeouts_stay_url_free() {
     let (addr, server) = spawn_replies(
         vec![
-            oversized_header_reply("500 Internal Server Error", MAX_DAYTONA_ERROR_BYTES + 1),
-            chunked_reply(
-                "502 Bad Gateway",
-                &[b"Authorization: Bearer tok_secret\n", b"0123456789abcdef"],
+            fixed_reply(
+                "500 Internal Server Error",
+                "Set-Cookie: session=top_secret",
             ),
             fixed_reply("200 OK", "ok"),
         ],
@@ -354,13 +344,10 @@ async fn error_bodies_and_timeouts_are_bounded_and_redacted() {
         .write_file("/a.txt", "body")
         .await
         .expect_err("500 upload must fail");
-    assert!(err.to_string().contains("500"));
+    assert!(err.to_string().contains("500") && !err.to_string().contains("top_secret"));
     let client = test_client(150);
-    let err_resp = fetch_get(&client, format!("http://{addr}/err")).await;
-    let snippet = read_bounded_error_body(err_resp, 32).await;
-    assert!(!snippet.contains("tok_secret") && snippet.ends_with("...[truncated]"));
     let ok_resp = fetch_get(&client, format!("http://{addr}/ok")).await;
-    let checked = checked_response(ok_resp, "ok").await.expect("200 is ok");
+    let checked = checked_response(ok_resp, "ok").expect("200 is ok");
     let body = read_bounded_bytes(checked, 16, "ok", "").await.expect("ok");
     assert_eq!(body, b"ok");
     let stalled_url = format!("http://{addr}/stalled?token=secret-query");
@@ -377,14 +364,10 @@ async fn error_bodies_and_timeouts_are_bounded_and_redacted() {
 async fn bodies_exactly_at_the_cap_are_read_whole() {
     let body = "0123456789abcdef";
     let (first_half, second_half) = body.as_bytes().split_at(8);
-    let full_error_body = "e".repeat(64 * 1024);
     let (addr, server) = spawn_replies(
         vec![
             fixed_reply("200 OK", body),
             chunked_reply("200 OK", &[first_half, second_half]),
-            fixed_reply("500 Internal Server Error", body),
-            fixed_reply("500 Internal Server Error", body),
-            fixed_reply("500 Internal Server Error", &full_error_body),
         ],
         false,
     )
@@ -395,17 +378,6 @@ async fn bodies_exactly_at_the_cap_are_read_whole() {
         let read = read_bounded_bytes(response, body.len(), path, "").await;
         assert_eq!(read.expect("body at the cap"), body.as_bytes(), "{path}");
     }
-    // A declared length at or under the error cap is read whole.
-    for cap in [body.len(), MAX_DAYTONA_ERROR_BYTES] {
-        let error = fetch_get(&client, format!("http://{addr}/error")).await;
-        assert_eq!(read_bounded_error_body(error, cap).await, body, "{cap}");
-    }
-    let full_error = fetch_get(&client, format!("http://{addr}/full-error")).await;
-    let snippet = read_bounded_error_body(full_error, MAX_DAYTONA_ERROR_BYTES).await;
-    assert_eq!(
-        snippet, full_error_body,
-        "a 64 KiB error body is read whole"
-    );
     server.await.expect("cap server join");
 }
 

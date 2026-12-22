@@ -1,4 +1,4 @@
-//! Hardened HTTP client setup, URL validation, auth redaction, and bounded
+//! Hardened HTTP client setup, URL validation, status-only errors, and bounded
 //! response streaming for the Daytona terminal backend.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,7 +18,6 @@ pub(super) const EXECUTE_JSON_OVERHEAD_BYTES: usize = 64 * 1024;
 /// A `\u00XX` JSON escape spends 6 bytes on one byte of output.
 const JSON_ESCAPE_FACTOR: usize = 6;
 pub(super) const MAX_DAYTONA_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const MAX_DAYTONA_ERROR_BYTES: usize = 64 * 1024;
 /// Keeps a huge `max_output_size` from lifting the execute body cap towards `usize::MAX`.
 const MAX_EXECUTE_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -291,41 +290,6 @@ pub(super) fn build_daytona_client(is_loopback: bool) -> Result<Client, AgentErr
     build_client_from_builder(builder)
 }
 
-fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization" | "proxy-authorization" | "x-api-key" | "api-key"
-    )
-}
-
-fn redact_bearer_tokens(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    let mut out = String::with_capacity(line.len());
-    let mut cursor = 0;
-    while let Some(offset) = lower[cursor..].find("bearer ") {
-        let token_start = cursor + offset + "bearer ".len();
-        out.push_str(&line[cursor..token_start]);
-        let token_end = line[token_start..]
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}' | ';' | ')'))
-            .map_or(line.len(), |end| token_start + end);
-        out.push_str("[REDACTED]");
-        cursor = token_end;
-    }
-    out.push_str(&line[cursor..]);
-    out
-}
-
-pub(super) fn redact_auth_material(text: &str) -> String {
-    text.split('\n')
-        .map(|line| match line.split_once(':') {
-            Some((name, _)) if is_sensitive_header_name(name) => format!("{name}: [REDACTED]"),
-            _ => redact_bearer_tokens(line),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(super) fn classify_request_error(operation: &str, error: reqwest::Error) -> AgentError {
     let sanitized = error.without_url();
     if sanitized.is_timeout() {
@@ -378,30 +342,7 @@ pub(super) async fn read_bounded_bytes(
     Ok(payload)
 }
 
-pub(super) async fn read_bounded_error_body(mut response: Response, max_bytes: usize) -> String {
-    if response
-        .content_length()
-        .is_some_and(|declared| declared > max_bytes as u64)
-    {
-        return format!("[error body exceeded {max_bytes} bytes]");
-    }
-    let mut snippet = Vec::new();
-    let mut truncated = false;
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if !append_within_cap(&mut snippet, &chunk, max_bytes) {
-            truncated = true;
-            break;
-        }
-    }
-    let redacted = redact_auth_material(&String::from_utf8_lossy(&snippet));
-    if truncated {
-        format!("{redacted}...[truncated]")
-    } else {
-        redacted
-    }
-}
-
-pub(super) async fn checked_response(
+pub(super) fn checked_response(
     response: Response,
     operation: &str,
 ) -> Result<Response, AgentError> {
@@ -412,8 +353,11 @@ pub(super) async fn checked_response(
         )));
     }
     if !status.is_success() {
-        let snippet = read_bounded_error_body(response, MAX_DAYTONA_ERROR_BYTES).await;
-        tracing::debug!(operation, status = %status, detail = %snippet, "Daytona request returned error status");
+        tracing::debug!(
+            operation,
+            status = %status,
+            "Daytona request returned error status"
+        );
         return Err(AgentError::Io(format!(
             "Daytona {operation} returned {status}"
         )));

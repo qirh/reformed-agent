@@ -131,7 +131,7 @@ impl TerminalBackend for DaytonaBackend {
             .send()
             .await
             .map_err(|error| classify_request_error("execute", error))?;
-        let response = checked_response(response, "execute").await?;
+        let response = checked_response(response, "execute")?;
         let body = read_bounded_bytes(
             response,
             execute_response_limit(self.max_output_size),
@@ -162,7 +162,7 @@ impl TerminalBackend for DaytonaBackend {
             .send()
             .await
             .map_err(|error| classify_request_error("download", error))?;
-        let response = checked_response(response, "download").await?;
+        let response = checked_response(response, "download")?;
         let body = read_bounded_bytes(
             response,
             MAX_DAYTONA_DOWNLOAD_BYTES,
@@ -196,7 +196,7 @@ impl TerminalBackend for DaytonaBackend {
             .send()
             .await
             .map_err(|error| classify_request_error("upload", error))?;
-        checked_response(response, "upload").await?;
+        checked_response(response, "upload")?;
         Ok(())
     }
 
@@ -210,7 +210,7 @@ impl TerminalBackend for DaytonaBackend {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        checked_response(response, "file info").await?;
+        checked_response(response, "file info")?;
         Ok(true)
     }
 }
