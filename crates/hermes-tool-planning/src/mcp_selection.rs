@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use hermes_config::GatewayConfig;
 use hermes_core::ToolSchema;
-use hermes_tools::mcp_gateway::{is_mcp_gateway_registered, is_mcp_server_tool, query_tokens};
+use hermes_tools::mcp_gateway::{
+    is_mcp_gateway_registered, is_mcp_server_tool, query_tokens, serialized_json_bytes,
+};
 use hermes_tools::ToolRegistry;
 
 use crate::resolve_platform_tool_schemas;
@@ -144,7 +146,7 @@ fn pick_lossless_mcp_tools(
         if request.max_tools.is_some_and(|cap| added_unpinned >= cap) {
             break;
         }
-        let cand_bytes = serialized_schema_bytes(&schema);
+        let cand_bytes = serialized_json_bytes(&schema);
         // `mcp_bytes` starts at 2 (`[]`); each item after the first adds 1 byte for `,`.
         let framing = usize::from(!selected.is_empty());
         let next_bytes = mcp_bytes.saturating_add(cand_bytes).saturating_add(framing);
@@ -187,14 +189,6 @@ fn score_candidate(schema: &ToolSchema, normalized_query: &str, tokens: &[String
         }
     }
     score
-}
-
-fn serialized_schema_bytes(schema: &ToolSchema) -> usize {
-    serde_json::to_vec(schema).map_or(0, |buf| buf.len())
-}
-
-fn serialized_json_bytes(schemas: &[ToolSchema]) -> usize {
-    serde_json::to_vec(schemas).map_or(0, |buf| buf.len())
 }
 
 #[cfg(test)]

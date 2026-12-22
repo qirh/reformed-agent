@@ -484,7 +484,20 @@ async fn auto_search_compares_the_serialized_utf8_bytes_with_the_result_budget()
     assert_eq!(bounded["total"], 2);
     assert_eq!(bounded, found);
     let index = gateway(&registry, json!({"action":"search","detail":"index"})).await;
-    assert_eq!(index["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(index, bounded);
+}
+
+#[test]
+fn json_size_counts_escaped_bytes_and_never_treats_invalid_keys_as_free() {
+    let sample = ["账\n", "a\"b", "\\", ""];
+    assert_eq!(
+        serialized_json_bytes(&sample),
+        serde_json::to_vec(&sample).unwrap().len()
+    );
+    assert_eq!(
+        serialized_json_bytes(&HashMap::from([((0, 1), true)])),
+        usize::MAX
+    );
 }
 
 #[tokio::test]

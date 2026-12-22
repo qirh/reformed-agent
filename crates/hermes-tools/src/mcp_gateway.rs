@@ -376,7 +376,7 @@ fn index_card(schema: &ToolSchema) -> Value {
     let needed = preview_names(required.iter().map(String::as_str));
     let truncated =
         chars.next().is_some() || params.len() != keys.len() || needed.len() != required.len();
-    let schema_bytes = serde_json::to_vec(&schema.parameters).map_or(0, |buf| buf.len());
+    let schema_bytes = serialized_json_bytes(&schema.parameters);
     json!({
         "name": schema.name,
         "summary": summary,
@@ -386,6 +386,26 @@ fn index_card(schema: &ToolSchema) -> Value {
         "parameter_names": params,
         "required": needed,
     })
+}
+
+/// Count the encoded bytes without allocating a second copy of a schema.
+/// An unencodable value cannot fit any finite budget.
+pub fn serialized_json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let result = serde_json::to_writer(&mut count, value);
+    let _ = std::io::Write::flush(&mut count);
+    result.map_or(usize::MAX, |()| count.0)
 }
 
 fn lossless_entry(schema: &ToolSchema) -> Value {
@@ -420,22 +440,26 @@ fn search(
     hits.truncate(limit);
 
     if detail != SearchDetail::Index {
-        let tools: Vec<_> = hits
-            .iter()
-            .map(|(_, schema)| lossless_entry(schema))
-            .collect();
-        let full = json!({"tools": tools, "total": total, "detail": "full"}).to_string();
-        if detail == SearchDetail::Full || full.len() <= max_bytes {
-            return full;
+        #[derive(serde::Serialize)]
+        struct Full<'a> {
+            detail: &'static str,
+            total: usize,
+            tools: Vec<&'a ToolSchema>,
+        }
+        let full = Full {
+            detail: "full",
+            total,
+            tools: hits.iter().map(|(_, schema)| *schema).collect(),
+        };
+        if detail == SearchDetail::Full || serialized_json_bytes(&full) <= max_bytes {
+            return json!(full).to_string();
         }
     }
     let mut index = format!(r#"{{"detail":"index","total":{total},"tools":["#);
     for (i, (_, schema)) in hits.into_iter().enumerate() {
         let card = index_card(schema).to_string();
         // Count separators and the closing brackets. Never split a JSON card.
-        if detail == SearchDetail::Auto
-            && index.len() + usize::from(i > 0) + card.len() + 2 > max_bytes
-        {
+        if index.len() + usize::from(i > 0) + card.len() + 2 > max_bytes {
             break;
         }
         if i > 0 {
