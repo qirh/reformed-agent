@@ -350,7 +350,7 @@ platforms:
     auth_token: ${API_SERVER_KEY} # from the environment or .env
 ```
 
-The server reads its token from `platforms.api_server.auth_token`. If the token refers to a variable that is not set, the API server refuses to start.
+The server reads its token from `platforms.api_server.token`, or from `platforms.api_server.auth_token` if `token` is blank. If the token refers to a variable that is not set, the API server refuses to start.
 
 ### Without an auth token
 

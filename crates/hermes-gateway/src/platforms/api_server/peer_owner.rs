@@ -164,7 +164,7 @@ pub(super) fn validate_bind_auth_token(host: &str, auth_token: Option<&str>) -> 
     // Config loading keeps a reference to an unset variable as literal text, which anyone can guess.
     if trimmed.contains("${") {
         return Err(
-            "platforms.api_server.auth_token in config.yaml refers to a variable that is not set."
+            "platforms.api_server.token or auth_token in config.yaml refers to a variable that is not set."
                 .to_string(),
         );
     }
