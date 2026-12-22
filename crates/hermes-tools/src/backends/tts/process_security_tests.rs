@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::http_security_tests::{proc_lim, run_rt};
-use super::process_guard::{run_bounded_process, ProcessRunError};
+use super::process_guard::run_bounded_process;
 use super::*;
 
 #[test]
@@ -248,5 +248,4 @@ async fn temp_output_guard_removes_file_unless_disarmed_and_cancelled_process_dr
     assert!(tokio::time::timeout(Duration::from_millis(40), fut)
         .await
         .is_err());
-    let _ = ProcessRunError::TimedOut(Duration::from_millis(1));
 }

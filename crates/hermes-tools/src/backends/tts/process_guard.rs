@@ -104,41 +104,47 @@ pub(super) fn finalize_process_wait(
     })
 }
 
-fn kill_child_tree(child: &mut tokio::process::Child) {
+fn kill_child_tree(child: &mut tokio::process::Child, unix_pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(raw_pid) = unix_pgid
+        .or_else(|| child.id())
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|&pid| pid > 0)
+    {
+        // SAFETY: `raw_pid` is the process group leader created by `process_group(0)`.
+        unsafe {
+            let _ = libc::kill(-raw_pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = unix_pgid;
+    #[cfg(windows)]
     if let Some(pid) = child.id() {
-        #[cfg(unix)]
-        if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
-            if raw_pid > 0 {
-                // SAFETY: `raw_pid` is the process group leader created by `process_group(0)`.
-                unsafe {
-                    let _ = libc::kill(-raw_pid, libc::SIGKILL);
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            let mut kill_cmd = std::process::Command::new("taskkill");
-            kill_cmd
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .suppress_windows_console();
-            let _ = kill_cmd.status();
-        }
+        let exe = std::env::var_os("SystemRoot")
+            .map(|r| std::path::PathBuf::from(r).join(r"System32\taskkill.exe"))
+            .unwrap_or_else(|| std::path::PathBuf::from("taskkill.exe"));
+        let mut kill_cmd = std::process::Command::new(exe);
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .suppress_windows_console();
+        let _ = kill_cmd.spawn();
     }
     let _ = child.start_kill();
 }
 
 struct ChildTreeGuard {
     child: tokio::process::Child,
+    unix_pgid: Option<u32>,
     armed: bool,
 }
 
 impl Drop for ChildTreeGuard {
     fn drop(&mut self) {
         if self.armed {
-            kill_child_tree(&mut self.child);
+            kill_child_tree(&mut self.child, self.unix_pgid);
         }
     }
 }
@@ -163,8 +169,11 @@ pub(super) async fn run_bounded_process(
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.suppress_windows_console();
+    let child = cmd.spawn().map_err(ProcessRunError::Spawn)?;
+    let unix_pgid = child.id();
     let mut guard = ChildTreeGuard {
-        child: cmd.spawn().map_err(ProcessRunError::Spawn)?,
+        child,
+        unix_pgid,
         armed: true,
     };
     let stdin = guard.child.stdin.take();
@@ -185,7 +194,7 @@ pub(super) async fn run_bounded_process(
             finalize_process_wait(stdin_res, stderr_res, wait_res)
         }
         Err(_) => {
-            kill_child_tree(&mut guard.child);
+            kill_child_tree(&mut guard.child, guard.unix_pgid);
             guard.armed = false;
             let _ = timeout(KILL_REAP_GRACE, guard.child.wait()).await;
             Err(ProcessRunError::TimedOut(limits.timeout))

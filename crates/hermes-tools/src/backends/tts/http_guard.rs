@@ -98,6 +98,18 @@ fn scan_token_end(bytes: &[u8], idx: usize) -> usize {
     idx + tail.iter().take_while(|b| !is_token_delimiter(**b)).count()
 }
 
+fn match_auth_scheme(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    for scheme in ["bearer", "basic"] {
+        let len = scheme.len();
+        if starts_with_ci(rest, scheme) && bytes.get(len).is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            return Some(len + 1);
+        }
+    }
+    None
+}
+
 fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
     let name_len = if starts_with_ci(rest, "proxy-authorization") {
         "proxy-authorization".len()
@@ -128,24 +140,14 @@ fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
     {
         val_start += 1;
     }
-    let mut token_pos = val_start;
-    if starts_with_ci(&rest[val_start..], "bearer ") {
-        token_pos = skip_ascii_hspace(bytes, val_start + 7);
-    } else if starts_with_ci(&rest[val_start..], "basic ") {
-        token_pos = skip_ascii_hspace(bytes, val_start + 6);
-    }
+    let token_pos = match_auth_scheme(&rest[val_start..])
+        .map_or(val_start, |n| skip_ascii_hspace(bytes, val_start + n));
     let val_end = scan_token_end(bytes, token_pos);
     (val_end > token_pos).then_some((val_start, val_end))
 }
 
 fn bearer_secret_span(rest: &str) -> Option<(usize, usize)> {
-    let scheme_len = if starts_with_ci(rest, "bearer ") {
-        7
-    } else if starts_with_ci(rest, "basic ") {
-        6
-    } else {
-        return None;
-    };
+    let scheme_len = match_auth_scheme(rest)?;
     let bytes = rest.as_bytes();
     let val_start = skip_ascii_hspace(bytes, scheme_len);
     let val_end = scan_token_end(bytes, val_start);
@@ -181,11 +183,11 @@ fn scrub_sensitive_headers(input: &str) -> String {
 }
 
 pub(super) fn redact_tts_error_text(raw: &str, secret: Option<&str>) -> String {
-    let scrubbed = scrub_sensitive_headers(raw);
-    match secret.filter(|s| !s.is_empty()) {
-        Some(value) => scrubbed.replace(value, "[REDACTED]"),
-        None => scrubbed,
-    }
+    let replaced = match secret.filter(|s| !s.is_empty()) {
+        Some(value) => raw.replace(value, "[REDACTED]"),
+        None => raw.to_string(),
+    };
+    scrub_sensitive_headers(&replaced)
 }
 
 pub(super) fn format_request_send_error(
@@ -261,10 +263,11 @@ fn write_tts_audio_file_sync(
         return Ok(saved);
     };
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
+        let ftype = meta.file_type();
+        if ftype.is_symlink() || !ftype.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "refusing to write TTS audio through a symlink",
+                "refusing to write TTS audio to a symlink or non-regular file",
             ));
         }
     }
