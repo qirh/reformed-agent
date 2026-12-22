@@ -248,6 +248,26 @@ fn a_taken_name_or_branch_or_bad_ref_is_refused_and_leaves_nothing() {
     assert!(err.contains("reserved device name"), "{err}");
 }
 
+#[test]
+fn a_file_at_the_worktrees_path_is_preserved() {
+    let (_tmp, root) = repo();
+    let path = root.join(".worktrees");
+    std::fs::write(&path, "keep").expect("write file");
+    let err = create(&root, "x").expect_err("refuse a regular file");
+    assert!(err.contains("is not a folder in the repository"), "{err}");
+    assert_eq!(std::fs::read_to_string(path).expect("read file"), "keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn ignore_does_not_create_the_target_of_a_dangling_link() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let target = tmp.path().join("missing");
+    std::os::unix::fs::symlink(&target, tmp.path().join(".gitignore")).expect("symlink ignore");
+    ignore_worktrees(tmp.path()).expect_err("refuse dangling symlink");
+    assert!(!target.try_exists().expect("check target"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_linked_worktrees_folder_or_gitignore_or_fifo_is_not_followed() {

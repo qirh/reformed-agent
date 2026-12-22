@@ -7,9 +7,8 @@
 //! `prune [--dry-run]` removes only trees `new` made, inside the real
 //! `.worktrees/` folder, with no changed, untracked or ignored file, no lock
 //! and no commit beyond the trunk, through git's own `worktree remove` and
-//! `branch -d`, which also refuse to lose work; nothing is forced. `new`
-//! marks each tree it makes with [`OWNER_MARK`] in the tree's git admin
-//! folder. Git runs through [`hermes_core::git::read_only_git`] and
+//! `branch -d`. Each tree carries [`OWNER_MARK`] in its Git admin folder.
+//! Git runs through [`hermes_core::git::read_only_git`] and
 //! [`hermes_core::git::worktree_git`], so the repository's configuration
 //! cannot run a filter or a hook.
 
@@ -34,9 +33,7 @@ const NOT_IN_REPO: &str = "Not inside a git repository.";
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A checkout of a large tree takes a while; upstream allows 120 seconds.
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
-/// The file in a tree's git admin folder that says `new` made the tree; it
-/// holds the branch made with it. `worktree remove` deletes it with the
-/// folder.
+/// Records the branch in the tree's Git admin folder until `worktree remove`.
 const OWNER_MARK: &str = "hermes-worktree";
 /// Trunks a tree's commits are judged against, in upstream's order.
 const TRUNKS: [&str; 5] = [
@@ -380,8 +377,7 @@ fn worktrees_dir(root: &Path) -> Option<PathBuf> {
     (real && inside).then_some(dir)
 }
 
-/// Whether `tree` is a real folder, not a link, directly inside
-/// [`worktrees_dir`].
+/// Whether `tree` is a real folder directly inside [`worktrees_dir`].
 fn contained(root: &Path, tree: &Path) -> bool {
     let dir = worktrees_dir(root).and_then(|dir| dir.canonicalize().ok());
     match (dir, tree.symlink_metadata(), tree.canonicalize()) {
@@ -451,7 +447,6 @@ fn has_relative_include(nul_list_stdout: &[u8]) -> bool {
 /// Append only after Git succeeds. Never replace a user's ignore file with
 /// an earlier snapshot, even when another editor saves it during creation.
 fn ignore_worktrees(root: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Write};
     let path = root.join(".gitignore");
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
@@ -466,7 +461,11 @@ fn ignore_worktrees(root: &Path) -> std::io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(&path)?;
+    append_ignore(&path, options.open(&path)?)
+}
+
+fn append_ignore(path: &Path, mut file: std::fs::File) -> std::io::Result<()> {
+    use std::io::{Read, Write};
     file.try_lock()?;
     let mut text = String::new();
     if !file.metadata()?.is_file() || !path.symlink_metadata()?.is_file() {
@@ -478,7 +477,7 @@ fn ignore_worktrees(root: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let id = hermes_config::file_identity_from_file(&file);
-    if !id.is_some_and(|id| id.links == 1 && Some(id) == hermes_config::file_identity(&path)) {
+    if !id.is_some_and(|id| id.links == 1 && Some(id) == hermes_config::file_identity(path)) {
         return Err(std::io::Error::other("file replaced or hard-linked"));
     }
     let newline = if lines.contains("\r\n") { "\r\n" } else { "\n" };

@@ -1,5 +1,19 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn a_link_swapped_in_after_open_cannot_receive_the_ignore_rule() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join(".gitignore");
+    let original = tmp.path().join("original");
+    let file = std::fs::File::create_new(&path).expect("create ignore");
+    std::fs::rename(&path, &original).expect("move opened file");
+    std::os::unix::fs::symlink(&original, &path).expect("link back to the same file");
+    let err = append_ignore(&path, file).expect_err("refuse the new link");
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    assert_eq!(std::fs::metadata(original).expect("original").len(), 0);
+}
+
 #[test]
 fn prune_preserves_a_clean_unfinished_merge() {
     let (_tmp, root) = repo();
@@ -144,6 +158,7 @@ fn prune_helpers_refuse_missing_admin_uncontained_and_dirty_removals() {
     let missing_admin = worktree_command_prune::not_made_here(&[], &root, Some("main"));
     assert_eq!(missing_admin, Some("not made by /worktree new"));
 
+    let dirty = new_tree(&root, "dirty");
     let outside = tmp.path().join("outside");
     std::fs::create_dir(&outside).expect("mkdir outside");
     let uncontained = worktree_command_prune::remove(&root, &outside, "outside", "main");
@@ -152,7 +167,6 @@ fn prune_helpers_refuse_missing_admin_uncontained_and_dirty_removals() {
         "  kept outside: no longer a folder in .worktrees"
     );
 
-    let dirty = new_tree(&root, "dirty");
     std::fs::write(dirty.path.join("keep.txt"), "data").expect("write dirty file");
     let failed = worktree_command_prune::remove(&root, &dirty.path, "dirty", &dirty.branch);
     assert_eq!(failed.expect("dirty kept"), "  failed to remove dirty");
