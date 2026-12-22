@@ -1,12 +1,12 @@
 ---
 sidebar_position: 15
 title: "Web Dashboard"
-description: "A read-only dashboard in your browser, served on this machine by reformed dashboard"
+description: "Run reformed dashboard to check the gateway, model and enabled platforms in a browser on this machine."
 ---
 
 # Web Dashboard
 
-`reformed dashboard` serves a read-only dashboard to a browser on this machine. The `reformed` binary renders every page itself: nothing is downloaded, built or installed, and it works offline.
+Run `reformed dashboard` to check the gateway, model and enabled platforms in a browser on this machine. The read-only dashboard works offline. Every page ships inside `reformed`, so there is nothing else to install.
 
 ## Quick Start
 
@@ -14,12 +14,13 @@ description: "A read-only dashboard in your browser, served on this machine by r
 reformed dashboard
 ```
 
-The dashboard serves on `http://127.0.0.1:9119` until you press Ctrl+C. Your browser signs in with a one-use link:
+The dashboard listens on `http://127.0.0.1:9119` by default. `reformed serve` is an alias for the same command.
 
-- On Linux, the command opens the link in your browser.
-- Elsewhere, with `--no-open`, or when no browser opens, the command prints the link. Open it within 60 seconds. It works once and signs that browser in as you, so keep it private.
+1. Keep the sign-in link private. It works once and signs the browser in as you.
+2. On Linux outside WSL, the command tries to open your browser. On other systems, or if the launcher fails or is disabled, open the printed link within 60 seconds. You need JavaScript for this step.
+3. Check that the **Status** page shows the agent version and home folder. Leave the command running whilst you use the dashboard. Press Ctrl+C to stop it.
 
-`reformed serve` is the same command.
+If the browser never opens or the link expires, stop the command and run `reformed dashboard --no-open`. Open the new link in the same tab.
 
 ### Options
 
@@ -28,7 +29,7 @@ The dashboard serves on `http://127.0.0.1:9119` until you press Ctrl+C. Your bro
 | `--port` | `9119` | Port to serve on |
 | `--host` | `127.0.0.1` | Loopback address to bind: `127.0.0.1`, `::1` or `localhost`. Any other host is refused. |
 | `--no-open` | off | Print the sign-in link instead of opening a browser |
-| `--insecure` | off | No effect yet: other hosts are refused until the dashboard has a password sign-in |
+| `--insecure` | off | No effect. The dashboard still refuses non-loopback addresses. |
 
 ```bash
 # Custom port
@@ -43,26 +44,28 @@ reformed dashboard --no-open
 ### Status
 
 - Agent version and home folder
-- Whether the gateway is running, and its PID
-- The model and the enabled platforms, as `config.yaml` sets them
+- Whether the gateway is running and its process ID (PID)
+- The model and enabled platforms from `config.yaml`
 
-Pages for sessions, scheduled jobs, logs and configuration (with secrets hidden) are planned. Every page is read-only. Use the desktop app for chat.
+If the dashboard cannot read `config.yaml`, it hides the model and platforms. Run `reformed doctor` to check the configuration.
 
-The themes, plugin tabs and REST API in [Extending the Dashboard](./extending-the-dashboard) describe upstream's dashboard. This dashboard has none of them.
+The page follows your browser's light or dark theme. There are no plugin tabs, model controls or dashboard REST API. Use the desktop app for chat.
+
+Pages for sessions, scheduled jobs, logs and configuration are planned.
 
 ## Signing In and Security
 
 - The dashboard binds loopback only, so only this machine can reach it.
-- The sign-in link spends a one-use ticket. The browser then holds a session cookie (`HttpOnly`, `SameSite=Strict`) that ends after 30 minutes without use, 8 hours after sign-in, or when the dashboard stops. **Sign out** in the page header ends it at once.
+- The browser holds an `HttpOnly`, `SameSite=Strict` session cookie. Select **Sign out** in the header to end the session immediately. Otherwise it expires after 30 minutes without use, 8 hours after sign-in or when the dashboard stops.
 - To sign in again, stop `reformed dashboard` and run it again for a new link.
 - Every request must name loopback and the dashboard's port in its `Host` header, and every form must come from the dashboard's own address. Responses carry a strict Content-Security-Policy and no CORS headers.
-- No page shows an API key, token or `.env` value.
+- The dashboard omits credential settings and `.env` values from the status page.
 
-Browsers do not keep cookies apart by port, so another program listening on this machine's loopback receives the session cookie. The dashboard does not defend against a hostile program already running on this machine; that is outside its threat model, as it is for the Webapp.
+Use a machine you trust. Cookies are scoped by host, so the browser can send the cookie to another service you visit on the same host at a different port. The dashboard does not protect against a hostile local program.
 
 ## The API Server
 
-`reformed dashboard` writes nothing to `config.yaml` and does not start the gateway or the API server. Earlier versions turned the API server on in `config.yaml` and ran the gateway. To use the API server, turn it on in `config.yaml` and run the gateway:
+`reformed dashboard` leaves `config.yaml` unchanged and starts neither the gateway nor the API server. If you used the command to start the API server in an earlier version, enable it in the existing `platforms` section of `config.yaml`.
 
 ```yaml
 platforms:
@@ -70,12 +73,12 @@ platforms:
     enabled: true
 ```
 
+Then start the gateway.
+
 ```bash
 reformed gateway run
 ```
 
-See [API Server](./api-server) for its settings.
-
 ## Docker
 
-With `--no-open`, the sign-in link appears in the container's output. See [Docker](../docker.md) for the command.
+On Linux, use host networking so the host browser can reach the loopback listener. With `--no-open`, the sign-in link appears in the container's output. Keep that output private.
