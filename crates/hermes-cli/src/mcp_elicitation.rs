@@ -16,8 +16,14 @@ use crate::terminal_input::{say, LineReader, Reading};
 
 /// The callback for a session where a person at this terminal can answer,
 /// else `None`, so that MCP clients do not declare elicitation.
-pub(crate) fn terminal_elicitation_callback(interactive: bool) -> Option<ElicitationCallback> {
-    interactive.then(|| prompt_callback(LineReader::stdin(), terminal_output))
+pub(crate) fn terminal_elicitation_callback(
+    allow_prompt: bool,
+    query_mode: bool,
+    stdin_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> Option<ElicitationCallback> {
+    (allow_prompt && query_mode && stdin_is_terminal && stderr_is_terminal)
+        .then(|| prompt_callback(LineReader::stdin(), terminal_output))
 }
 
 /// Standard error, unlocked, so no lock on it is held while a prompt waits.

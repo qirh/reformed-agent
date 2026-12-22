@@ -225,11 +225,12 @@ pub async fn handle_cli_chat_with_mcp_prompt(
         wire_stdio_clarify_backend(&tool_registry);
         // A person at this terminal can answer an MCP server's questions.
         use std::io::IsTerminal;
-        let attended = allow_mcp_prompt
-            && query_mode
-            && std::io::stdin().is_terminal()
-            && std::io::stderr().is_terminal();
-        let elicitation = crate::mcp_elicitation::terminal_elicitation_callback(attended);
+        let elicitation = crate::mcp_elicitation::terminal_elicitation_callback(
+            allow_mcp_prompt,
+            query_mode,
+            std::io::stdin().is_terminal(),
+            std::io::stderr().is_terminal(),
+        );
         connect_configured_mcp_servers(
             &config,
             &hermes_config::hermes_home(),

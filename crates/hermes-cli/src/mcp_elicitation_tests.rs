@@ -525,7 +525,10 @@ fn an_answer_typed_for_an_ended_request_is_never_the_clarify_answer() {
 
 #[test]
 fn only_an_interactive_terminal_gets_a_callback() {
-    assert!(terminal_elicitation_callback(false).is_none());
-    assert!(terminal_elicitation_callback(true).is_some());
+    assert!(terminal_elicitation_callback(false, true, true, true).is_none());
+    assert!(terminal_elicitation_callback(true, false, true, true).is_none());
+    assert!(terminal_elicitation_callback(true, true, false, true).is_none());
+    assert!(terminal_elicitation_callback(true, true, true, false).is_none());
+    assert!(terminal_elicitation_callback(true, true, true, true).is_some());
     drop(terminal_output());
 }
