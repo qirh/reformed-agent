@@ -1,6 +1,7 @@
 //! Shared outbound HTTP client and bounded response guards for tool backends.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_core::ToolError;
@@ -42,7 +43,7 @@ fn split_scheme_and_authority(trimmed: &str) -> Result<(&str, &str), String> {
         return Err("URL must include an http:// or https:// scheme".to_string());
     };
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-        return Err(format!("unsupported URL scheme '{scheme}'"));
+        return Err("unsupported URL scheme (expected http:// or https://)".to_string());
     }
     let end = after_scheme
         .find(['/', '?', '#'])
@@ -97,6 +98,64 @@ fn classify_canonical_loopback(raw_host: &str, url: &Url) -> LoopbackTarget {
     }
 }
 
+fn parse_url_host_ip(host: &str) -> Option<IpAddr> {
+    if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    host.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+}
+
+pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    match normalized {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+pub(crate) fn url_has_non_public_ip(url: &Url) -> bool {
+    url.host_str()
+        .and_then(parse_url_host_ip)
+        .is_some_and(is_non_public_ip)
+}
+
+fn url_resolves_to_loopback_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(ip) = parse_url_host_ip(host) {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_loopback)
+            }
+        };
+    }
+    let trimmed = host.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
+}
+
 fn check_parsed_endpoint(
     url: Url,
     raw_host: &str,
@@ -109,6 +168,9 @@ fn check_parsed_endpoint(
         return Err("endpoint base URL must not include a query string".to_string());
     }
     let loopback = classify_canonical_loopback(raw_host, &url);
+    if !loopback.is_loopback && url_resolves_to_loopback_host(&url) {
+        return Err("non-canonical loopback host is not allowed".to_string());
+    }
     if url.scheme() == "http" && !loopback.is_loopback {
         return Err("plain http:// is only allowed for canonical loopback endpoints".to_string());
     }
@@ -215,11 +277,31 @@ pub(crate) fn build_api_client(
     finalize_client(configure_api_client_builder(loopback, request_timeout))
 }
 
-pub(crate) fn default_api_client() -> Result<Client, String> {
-    finalize_client(configure_api_client_builder(
-        LoopbackTarget::REMOTE,
-        DEFAULT_REQUEST_TIMEOUT,
-    ))
+pub(crate) fn filter_public_addrs(addrs: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() || addrs.iter().any(|addr| is_non_public_ip(addr.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "image download target resolved to non-public address",
+        ));
+    }
+    Ok(addrs)
+}
+
+pub(crate) struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let allowed = filter_public_addrs(addrs)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 pub(crate) fn check_image_redirect_target(
@@ -227,12 +309,14 @@ pub(crate) fn check_image_redirect_target(
     origin_is_loopback: bool,
     target: &str,
 ) -> Result<(), String> {
-    if hops >= MAX_IMAGE_DOWNLOAD_REDIRECTS {
+    if hops > MAX_IMAGE_DOWNLOAD_REDIRECTS {
         return Err("too many image download redirects".to_string());
     }
     let validated = validate_endpoint_url(target, true)?;
-    if !origin_is_loopback && validated.loopback.is_loopback {
-        return Err("redirect from public image URL to loopback blocked".to_string());
+    if !origin_is_loopback
+        && (validated.loopback.is_loopback || url_has_non_public_ip(&validated.url))
+    {
+        return Err("redirect from public image URL to non-public address blocked".to_string());
     }
     Ok(())
 }
@@ -256,8 +340,11 @@ pub(crate) fn build_image_download_client(
 ) -> Result<Client, String> {
     let policy = image_download_redirect_policy(endpoint.loopback.is_loopback);
     let connect_timeout = DEFAULT_CONNECT_TIMEOUT.min(request_timeout);
-    let builder =
+    let mut builder =
         configure_client_builder(endpoint.loopback, connect_timeout, request_timeout, policy);
+    if !endpoint.loopback.is_loopback {
+        builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+    }
     finalize_client(builder)
 }
 

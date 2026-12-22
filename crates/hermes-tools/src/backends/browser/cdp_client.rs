@@ -82,8 +82,10 @@ impl CdpConnection {
     /// Open a browser-level endpoint and attach to its first page. A
     /// connection that cannot attach is of no use, so any attach failure
     /// counts as [`CdpFailure::Lost`].
-    async fn open_attached(client: &reqwest::Client, cdp_url: &str) -> Result<Self, CdpFailure> {
-        let ws_url = resolve_cdp_ws_url(client, cdp_url).await?;
+    async fn open_attached(cdp_url: &str) -> Result<Self, CdpFailure> {
+        let ws_url = cdp_discovery::resolve_cdp_ws_url(cdp_url)
+            .await
+            .map_err(CdpFailure::Lost)?;
         let mut connection = Self::open(&ws_url).await?;
         connection
             .attach_to_first_page()
@@ -293,19 +295,9 @@ impl CdpConnection {
 /// A cloud session's CDP connection. It opens on first use and stays open
 /// for the session's life: Browserbase ends a session without keepAlive as
 /// soon as its connection closes, so a connection per command would end it.
+#[derive(Default)]
 struct CloudCdpConnection {
     connection: Mutex<Option<CdpConnection>>,
-    /// Client for CDP discovery requests.
-    client: Result<reqwest::Client, String>,
-}
-
-impl Default for CloudCdpConnection {
-    fn default() -> Self {
-        Self {
-            connection: Mutex::new(None),
-            client: http_guard::default_api_client(),
-        }
-    }
 }
 
 impl CloudCdpConnection {
@@ -313,18 +305,7 @@ impl CloudCdpConnection {
     async fn connect(&self, cdp_url: &str, timeout: Duration) -> Result<(), CdpFailure> {
         let mut guard = self.connection.lock().await;
         if guard.is_none() {
-            *guard = Some(
-                within(
-                    timeout,
-                    CdpConnection::open_attached(
-                        self.client
-                            .as_ref()
-                            .map_err(|err| CdpFailure::Lost(err.clone()))?,
-                        cdp_url,
-                    ),
-                )
-                .await?,
-            );
+            *guard = Some(within(timeout, CdpConnection::open_attached(cdp_url)).await?);
         }
         Ok(())
     }
@@ -344,15 +325,7 @@ impl CloudCdpConnection {
             // Taken out so that a failure or timeout drops it.
             let mut connection = match guard.take() {
                 Some(connection) => connection,
-                None => {
-                    CdpConnection::open_attached(
-                        self.client
-                            .as_ref()
-                            .map_err(|err| CdpFailure::Lost(err.clone()))?,
-                        cdp_url,
-                    )
-                    .await?
-                }
+                None => CdpConnection::open_attached(cdp_url).await?,
             };
             let outcome = connection.call(method, params, collect).await;
             if !matches!(outcome, Err(CdpFailure::Lost(_))) {

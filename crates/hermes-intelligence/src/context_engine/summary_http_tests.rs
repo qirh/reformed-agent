@@ -150,6 +150,12 @@ fn validate_summary_endpoint_rejects_malformed_userinfo_and_non_canonical_urls()
         "http://localhost.:8080/sum",
         "http://sub.localhost:8080/sum",
         "http://[::ffff:127.0.0.1]:8080/sum",
+        "https://127.1:8443/sum",
+        "https://2130706433:8443/sum",
+        "https://[0:0:0:0:0:0:0:1]:8443/sum",
+        "https://[::ffff:127.0.0.1]:8443/sum",
+        "https://localhost.:8443/sum",
+        "https://sub.localhost:8443/sum",
     ];
     for candidate in cases {
         assert!(

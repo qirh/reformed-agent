@@ -248,14 +248,32 @@ async fn remote_image_downloads_follow_valid_hop_and_cap_sizes() {
 }
 
 #[tokio::test]
-async fn remote_image_downloads_block_redirect_loops_and_http_errors() {
-    let mut responses: Vec<Vec<u8>> = (0..6)
-        .map(|hop| raw_http_reply("302 Found", &format!("Location: /loop-{hop}.png\r\n"), b""))
+async fn remote_image_downloads_allow_five_hops_and_block_sixth() {
+    let mut responses: Vec<Vec<u8>> = (0..5)
+        .map(|hop| raw_http_reply("302 Found", &format!("Location: /ok-{hop}.png\r\n"), b""))
         .collect();
-    responses.push(raw_http_reply("404 Not Found", "", b"missing"));
+    responses.push(raw_http_reply(
+        "200 OK",
+        "Content-Type: image/png\r\n",
+        b"five-hops",
+    ));
+    responses
+        .extend((0..6).map(|hop| {
+            raw_http_reply("302 Found", &format!("Location: /loop-{hop}.png\r\n"), b"")
+        }));
     let (addr, server) = spawn_raw_http_server(responses).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let client = Client::new();
+
+    let saved = save_openrouter_compat_remote_image(
+        &client,
+        &format!("http://{addr}/five-start.png"),
+        dir.path(),
+        "test",
+    )
+    .await
+    .expect("5 redirects allowed");
+    assert_eq!(tokio::fs::read(&saved).await.expect("read"), b"five-hops");
 
     let loop_err = save_openrouter_compat_remote_image(
         &client,
@@ -264,13 +282,21 @@ async fn remote_image_downloads_block_redirect_loops_and_http_errors() {
         "test",
     )
     .await
-    .expect_err("too many redirects rejected")
+    .expect_err("6th redirect rejected")
     .to_string();
     assert!(
         loop_err.contains("Could not download generated image"),
         "{loop_err}"
     );
+    assert_eq!(server.await.expect("server join"), 12);
+}
 
+#[tokio::test]
+async fn remote_image_downloads_block_http_errors_and_non_public_targets() {
+    let (addr, server) =
+        spawn_raw_http_server(vec![raw_http_reply("404 Not Found", "", b"missing")]).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = Client::new();
     let status_err = save_openrouter_compat_remote_image(
         &client,
         &format!("http://{addr}/missing.png"),
@@ -281,25 +307,25 @@ async fn remote_image_downloads_block_redirect_loops_and_http_errors() {
     .expect_err("404 rejected")
     .to_string();
     assert!(status_err.contains("HTTP 404"), "{status_err}");
-
-    let bad_err = save_openrouter_compat_remote_image(
-        &client,
+    for bad in [
         "http://example.com/insecure.png",
-        dir.path(),
-        "test",
-    )
-    .await
-    .expect_err("non-loopback http rejected")
-    .to_string();
-    assert!(bad_err.contains("plain http://"), "{bad_err}");
-    assert_eq!(server.await.expect("server join"), 7);
+        "https://169.254.169.254/latest.png",
+    ] {
+        assert!(
+            save_openrouter_compat_remote_image(&client, bad, dir.path(), "test")
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!(server.await.expect("server join"), 1);
 }
 
 #[tokio::test]
 async fn image_source_loader_handles_remote_and_invalid_inputs() {
     let jpg = raw_http_reply("200 OK", "Content-Type: image/jpeg\r\n", b"jpg-bytes");
     let (addr, server) = spawn_raw_http_server(vec![jpg.clone(), jpg]).await;
-    let loaded = http_ops::load_image_source_bytes(&format!("http://{addr}/ref.jpg"))
+    let loaded = http_ops::load_image_source_bytes(&format!("HTTP://{addr}/ref.jpg"))
         .await
         .expect("remote source loaded");
     assert_eq!(loaded.bytes, b"jpg-bytes");
@@ -311,7 +337,7 @@ async fn image_source_loader_handles_remote_and_invalid_inputs() {
     assert_eq!(unnamed.filename, "image.png");
     assert_eq!(server.await.expect("server join"), 2);
 
-    let jpeg = http_ops::load_image_source_bytes("data:image/jpeg;base64,/9j/")
+    let jpeg = http_ops::load_image_source_bytes("DATA:image/jpeg;base64,/9j/")
         .await
         .expect("JPEG data URI");
     assert_eq!(jpeg.filename, "image.jpg");

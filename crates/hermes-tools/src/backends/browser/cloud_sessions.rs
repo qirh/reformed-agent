@@ -78,9 +78,10 @@ impl BrowserbaseBrowserBackend {
         omit_keep_alive: bool,
         omit_proxies: bool,
     ) -> Result<reqwest::Response, ToolError> {
-        http_guard::validated_cloud_base_url("Browserbase", &self.config.base_url)?;
+        let validated = http_guard::validated_cloud_base_url("Browserbase", &self.config.base_url)?;
+        let base = validated.url.as_str().trim_end_matches('/');
         http_guard::require_client(&self.client)?
-            .post(format!("{}/v1/sessions", self.config.base_url))
+            .post(format!("{base}/v1/sessions"))
             .header("Content-Type", "application/json")
             .header("X-BB-API-Key", &self.config.api_key)
             .json(&browserbase_session_payload(
@@ -91,7 +92,10 @@ impl BrowserbaseBrowserBackend {
             .send()
             .await
             .map_err(|e| {
-                ToolError::ExecutionFailed(format!("Browserbase API connection failed: {e}"))
+                ToolError::ExecutionFailed(format!(
+                    "Browserbase API connection failed: {}",
+                    e.without_url()
+                ))
             })
     }
 
@@ -115,13 +119,13 @@ impl BrowserbaseBrowserBackend {
         session_id: &str,
     ) -> Result<bool, ToolError> {
         let validated = http_guard::validated_cloud_base_url("Browserbase", &config.base_url)?;
+        let base = validated.url.as_str().trim_end_matches('/');
         let close_client =
             http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT)
                 .map_err(ToolError::ExecutionFailed)?;
         let request = close_client
             .post(format!(
-                "{}/v1/sessions/{}",
-                config.base_url,
+                "{base}/v1/sessions/{}",
                 urlencoding::encode(session_id)
             ))
             .header("Content-Type", "application/json")
@@ -244,15 +248,19 @@ impl BrowserUseBrowserBackend {
         &self,
         idempotency_key: Option<&str>,
     ) -> Result<reqwest::Response, ToolError> {
-        http_guard::validated_cloud_base_url("Browser Use", &self.config.base_url)?;
+        let validated = http_guard::validated_cloud_base_url("Browser Use", &self.config.base_url)?;
+        let base = validated.url.as_str().trim_end_matches('/');
         let mut request = http_guard::require_client(&self.client)?
-            .post(format!("{}/browsers", self.config.base_url))
+            .post(format!("{base}/browsers"))
             .json(&browser_use_session_payload(self.config.managed_mode));
         for (name, value) in browser_use_headers(&self.config, idempotency_key) {
             request = request.header(name, value);
         }
         request.send().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("Browser Use API connection failed: {e}"))
+            ToolError::ExecutionFailed(format!(
+                "Browser Use API connection failed: {}",
+                e.without_url()
+            ))
         })
     }
 
@@ -291,13 +299,13 @@ impl BrowserUseBrowserBackend {
         session_id: &str,
     ) -> Result<bool, ToolError> {
         let validated = http_guard::validated_cloud_base_url("Browser Use", &config.base_url)?;
+        let base = validated.url.as_str().trim_end_matches('/');
         let close_client =
             http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT)
                 .map_err(ToolError::ExecutionFailed)?;
         let mut request = close_client
             .patch(format!(
-                "{}/browsers/{}",
-                config.base_url,
+                "{base}/browsers/{}",
                 urlencoding::encode(session_id)
             ))
             .json(&json!({"action": "stop"}));
@@ -380,16 +388,21 @@ impl FirecrawlBrowserBackend {
     }
 
     async fn post_session(&self) -> Result<reqwest::Response, ToolError> {
-        http_guard::validated_cloud_base_url("Firecrawl browser", &self.config.base_url)?;
+        let validated =
+            http_guard::validated_cloud_base_url("Firecrawl browser", &self.config.base_url)?;
+        let base = validated.url.as_str().trim_end_matches('/');
         http_guard::require_client(&self.client)?
-            .post(format!("{}/v2/browser", self.config.base_url))
+            .post(format!("{base}/v2/browser"))
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {}", self.config.api_key))
             .json(&firecrawl_browser_session_payload(&self.config))
             .send()
             .await
             .map_err(|e| {
-                ToolError::ExecutionFailed(format!("Firecrawl browser API connection failed: {e}"))
+                ToolError::ExecutionFailed(format!(
+                    "Firecrawl browser API connection failed: {}",
+                    e.without_url()
+                ))
             })
     }
 
@@ -414,13 +427,13 @@ impl FirecrawlBrowserBackend {
     ) -> Result<bool, ToolError> {
         let validated =
             http_guard::validated_cloud_base_url("Firecrawl browser", &config.base_url)?;
+        let base = validated.url.as_str().trim_end_matches('/');
         let close_client =
             http_guard::cloud_close_client(client, &validated, RELEASE_ATTEMPT_TIMEOUT)
                 .map_err(ToolError::ExecutionFailed)?;
         let request = close_client
             .delete(format!(
-                "{}/v2/browser/{}",
-                config.base_url,
+                "{base}/v2/browser/{}",
                 urlencoding::encode(session_id)
             ))
             .header("Authorization", format!("Bearer {}", config.api_key));
@@ -475,8 +488,9 @@ async fn release_session_request(
     if let Some(retry) = retry.filter(|_| transient) {
         outcome = retry.send().await;
     }
-    let response = outcome
-        .map_err(|error| ToolError::ExecutionFailed(format!("{provider} close failed: {error}")))?;
+    let response = outcome.map_err(|error| {
+        ToolError::ExecutionFailed(format!("{provider} close failed: {}", error.without_url()))
+    })?;
     Ok(release_accepted(response.status()))
 }
 

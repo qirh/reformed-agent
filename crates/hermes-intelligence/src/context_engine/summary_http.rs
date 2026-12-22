@@ -67,11 +67,33 @@ fn extract_summary_authority(trimmed: &str) -> Result<&str, &'static str> {
     Ok(authority)
 }
 
+fn summary_url_resolves_to_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6.parse::<Ipv6Addr>().ok().is_some_and(|ip| {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(Ipv4Addr::is_loopback)
+        });
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    let trimmed = host.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
+}
+
 fn check_summary_url(url: Url, raw_host: &str) -> Result<SummaryEndpoint, &'static str> {
     if url.fragment().is_some() {
         return Err("disallowed URL fragment");
     }
     let (loopback, localhost_port) = canonical_loopback_kind(raw_host, &url);
+    if !loopback && summary_url_resolves_to_loopback(&url) {
+        return Err("non-canonical loopback host rejected");
+    }
     if url.scheme() == "http" && !loopback {
         return Err("non-loopback plain http URL rejected");
     }

@@ -128,15 +128,16 @@ async fn cdp_discovery_pins_localhost_and_handles_ws_passthrough_and_schemes() {
     let body = br#"{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/local"}"#;
     let reply = raw_http_reply("200 OK", "Content-Type: application/json\r\n", body);
     let (addr, server) = spawn_raw_http_server(vec![reply.clone(), reply]).await;
-    let cdp = CloudCdpConnection::default();
+    let _cdp = CloudCdpConnection::default();
+    let client = reqwest::Client::new();
     let endpoint = format!("http://localhost:{}", addr.port());
-    let resolved = resolve_cdp_ws_url(cdp.client.as_ref().unwrap(), &endpoint)
+    let resolved = resolve_cdp_ws_url(&client, &endpoint)
         .await
         .map_err(CdpFailure::message)
         .expect("localhost discovery resolves");
     assert_eq!(resolved, "ws://127.0.0.1:9222/devtools/browser/local");
     let explicit = format!("{endpoint}/json/version");
-    let resolved_explicit = resolve_cdp_ws_url(cdp.client.as_ref().unwrap(), &explicit)
+    let resolved_explicit = resolve_cdp_ws_url(&client, &explicit)
         .await
         .map_err(CdpFailure::message)
         .expect("explicit /json/version path resolves");

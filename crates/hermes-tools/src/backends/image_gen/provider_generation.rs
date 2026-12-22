@@ -14,7 +14,12 @@ impl ImageGenBackend for FalImageGenBackend {
             .json(&prepared.body)
             .send()
             .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("fal.ai API request failed: {e}")))?;
+            .map_err(|e| {
+                ToolError::ExecutionFailed(format!(
+                    "fal.ai API request failed: {}",
+                    e.without_url()
+                ))
+            })?;
 
         let data = match http_ops::read_provider_json_or_error(
             resp,
@@ -121,7 +126,10 @@ impl OpenAICodexImageGenBackend {
             req = req.header(name, value);
         }
         let resp = req.send().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("Codex image generation request failed: {e}"))
+            ToolError::ExecutionFailed(format!(
+                "Codex image generation request failed: {}",
+                e.without_url()
+            ))
         })?;
         match http_ops::read_provider_text_or_error(
             resp,
@@ -227,7 +235,7 @@ impl OpenAiImageGenBackend {
             .await
             .map_err(|e| {
                 http_ops::map_request_error(
-                    &e,
+                    e,
                     "OpenAI image generation timed out".into(),
                     None,
                     "OpenAI image generation failed",
@@ -259,7 +267,7 @@ impl OpenAiImageGenBackend {
             .await
             .map_err(|e| {
                 http_ops::map_request_error(
-                    &e,
+                    e,
                     "OpenAI image edit timed out".into(),
                     None,
                     "OpenAI image edit failed",
@@ -351,7 +359,7 @@ impl OpenRouterCompatImageGenBackend {
             .await
             .map_err(|e| {
                 http_ops::map_request_error(
-                    &e,
+                    e,
                     format!(
                         "{display} image generation timed out ({OPENROUTER_COMPAT_TIMEOUT_SECS}s)"
                     ),
@@ -499,7 +507,7 @@ impl XaiImageGenBackend {
             .await
             .map_err(|e| {
                 http_ops::map_request_error(
-                    &e,
+                    e,
                     format!("xAI image generation timed out ({XAI_IMAGE_TIMEOUT_SECS}s)"),
                     Some("xAI connection error"),
                     "xAI image generation failed",
@@ -619,7 +627,7 @@ impl KreaImageGenBackend {
         }
         let response = submit.send().await.map_err(|e| {
             http_ops::map_request_error(
-                &e,
+                e,
                 format!("Krea submit timed out ({KREA_SUBMIT_TIMEOUT_SECS}s)"),
                 Some("Krea connection error"),
                 "Krea image generation request failed",
@@ -629,17 +637,7 @@ impl KreaImageGenBackend {
     }
 
     async fn cache_krea_image(&self, result_image_url: &str) -> String {
-        let Ok(client) = &self.client else {
-            return result_image_url.to_string();
-        };
-        match save_openrouter_compat_generated_image(
-            client,
-            result_image_url,
-            &self.config.output_dir,
-            "krea",
-        )
-        .await
-        {
+        match save_generated_image_url(result_image_url, &self.config.output_dir, "krea").await {
             Ok(path) => path.to_string_lossy().to_string(),
             Err(err) => {
                 tracing::warn!("Krea image could not be cached ({err})");
@@ -739,7 +737,8 @@ impl KreaImageGenBackend {
                 Ok(None)
             }
             Err(err) => Err(ToolError::ExecutionFailed(format!(
-                "Krea poll timed out for job {job_id}: {err}"
+                "Krea poll timed out for job {job_id}: {}",
+                err.without_url()
             ))),
         }
     }

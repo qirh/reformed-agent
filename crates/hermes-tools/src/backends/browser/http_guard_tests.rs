@@ -121,12 +121,21 @@ fn validate_endpoint_url_rejects_invalid_and_non_canonical_urls() {
         "http://localhost.:8080",
         "http://sub.localhost:8080",
         "http://[::ffff:127.0.0.1]:8080",
+        "https://127.1:8443/v1",
+        "https://2130706433:8443/v1",
+        "https://[0:0:0:0:0:0:0:1]:8443/v1",
+        "https://[::ffff:127.0.0.1]:8443/v1",
+        "https://localhost.:8443/v1",
+        "https://sub.localhost:8443/v1",
     ];
     for candidate in cases {
         let err = http_guard::validate_endpoint_url(candidate, false)
             .expect_err("candidate must be rejected");
         assert!(!err.is_empty(), "empty error for {candidate}");
     }
+    let scheme_err = http_guard::validate_endpoint_url("secretscheme://example.com/v1", false)
+        .expect_err("bad scheme rejected");
+    assert!(!scheme_err.contains("secretscheme"), "{scheme_err}");
 }
 
 #[test]
@@ -158,32 +167,90 @@ fn client_builders_and_redirect_policy_enforce_invariants() {
     let failed = http_guard::finalize_client(Client::builder().user_agent("\n"));
     assert!(http_guard::require_client(&failed).is_err());
     assert!(http_guard::build_api_client("ftp://bad", Duration::from_secs(2)).is_err());
-    let _default = http_guard::default_api_client().unwrap();
+    let base_client = Client::new();
 
     let remote = http_guard::validate_endpoint_url("https://api.example.com", false)
         .expect("remote endpoint");
     let loopback = http_guard::validate_endpoint_url("http://127.0.0.1:9999", false)
         .expect("loopback endpoint");
-    let _r = http_guard::cloud_close_client(&_default, &remote, Duration::from_secs(2)).unwrap();
-    let _l = http_guard::cloud_close_client(&_default, &loopback, Duration::from_secs(2)).unwrap();
+    let _r = http_guard::cloud_close_client(&base_client, &remote, Duration::from_secs(2)).unwrap();
+    let _l =
+        http_guard::cloud_close_client(&base_client, &loopback, Duration::from_secs(2)).unwrap();
+    let _img_remote =
+        http_guard::build_image_download_client(&remote, Duration::from_secs(2)).unwrap();
 
-    assert!(
-        http_guard::check_image_redirect_target(0, false, "https://cdn.example.com/pic.png")
-            .is_ok()
-    );
     assert!(http_guard::check_image_redirect_target(
         MAX_IMAGE_DOWNLOAD_REDIRECTS,
+        false,
+        "https://cdn.example.com/pic.png"
+    )
+    .is_ok());
+    assert!(http_guard::check_image_redirect_target(
+        MAX_IMAGE_DOWNLOAD_REDIRECTS + 1,
         true,
         "http://127.0.0.1:8080/a.png"
     )
     .is_err());
-    assert!(http_guard::check_image_redirect_target(
-        0,
-        false,
-        "http://127.0.0.1:8080/internal.png"
-    )
-    .is_err());
-    assert!(http_guard::check_image_redirect_target(0, true, "http://example.com/a.png").is_err());
+    for bad in [
+        "http://127.0.0.1:8080/internal.png",
+        "https://169.254.169.254/latest.png",
+        "https://10.0.0.1/a.png",
+        "https://100.64.0.1/a.png",
+        "https://0.0.0.0/a.png",
+        "https://[::]/a.png",
+        "https://[fe80::1]/a.png",
+        "https://[fc00::1]/a.png",
+        "https://[::ffff:169.254.169.254]/a.png",
+    ] {
+        assert!(
+            http_guard::check_image_redirect_target(1, false, bad).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(http_guard::check_image_redirect_target(1, true, "http://example.com/a.png").is_err());
+}
+
+#[tokio::test]
+async fn public_dns_filter_blocks_non_public_and_empty_addr_sets() {
+    use reqwest::dns::Resolve;
+    use std::net::IpAddr;
+
+    assert!(http_guard::filter_public_addrs(Vec::new()).is_err());
+    let pub_addr = SocketAddr::new("93.184.216.34".parse::<IpAddr>().unwrap(), 443);
+    assert_eq!(
+        http_guard::filter_public_addrs(vec![pub_addr]).unwrap(),
+        vec![pub_addr]
+    );
+    for ip in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "ff02::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+    ] {
+        let addr = SocketAddr::new(ip.parse::<IpAddr>().unwrap(), 443);
+        assert!(http_guard::filter_public_addrs(vec![pub_addr, addr]).is_err(), "{ip}");
+    }
+
+    let resolver = http_guard::PublicOnlyDnsResolver;
+    assert!(resolver
+        .resolve("127.0.0.1".parse().unwrap())
+        .await
+        .is_err());
+    let ok: Vec<SocketAddr> = resolver
+        .resolve("93.184.216.34".parse().unwrap())
+        .await
+        .expect("public literal allowed")
+        .collect();
+    assert_eq!(ok.len(), 1);
 }
 
 #[tokio::test]

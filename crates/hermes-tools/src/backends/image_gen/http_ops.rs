@@ -60,7 +60,7 @@ pub(super) fn validate_image_api_url(url: &str, err_prefix: &str) -> Result<Stri
 }
 
 pub(super) fn map_request_error(
-    err: &reqwest::Error,
+    err: reqwest::Error,
     timeout_msg: String,
     connect_prefix: Option<&str>,
     fallback_prefix: &str,
@@ -68,10 +68,12 @@ pub(super) fn map_request_error(
     if err.is_timeout() {
         return ToolError::ExecutionFailed(timeout_msg);
     }
-    if let Some(prefix) = connect_prefix.filter(|_| err.is_connect()) {
-        return ToolError::ExecutionFailed(format!("{prefix}: {err}"));
+    let is_connect = err.is_connect();
+    let safe_err = err.without_url();
+    if let Some(prefix) = connect_prefix.filter(|_| is_connect) {
+        return ToolError::ExecutionFailed(format!("{prefix}: {safe_err}"));
     }
-    ToolError::ExecutionFailed(format!("{fallback_prefix}: {err}"))
+    ToolError::ExecutionFailed(format!("{fallback_prefix}: {safe_err}"))
 }
 
 async fn read_provider_body_or_error(
@@ -131,6 +133,11 @@ pub(super) async fn download_bounded_image(
 ) -> Result<DownloadedImage, ToolError> {
     let validated = http_guard::validate_endpoint_url(image_url, true)
         .map_err(|err| ToolError::ExecutionFailed(format!("{download_err_prefix}: {err}")))?;
+    if !validated.loopback.is_loopback && http_guard::url_has_non_public_ip(&validated.url) {
+        return Err(ToolError::ExecutionFailed(format!(
+            "{download_err_prefix}: non-public IP literal is not allowed"
+        )));
+    }
     let filename = image_filename_or_default(Path::new(validated.url.path()));
     let client = http_guard::build_image_download_client(&validated, IMAGE_DOWNLOAD_TIMEOUT)
         .map_err(ToolError::ExecutionFailed)?;
@@ -205,7 +212,7 @@ fn load_data_uri_image_source(source: &str) -> Result<LoadedImageSource, ToolErr
         ToolError::InvalidParams("image data URI did not contain base64 data".into())
     })?;
     let mime = header
-        .strip_prefix("data:")
+        .get(5..)
         .and_then(|value| value.split_once(';').map(|(mime, _)| mime))
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("image/png");
@@ -243,13 +250,18 @@ pub(super) async fn load_image_source_bytes(source: &str) -> Result<LoadedImageS
             "image source must be a non-empty URL, data URI, or local path".into(),
         ));
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return load_remote_image_source(source).await;
+    if has_ascii_prefix_ci(trimmed, "http://") || has_ascii_prefix_ci(trimmed, "https://") {
+        return load_remote_image_source(trimmed).await;
     }
-    if trimmed.starts_with("data:") {
+    if has_ascii_prefix_ci(trimmed, "data:") {
         return load_data_uri_image_source(trimmed);
     }
     load_local_image_source(trimmed).await
+}
+
+fn has_ascii_prefix_ci(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 pub(super) fn prepare_fal_request(
