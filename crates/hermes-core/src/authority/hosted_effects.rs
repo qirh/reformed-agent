@@ -134,12 +134,14 @@ impl LeaseState {
     }
 
     fn record_unconfirmed(&self, effect_id: String, reason: String) {
-        if let Ok(mut records) = self.unconfirmed.lock() {
+        let guard = self.unconfirmed.lock().map(|mut records| {
             if records.len() < MAX_UNCONFIRMED_RECORDS {
                 records.push(UnconfirmedEffect { effect_id, reason });
             }
-        }
+            records
+        });
         self.flight_state.fetch_or(TAINTED_BIT, Ordering::SeqCst);
+        drop(guard);
     }
 
     fn first_unconfirmed_error(&self) -> HostedEffectError {
