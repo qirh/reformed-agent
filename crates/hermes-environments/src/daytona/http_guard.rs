@@ -308,9 +308,7 @@ fn size_limit_error(operation: &str, max_bytes: usize, limit_hint: &str) -> Agen
 }
 
 fn append_within_cap(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
-    let remaining = max_bytes.saturating_sub(buf.len());
-    if chunk.len() > remaining {
-        buf.extend_from_slice(&chunk[..remaining]);
+    if chunk.len() > max_bytes.saturating_sub(buf.len()) {
         return false;
     }
     buf.extend_from_slice(chunk);

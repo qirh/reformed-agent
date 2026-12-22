@@ -368,6 +368,7 @@ async fn bodies_exactly_at_the_cap_are_read_whole() {
         vec![
             fixed_reply("200 OK", body),
             chunked_reply("200 OK", &[first_half, second_half]),
+            chunked_reply("200 OK", &[first_half, second_half, b"!"]),
         ],
         false,
     )
@@ -378,6 +379,11 @@ async fn bodies_exactly_at_the_cap_are_read_whole() {
         let read = read_bounded_bytes(response, body.len(), path, "").await;
         assert_eq!(read.expect("body at the cap"), body.as_bytes(), "{path}");
     }
+    let over = fetch_get(&client, format!("http://{addr}/chunked-over")).await;
+    let err = read_bounded_bytes(over, body.len(), "chunked-over", "")
+        .await
+        .expect_err("chunked body 1 byte over cap must fail");
+    assert!(err.to_string().contains("exceeded"), "{err}");
     server.await.expect("cap server join");
 }
 
