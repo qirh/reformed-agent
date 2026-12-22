@@ -95,6 +95,9 @@ fn skip_ascii_hspace(bytes: &[u8], idx: usize) -> usize {
 
 fn scan_token_end(bytes: &[u8], idx: usize) -> usize {
     let tail = bytes.get(idx..).unwrap_or_default();
+    if tail.starts_with(b"[REDACTED]") {
+        return idx + b"[REDACTED]".len();
+    }
     idx + tail.iter().take_while(|b| !is_token_delimiter(**b)).count()
 }
 

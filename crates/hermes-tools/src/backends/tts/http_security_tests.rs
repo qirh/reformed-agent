@@ -149,6 +149,10 @@ fn voice_segment_redaction_and_client_builder_errors_are_enforced() {
         redact_tts_error_text("x Bearer , ok", None),
         "x Bearer , ok"
     );
+    assert_eq!(
+        redact_tts_error_text("xi-api-key: sk-123, Bearer\tsk-123", Some("sk-123")),
+        "xi-api-key: [REDACTED], Bearer\t[REDACTED]"
+    );
 }
 
 pub(super) fn run_rt<F: std::future::Future<Output = ()>>(fut: F) {

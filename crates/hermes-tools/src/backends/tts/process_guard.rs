@@ -7,7 +7,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::time::timeout;
 
-use hermes_core::{subprocess::CommandNoWindowExt, ToolError};
+use hermes_core::subprocess::CommandNoWindowExt;
+use hermes_core::ToolError;
 
 pub(super) const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_SUBPROCESS_STDERR_BYTES: usize = 64 * 1024;
@@ -104,47 +105,47 @@ pub(super) fn finalize_process_wait(
     })
 }
 
-fn kill_child_tree(child: &mut tokio::process::Child, unix_pgid: Option<u32>) {
+fn kill_child_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(raw_pid) = unix_pgid
-        .or_else(|| child.id())
+    if let Some(raw_pid) = child
+        .id()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
         .filter(|&pid| pid > 0)
     {
-        // SAFETY: `raw_pid` is the process group leader created by `process_group(0)`.
+        // SAFETY: `raw_pid` is the process group leader created by `process_group(0)`,
+        // and the child has not yet been reaped so the kernel still holds this PGID.
         unsafe {
             let _ = libc::kill(-raw_pid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
-    let _ = unix_pgid;
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let exe = std::env::var_os("SystemRoot")
-            .map(|r| std::path::PathBuf::from(r).join(r"System32\taskkill.exe"))
-            .unwrap_or_else(|| std::path::PathBuf::from("taskkill.exe"));
-        let mut kill_cmd = std::process::Command::new(exe);
-        kill_cmd
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .suppress_windows_console();
-        let _ = kill_cmd.spawn();
-    }
     let _ = child.start_kill();
+}
+
+#[cfg(windows)]
+async fn taskkill_tree(pid: u32) {
+    let exe = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join(r"System32\taskkill.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from("taskkill.exe"));
+    let mut kill_cmd = Command::new(exe);
+    kill_cmd
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .suppress_windows_console();
+    let _ = timeout(KILL_REAP_GRACE, kill_cmd.status()).await;
 }
 
 struct ChildTreeGuard {
     child: tokio::process::Child,
-    unix_pgid: Option<u32>,
     armed: bool,
 }
 
 impl Drop for ChildTreeGuard {
     fn drop(&mut self) {
         if self.armed {
-            kill_child_tree(&mut self.child, self.unix_pgid);
+            kill_child_tree(&mut self.child);
         }
     }
 }
@@ -170,21 +171,17 @@ pub(super) async fn run_bounded_process(
     cmd.process_group(0);
     cmd.suppress_windows_console();
     let child = cmd.spawn().map_err(ProcessRunError::Spawn)?;
-    let unix_pgid = child.id();
-    let mut guard = ChildTreeGuard {
-        child,
-        unix_pgid,
-        armed: true,
-    };
+    let mut guard = ChildTreeGuard { child, armed: true };
     let stdin = guard.child.stdin.take();
     let stderr = guard.child.stderr.take();
 
     let wait_result = timeout(limits.timeout, async {
-        tokio::join!(
+        let (stdin_res, stderr_res) = tokio::join!(
             write_optional_stdin(stdin, stdin_payload),
             read_bounded_stream(stderr, limits.max_stderr_bytes),
-            guard.child.wait(),
-        )
+        );
+        let wait_res = guard.child.wait().await;
+        (stdin_res, stderr_res, wait_res)
     })
     .await;
 
@@ -194,7 +191,11 @@ pub(super) async fn run_bounded_process(
             finalize_process_wait(stdin_res, stderr_res, wait_res)
         }
         Err(_) => {
-            kill_child_tree(&mut guard.child, guard.unix_pgid);
+            #[cfg(windows)]
+            if let Some(pid) = guard.child.id() {
+                taskkill_tree(pid).await;
+            }
+            kill_child_tree(&mut guard.child);
             guard.armed = false;
             let _ = timeout(KILL_REAP_GRACE, guard.child.wait()).await;
             Err(ProcessRunError::TimedOut(limits.timeout))
