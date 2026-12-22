@@ -277,6 +277,11 @@ async fn the_command_creates_enters_and_scopes_tools_in_the_session_folder() {
         .iter()
         .any(|(name, _)| *name == "/worktree"));
     assert_worktree_tools(&app, &wt, &root);
+    app.new_session();
+    assert!(app.active_worktree.is_none());
+    assert!(app.agent.config.workspace_dir.is_none());
+    app.check_tool_snapshot_sync(true)
+        .expect("new session tools");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -312,6 +317,12 @@ async fn diff_init_and_resume_respect_the_active_worktree() {
     failed.force_model_rebuild_failure_for_test(&failed.current_model.clone());
     failed.resume_session_id("failed".into());
     assert!(failed.check_tool_snapshot_sync(true).is_err());
+    app.active_worktree = None;
+    let err = app
+        .check_tool_snapshot_sync(false)
+        .expect_err("stale workspace");
+    assert!(err.to_string().contains("agent workspace is out of sync"));
+    app.active_worktree = Some(wt);
     app.resume_session_id("fresh".into());
     assert!(app.active_worktree.is_none());
     assert!(app.agent.config.workspace_dir.is_none());

@@ -86,7 +86,7 @@ fn install_worktree_hooks_and_filter(tmp: &Path, repo: &Path, log: &Path) {
     std::fs::create_dir(&hooks).expect("create hooks dir");
     let script = |path: &Path, body: &str| {
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     };
     for hook in ["post-checkout", "reference-transaction"] {
         script(

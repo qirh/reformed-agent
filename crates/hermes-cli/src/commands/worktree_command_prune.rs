@@ -28,6 +28,10 @@ fn registered(root: &Path) -> Result<Vec<Registered>, String> {
     let out = ok
         .then_some(out)
         .ok_or("✗ Could not list registered worktrees.")?;
+    Ok(parse_registered(&out))
+}
+
+fn parse_registered(out: &str) -> Vec<Registered> {
     let mut trees: Vec<Registered> = Vec::new();
     for line in out.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
@@ -45,7 +49,18 @@ fn registered(root: &Path) -> Result<Vec<Registered>, String> {
             }
         }
     }
-    Ok(trees)
+    trees
+}
+
+#[test]
+fn locks_with_reasons_apply_only_to_their_worktree() {
+    let trees = parse_registered(
+        "locked orphan\nworktree first\nlocked in use\n\nworktree second\nbranch refs/heads/free\n",
+    );
+    assert_eq!(trees.len(), 2);
+    assert!(trees[0].locked);
+    assert!(!trees[1].locked);
+    assert_eq!(trees[1].branch.as_deref(), Some("free"));
 }
 
 fn worktree_entries(root: &Path) -> Result<Vec<PathBuf>, String> {

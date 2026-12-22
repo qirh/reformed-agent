@@ -306,6 +306,18 @@ fn a_gitignore_with_another_hard_link_or_that_is_no_file_is_left_alone() {
 }
 
 #[test]
+fn an_inactive_malformed_config_is_not_copied_into_a_worktree() {
+    let (_tmp, root) = repo();
+    std::fs::write(root.join(".git/config.worktree"), "[broken\n").expect("write bad config");
+    let err = create(&root, "refused").expect_err("cannot copy malformed config");
+    assert!(
+        err.contains("Cannot read the repository's worktree config"),
+        "{err}"
+    );
+    assert!(!root.join(".worktrees/refused").exists());
+}
+
+#[test]
 fn worktree_config_checks_relative_non_utf8_and_corrupt_files() {
     let (tmp, root) = repo();
     run_git(&root, &["config", "extensions.worktreeConfig", "true"]);
