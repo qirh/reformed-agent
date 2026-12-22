@@ -105,7 +105,6 @@ base64 = "0.22"
 bytes = "1"
 url = "2"
 directories = "6"
-minijinja = "2"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 indexmap = { version = "2", features = ["serde"] }
 once_cell = "1"
