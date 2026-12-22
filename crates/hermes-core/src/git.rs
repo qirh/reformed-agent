@@ -1371,3 +1371,6 @@ pub fn output_within_timeout(cmd: &mut Command, timeout: Duration) -> Option<Out
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod worktree_tests;

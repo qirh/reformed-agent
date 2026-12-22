@@ -133,8 +133,8 @@ fn status(active: Option<&Active>, in_repo: bool) -> String {
         None => vec!["  No active worktree for this session.".to_string()],
     };
     if in_repo {
-        lines.push("  /worktree new [name] — create one and move this session into it".into());
-        lines.push("  /worktree prune      — reclaim clean trees with no unmerged commits".into());
+        lines.push("  /worktree new [name]: create one and move this session into it".into());
+        lines.push("  /worktree prune: reclaim clean trees with no unmerged commits".into());
     } else {
         lines.push("  (not inside a git repository)".into());
     }
@@ -146,13 +146,15 @@ fn enter(app: &mut App, tree: Active, created: String) -> String {
         return format!("{created}\n  ⚠ Created worktree but could not enter it: {err}");
     }
     format!(
-        "{created}\n  ✅ Worktree ready: {}\n  Branch: {}\n  Terminal and file tools now operate in the worktree.",
+        "{created}\n  ✅ Worktree ready: {}\n  Branch: {}\n  \
+        Terminal and file tools now operate in the worktree.",
         tree.path.display(),
         tree.branch
     )
 }
 
-const UNSAFE: &str = "git could not be run safely here: it is missing, older than 2.39.1, or this repository's configuration could not be read or names a user.";
+const UNSAFE: &str = "git could not be run safely here: it is missing, older than 2.39.1, \
+    or this repository's configuration could not be read or names a user.";
 
 /// Hardened `git <sub> <args>` in `dir`: whether it succeeded, and its
 /// standard output.
@@ -188,13 +190,28 @@ fn finish(out: Option<Output>) -> Result<(bool, String), String> {
     Ok((out.status.success(), text))
 }
 
+/// Resolves the main repository root (never a linked worktree root), so
+/// `/worktree new` and `/worktree prune` act on `<repo>/.worktrees` even when
+/// called from inside an active linked worktree.
 fn repo_root(cwd: &Path) -> Result<Option<PathBuf>, String> {
-    Ok(
-        match read(cwd, GitRead::RevParse, ["--show-toplevel"], GIT_TIMEOUT)? {
-            (true, out) => Some(git_bash_path(&out, cfg!(windows))),
-            _ => None,
-        },
-    )
+    let (ok, top) = read(cwd, GitRead::RevParse, ["--show-toplevel"], GIT_TIMEOUT)?;
+    if !ok {
+        return Ok(None);
+    }
+    let top = git_bash_path(&top, cfg!(windows));
+    let (ok, listed) = write(&top, WorktreeOp::List { porcelain: true }, GIT_TIMEOUT)?;
+    let main = ok
+        .then(|| {
+            let mut first_stanza = listed.lines().take_while(|line| !line.is_empty());
+            first_stanza
+                .next()
+                .and_then(|line| line.strip_prefix("worktree "))
+                .filter(|_| !first_stanza.any(|line| line == "bare"))
+                .map(|path| git_bash_path(path, cfg!(windows)))
+        })
+        .flatten()
+        .unwrap_or(top);
+    Ok(Some(main))
 }
 
 /// A Git Bash path (`/c/x`, `/cygdrive/c/x`, `/mnt/c/x`) as `C:\x` on
@@ -259,7 +276,8 @@ fn create(root: &Path, raw: &str) -> Result<(Active, String), String> {
     let path = dir.join(&name);
     if path.symlink_metadata().is_ok() {
         return Err(format!(
-            "✗ Worktree already exists: {}\n  Pick a different name, or remove it with: git worktree remove {}",
+            "✗ Worktree already exists: {}\n  Pick a different name, \
+            or remove it with: git worktree remove {}",
             path.display(),
             path.display()
         ));
@@ -285,20 +303,26 @@ fn create(root: &Path, raw: &str) -> Result<(Active, String), String> {
     if !write(root, add, ADD_TIMEOUT).is_ok_and(|(ok, _)| ok) {
         // Another process may have created the branch since our preflight.
         return Err(format!(
-            "✗ Failed to create worktree: git worktree add failed or timed out. Inspect {} and branch {branch} before retrying.",
+            "✗ Failed to create worktree: git worktree add failed or timed out. \
+            Inspect {} and branch {branch} before retrying.",
             path.display()
         ));
     }
-    let mut note = match mark(root, &path, &branch) {
+    let mut note = mark_note(mark(root, &path, &branch));
+    if let Err(err) = ignore_worktrees(root) {
+        use std::fmt::Write;
+        let _ = write!(note, "\n  ⚠ Could not update .gitignore: {err}");
+    }
+    Ok((Active { path, branch }, note))
+}
+
+fn mark_note(result: Result<(), String>) -> String {
+    match result {
         Ok(()) => String::new(),
         Err(err) => format!(
             "\n  ⚠ Could not mark it as this command's, so /worktree prune will keep it: {err}"
         ),
-    };
-    if let Err(err) = ignore_worktrees(root) {
-        note.push_str(&format!("\n  ⚠ Could not update .gitignore: {err}"));
     }
-    Ok((Active { path, branch }, note))
 }
 
 /// Writes [`OWNER_MARK`], holding `branch`, into the git admin folder of the
@@ -368,7 +392,9 @@ fn contained(root: &Path, tree: &Path) -> bool {
 
 /// `worktree add` copies `config.worktree` into the new tree's git folder,
 /// where a relative include names another file than the one checked, as
-/// upstream's `workspace_git(worktree_add=True)` refuses.
+/// upstream's `workspace_git(worktree_add=True)` refuses. Uses `--null --list`
+/// byte-for-byte so non-UTF-8 keys cannot evade `--get-regexp`, and fails
+/// closed on any read or parse error.
 fn copied_config_is_safe(root: &Path) -> Result<(), String> {
     let args = ["--path-format=absolute", "--git-path", "config.worktree"];
     let (ok, out) = read(root, GitRead::RevParse, args, GIT_TIMEOUT)?;
@@ -379,20 +405,47 @@ fn copied_config_is_safe(root: &Path) -> Result<(), String> {
     if !file.exists() {
         return Ok(());
     }
-    let args = [
+    let mut cmd = hermes_core::git::read_only_git(root)
+        .ok_or(UNSAFE)?
+        .command(GitRead::Config);
+    cmd.args([
         OsStr::new("--file"),
         file.as_os_str(),
-        OsStr::new("--get-regexp"),
-        OsStr::new(r"^include(if\..*)?\.path$"),
-    ];
-    let (_, out) = read(root, GitRead::Config, args, GIT_TIMEOUT)?;
-    let relative = out
-        .lines()
-        .any(|line| !Path::new(line.split_once(' ').map_or("", |(_, v)| v)).is_absolute());
-    if relative {
+        OsStr::new("--null"),
+        OsStr::new("--list"),
+    ]);
+    let listed = hermes_core::git::output_within_timeout(&mut cmd, GIT_TIMEOUT)
+        .ok_or("git timed out or could not start.")?;
+    if !listed.status.success() {
+        return Err(unreadable.to_string());
+    }
+    if has_relative_include(&listed.stdout) {
         return Err("✗ Refused: config.worktree includes a file by a relative path.".to_string());
     }
     Ok(())
+}
+
+fn has_relative_include(nul_list_stdout: &[u8]) -> bool {
+    nul_list_stdout.split(|byte| *byte == 0).any(|entry| {
+        if entry.is_empty() {
+            return false;
+        }
+        let (key, value) = entry
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or((entry, &[][..]), |nl| (&entry[..nl], &entry[nl + 1..]));
+        let Some(first) = key.iter().position(|byte| *byte == b'.') else {
+            return false;
+        };
+        let last = key.iter().rposition(|byte| *byte == b'.').unwrap_or(first);
+        if !matches!(
+            (&key[..first], &key[last + 1..]),
+            (b"include" | b"includeif", b"path")
+        ) {
+            return false;
+        }
+        !std::str::from_utf8(value).is_ok_and(|v| Path::new(v).is_absolute())
+    })
 }
 
 /// Append only after Git succeeds. Never replace a user's ignore file with

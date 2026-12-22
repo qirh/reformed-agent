@@ -9,7 +9,11 @@ use super::{
 
 /// A registered worktree: its canonical path, its branch and whether it is
 /// locked.
-type Registered = (PathBuf, Option<String>, bool);
+struct Registered {
+    path: PathBuf,
+    branch: Option<String>,
+    locked: bool,
+}
 
 struct PruneCtx<'a> {
     root: &'a Path,
@@ -20,17 +24,24 @@ struct PruneCtx<'a> {
 }
 
 fn registered(root: &Path) -> Result<Vec<Registered>, String> {
-    let (_, out) = write(root, WorktreeOp::List { porcelain: true }, GIT_TIMEOUT)?;
+    let (ok, out) = write(root, WorktreeOp::List { porcelain: true }, GIT_TIMEOUT)?;
+    let out = ok
+        .then_some(out)
+        .ok_or("✗ Could not list registered worktrees.")?;
     let mut trees: Vec<Registered> = Vec::new();
     for line in out.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             let path = git_bash_path(path, cfg!(windows));
-            trees.push((path.canonicalize().unwrap_or(path), None, false));
+            trees.push(Registered {
+                path: path.canonicalize().unwrap_or(path),
+                branch: None,
+                locked: false,
+            });
         } else if let Some(last) = trees.last_mut() {
             if let Some(branch) = line.strip_prefix("branch refs/heads/") {
-                last.1 = Some(branch.to_string());
+                last.branch = Some(branch.to_string());
             } else if line == "locked" || line.starts_with("locked ") {
-                last.2 = true;
+                last.locked = true;
             }
         }
     }
@@ -76,12 +87,12 @@ fn prune_one(
         .to_string_lossy()
         .to_string();
     let canonical = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
-    let tree = ctx.trees.iter().find(|(path, ..)| *path == canonical);
-    let branch = tree.and_then(|(_, branch, _)| branch.as_deref());
+    let tree = ctx.trees.iter().find(|tree| tree.path == canonical);
+    let branch = tree.and_then(|tree| tree.branch.as_deref());
     let reason = match tree {
         _ if !contained(ctx.root, entry) => Some("a link, not a folder".to_string()),
         None => Some("not a registered worktree".to_string()),
-        Some((.., true)) => Some("locked".to_string()),
+        Some(tree) if tree.locked => Some("locked".to_string()),
         Some(_) => match not_made_here(&ctx.admins, entry, branch) {
             Some(reason) => Some(reason.to_string()),
             None => judge(entry, ctx.trunk)?,
@@ -126,7 +137,7 @@ pub(super) fn prune(root: &Path, active: Option<&Active>, dry_run: bool) -> Resu
     let count = actions.len();
     let mut lines = actions;
     lines.push(match (count, dry_run) {
-        (0, _) => "  Nothing to reclaim — remaining trees carry real work.".to_string(),
+        (0, _) => "  Nothing to reclaim: remaining trees carry real work.".to_string(),
         (n, true) => format!("  {n} action(s) planned."),
         (n, false) => format!("  {n} action(s) done."),
     });
@@ -142,7 +153,7 @@ pub(super) fn prune(root: &Path, active: Option<&Active>, dry_run: bool) -> Resu
 
 /// Why `tree`, on `branch`, does not count as one `new` made, or `None` when
 /// its admin folder holds [`OWNER_MARK`] naming that branch.
-fn not_made_here(
+pub(super) fn not_made_here(
     admins: &[(PathBuf, PathBuf)],
     tree: &Path,
     branch: Option<&str>,
@@ -208,7 +219,7 @@ fn judge(tree: &Path, trunk: Option<&str>) -> Result<Option<String>, String> {
     Ok((!ok || !out.is_empty()).then(|| format!("commits not on {short}")))
 }
 
-fn remove(root: &Path, tree: &Path, name: &str, branch: &str) -> Result<String, String> {
+pub(super) fn remove(root: &Path, tree: &Path, name: &str, branch: &str) -> Result<String, String> {
     // Checked again just before git acts, for a folder swapped for a link.
     if !contained(root, tree) {
         return Ok(format!("  kept {name}: no longer a folder in .worktrees"));

@@ -80,6 +80,7 @@ pub fn with_tool_worktree<R>(root: std::path::PathBuf, call: impl FnOnce() -> R)
 }
 
 /// The local working tree selected by this call's interactive session.
+#[must_use]
 pub fn tool_worktree() -> Option<std::path::PathBuf> {
     TOOL_WORKTREE.try_with(Clone::clone).ok()
 }

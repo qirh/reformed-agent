@@ -806,4 +806,13 @@ mod tests {
             assert!(kinds.contains(&"other"));
         }
     }
+
+    #[test]
+    fn resolve_cwd_honours_scoped_tool_worktree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let expected = tmp.path().canonicalize().expect("canonical tempdir");
+        let got =
+            hermes_core::traits::with_tool_worktree(tmp.path().to_path_buf(), || resolve_cwd(None));
+        assert_eq!(got, expected);
+    }
 }

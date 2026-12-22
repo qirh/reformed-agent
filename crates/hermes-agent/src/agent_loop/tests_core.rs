@@ -2019,10 +2019,11 @@ fn test_build_system_prompt_includes_workspace_project_memory_snapshot() {
     let prompt = agent.build_system_prompt("", &[], "gpt-4o");
     assert!(prompt.contains("Project invariant alpha"));
 
-    let selected = tempfile::tempdir().unwrap();
+    let selected = tempfile::tempdir().expect("selected tempdir");
     let memory = selected.path().join(".hermes/project-memory");
-    std::fs::create_dir_all(&memory).unwrap();
-    std::fs::write(memory.join("MEMORY.md"), "Worktree invariant beta").unwrap();
+    std::fs::create_dir_all(&memory).expect("create selected memory dir");
+    std::fs::write(memory.join("MEMORY.md"), "Worktree invariant beta")
+        .expect("write selected memory");
     let mut config = agent.config.clone();
     config.workspace_dir = Some(selected.path().to_owned());
     config.code_index_enabled = true;
@@ -2031,8 +2032,11 @@ fn test_build_system_prompt_includes_workspace_project_memory_snapshot() {
         Arc::new(ToolRegistry::new()),
         Arc::new(DummyProvider),
     );
-    let index = scoped.reuse_code_index(None).unwrap();
-    assert_eq!(index.lock().unwrap().workspace_root(), selected.path());
+    let index = scoped.reuse_code_index(None).expect("reuse code index");
+    assert_eq!(
+        index.lock().expect("lock code index").workspace_root(),
+        selected.path()
+    );
     let prompt = scoped.build_system_prompt("", &[], "gpt-4o");
     assert!(prompt.contains("Worktree invariant beta"));
     assert!(!prompt.contains("Project invariant alpha"));

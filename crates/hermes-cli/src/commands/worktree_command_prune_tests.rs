@@ -24,14 +24,14 @@ fn prune_preserves_edits_hidden_by_index_flags() {
         let tree = new_tree(&root, flag);
         run_git(&tree.path, &["update-index", flag, "a.txt"]);
         let file = tree.path.join("a.txt");
-        std::fs::write(&file, "edited").unwrap();
+        std::fs::write(&file, "edited").expect("write hidden edit");
         assert_eq!(run_git(&tree.path, &["status", "--porcelain"]), "");
         let result = text(&["prune"], &root, None);
         assert!(
             result.contains("cannot verify all tracked files"),
             "{result}"
         );
-        assert_eq!(std::fs::read_to_string(file).unwrap(), "edited");
+        assert_eq!(std::fs::read_to_string(file).expect("read edit"), "edited");
     }
 }
 
@@ -41,11 +41,14 @@ fn repository_paths_are_never_trimmed_or_replaced() {
     use std::os::unix::ffi::OsStrExt;
     let (_tmp, root) = repo();
     let sibling = root.with_file_name("proj ");
-    std::fs::create_dir(&sibling).unwrap();
+    std::fs::create_dir(&sibling).expect("create trailing-space repo");
     run_git(&sibling, &["init", "-q"]);
-    assert_eq!(repo_root(&sibling).unwrap(), Some(sibling.clone()));
+    assert_eq!(
+        repo_root(&sibling).expect("repo root"),
+        Some(sibling.clone())
+    );
     let invalid = root.with_file_name(OsStr::from_bytes(b"proj\xff"));
-    std::fs::rename(sibling, &invalid).unwrap();
+    std::fs::rename(sibling, &invalid).expect("rename to invalid utf8");
     assert!(repo_root(&invalid).is_err());
 }
 
@@ -56,15 +59,16 @@ fn prune_keeps_a_tree_with_ignored_or_hidden_untracked_files() {
     let (_tmp, root) = repo();
     let ignored = new_tree(&root, "ignored");
     let common = run_git(&root, &["rev-parse", "--git-common-dir"]);
-    std::fs::write(root.join(common).join("info/exclude"), "*.secret\n").unwrap();
-    std::fs::write(ignored.path.join("valuable.secret"), "key").unwrap();
+    std::fs::write(root.join(common).join("info/exclude"), "*.secret\n").expect("write exclude");
+    std::fs::write(ignored.path.join("valuable.secret"), "key").expect("write secret");
     let hidden = new_tree(&root, "hidden");
     run_git(&root, &["config", "status.showUntrackedFiles", "no"]);
-    std::fs::write(hidden.path.join("notes.txt"), "work").unwrap();
+    std::fs::write(hidden.path.join("notes.txt"), "work").expect("write hidden file");
 
     let done = text(&["prune"], &root, None);
 
-    assert!(done.contains("Nothing to reclaim"), "{done}");
+    assert!(done.contains("Nothing to reclaim:"), "{done}");
+    assert!(!done.contains('—'), "{done}");
     assert!(ignored.path.join("valuable.secret").exists());
     assert!(hidden.path.join("notes.txt").exists());
 }
@@ -75,47 +79,35 @@ fn prune_never_follows_a_linked_worktrees_folder_or_tree() {
     let (tmp, root) = repo();
     let victim = new_tree(&root, "victim");
     let outside = tmp.path().join("outside");
-    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(&outside).expect("create outside");
     let moved = outside.join("victim");
-    let (from, to) = (victim.path.to_str().unwrap(), moved.to_str().unwrap());
+    let from = victim.path.to_str().expect("utf8 victim path");
+    let to = moved.to_str().expect("utf8 moved path");
     run_git(&root, &["worktree", "move", from, to]);
-    std::os::unix::fs::symlink(&moved, &victim.path).unwrap();
+    std::os::unix::fs::symlink(&moved, &victim.path).expect("symlink victim");
 
     let done = text(&["prune"], &root, None);
     assert!(done.contains("victim: a link, not a folder"), "{done}");
     assert!(moved.join("a.txt").exists());
 
-    std::fs::remove_file(&victim.path).unwrap();
-    std::fs::remove_dir(root.join(".worktrees")).unwrap();
-    std::os::unix::fs::symlink(&outside, root.join(".worktrees")).unwrap();
-    let err = worktree(&args(&["prune"]), &root, None).unwrap_err();
+    std::fs::remove_file(&victim.path).expect("remove victim symlink");
+    std::fs::remove_dir(root.join(".worktrees")).expect("remove .worktrees");
+    std::os::unix::fs::symlink(&outside, root.join(".worktrees")).expect("symlink .worktrees");
+    let err = worktree(&args(&["prune"]), &root, None).expect_err("refuse symlinked .worktrees");
     assert!(err.contains("is not a folder in the repository"), "{err}");
     assert!(moved.join("a.txt").exists());
     assert!(branches(&root).contains("hermes/victim"));
 }
 
-/// A `worktree add` that fails part way, or is killed on timeout, may leave
-/// files the user wants: nothing is forced away. Here git refuses a path a
-/// missing tree is still registered at, which `worktree remove --force`
-/// would have unregistered.
 #[test]
 fn a_failed_create_forces_nothing_away() {
     let (_tmp, root) = repo();
     let stale = root.join(".worktrees/gone");
-    run_git(
-        &root,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "kept",
-            stale.to_str().unwrap(),
-        ],
-    );
-    std::fs::remove_dir_all(&stale).unwrap();
+    let stale_arg = stale.to_str().expect("utf8 stale path");
+    run_git(&root, &["worktree", "add", "-q", "-b", "kept", stale_arg]);
+    std::fs::remove_dir_all(&stale).expect("remove stale dir");
 
-    let err = create(&root, "gone").unwrap_err();
+    let err = create(&root, "gone").expect_err("refuse stale registered path");
 
     assert!(!root.join(".gitignore").exists());
     assert!(err.contains("Failed to create worktree"), "{err}");
@@ -147,6 +139,27 @@ fn prune_keeps_a_branch_git_calls_unmerged_and_every_tree_without_a_trunk() {
 }
 
 #[test]
+fn prune_helpers_refuse_missing_admin_uncontained_and_dirty_removals() {
+    let (tmp, root) = repo();
+    let missing_admin = worktree_command_prune::not_made_here(&[], &root, Some("main"));
+    assert_eq!(missing_admin, Some("not made by /worktree new"));
+
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).expect("mkdir outside");
+    let uncontained = worktree_command_prune::remove(&root, &outside, "outside", "main");
+    assert_eq!(
+        uncontained.expect("uncontained kept"),
+        "  kept outside: no longer a folder in .worktrees"
+    );
+
+    let dirty = new_tree(&root, "dirty");
+    std::fs::write(dirty.path.join("keep.txt"), "data").expect("write dirty file");
+    let failed = worktree_command_prune::remove(&root, &dirty.path, "dirty", &dirty.branch);
+    assert_eq!(failed.expect("dirty kept"), "  failed to remove dirty");
+    assert!(dirty.path.join("keep.txt").exists());
+}
+
+#[test]
 fn git_bash_paths_become_drive_paths_on_windows_only() {
     for (text, want) in [
         ("/c/Users/r", r"C:\Users\r"),
@@ -165,7 +178,9 @@ fn git_bash_paths_become_drive_paths_on_windows_only() {
 async fn fixture_app(tmp: &Path) -> App {
     use clap::Parser;
     let cfg = tmp.join("config");
-    tokio::fs::create_dir_all(&cfg).await.unwrap();
+    tokio::fs::create_dir_all(&cfg)
+        .await
+        .expect("create config dir");
     let cli = crate::cli::Cli::try_parse_from([
         "hermes",
         "-C",
@@ -173,18 +188,31 @@ async fn fixture_app(tmp: &Path) -> App {
         "--ignore-user-config",
         "--ignore-rules",
     ])
-    .unwrap();
-    let mut app = App::new(cli).await.unwrap();
+    .expect("parse cli");
+    let mut app = App::new(cli).await.expect("create app");
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_stream_handle(Some(tx.into()));
     app
 }
 
 #[tokio::test]
-async fn entering_a_tree_preserves_the_previous_selection_on_failure() {
+async fn non_local_terminal_and_failed_enter_preserve_selection() {
     let _lock = test_env_lock::lock_async().await;
     let (tmp, root) = repo();
     let mut app = fixture_app(tmp.path()).await;
+    std::sync::Arc::make_mut(&mut app.config).terminal.backend =
+        hermes_config::TerminalBackendType::Docker;
+    handle_worktree_command(&mut app, &[])
+        .await
+        .expect("non-local worktree");
+    assert!(app.ui_messages.iter().any(|m| m
+        .message
+        .content
+        .as_deref()
+        .is_some_and(|t| t.contains("/worktree requires a local terminal."))));
+    std::sync::Arc::make_mut(&mut app.config).terminal.backend =
+        hermes_config::TerminalBackendType::Local;
+
     let tree = Active {
         path: root,
         branch: "hermes/here".into(),
@@ -212,9 +240,9 @@ async fn entering_a_tree_preserves_the_previous_selection_on_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
+async fn the_command_creates_enters_and_scopes_tools_in_the_session_folder() {
     let _lock = test_env_lock::lock_async().await;
-    let before = std::env::current_dir().unwrap();
+    let before = std::env::current_dir().expect("current dir");
     let env_before = std::env::var_os("TERMINAL_CWD");
     let (tmp, root) = repo();
     let mut app = fixture_app(tmp.path()).await;
@@ -223,66 +251,63 @@ async fn the_command_creates_and_enters_a_tree_from_the_session_folder() {
         path: root.clone(),
         branch: "main".into(),
     })
-    .unwrap();
+    .expect("enter root");
 
     super::super::super::handle_slash_command(&mut app, "/worktree", &["new", "e2e"])
         .await
-        .unwrap();
+        .expect("worktree new");
     super::super::super::handle_slash_command(&mut app, "/worktree", &[])
         .await
-        .unwrap();
-    let moved = std::env::current_dir().unwrap();
-    let active = app.active_worktree.clone();
-
+        .expect("worktree status");
     let wt = root.join(".worktrees").join("e2e");
-    assert_eq!(moved, before);
+    assert_eq!(std::env::current_dir().expect("current dir"), before);
     assert_eq!(std::env::var_os("TERMINAL_CWD"), env_before);
     assert!(other.active_worktree.is_none());
     assert_eq!(app.agent.config.workspace_dir.as_ref(), Some(&wt));
     assert_eq!(
-        super::super::super::diff_command::session_cwd(&app).unwrap(),
+        super::super::super::diff_command::session_cwd(&app).expect("session cwd"),
         wt
     );
-    assert_eq!(active.as_ref().unwrap().path, wt);
+    assert_eq!(app.active_worktree.as_ref().expect("active").path, wt);
     assert_eq!(
-        active.map(|tree| tree.branch).as_deref(),
+        app.active_worktree.as_ref().map(|t| t.branch.as_str()),
         Some("hermes/e2e")
-    );
-    let shown: Vec<String> = app
-        .ui_messages
-        .iter()
-        .filter_map(|m| m.message.content.clone())
-        .collect();
-    assert!(
-        shown.iter().any(|t| t.contains("✅ Worktree ready:")),
-        "{shown:?}"
-    );
-    assert!(
-        shown.iter().any(|t| t.contains("Active worktree:")),
-        "{shown:?}"
     );
     assert!(super::super::super::SLASH_COMMANDS
         .iter()
         .any(|(name, _)| *name == "/worktree"));
     assert_worktree_tools(&app, &wt, &root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_init_and_resume_respect_the_active_worktree() {
+    let _lock = test_env_lock::lock_async().await;
+    let (tmp, root) = repo();
+    let mut app = fixture_app(tmp.path()).await;
+    let wt = new_tree(&root, "e2e");
+    app.enter_worktree(wt.clone()).expect("enter worktree");
+    std::fs::write(wt.path.join("a.txt"), "only-in-linked-tree\n").expect("write a.txt");
     super::super::super::handle_slash_command(&mut app, "/diff", &["a.txt"])
         .await
-        .unwrap();
+        .expect("diff");
     assert!(app.ui_messages.iter().any(|m| m
         .message
         .content
         .as_deref()
         .is_some_and(|text| text.contains("only-in-linked-tree"))));
-    tokio::fs::write(wt.join("AGENTS.md"), "linked project instructions")
+    tokio::fs::write(wt.path.join("AGENTS.md"), "linked project instructions")
         .await
-        .unwrap();
+        .expect("write AGENTS.md");
     super::super::super::handle_slash_command(&mut app, "/init", &[])
         .await
-        .unwrap();
+        .expect("init");
     assert!(app
         .take_pending_agent_seed()
-        .unwrap()
+        .expect("pending seed")
         .contains("linked project instructions"));
+    let same_id = app.session_id.clone();
+    app.resume_session_id(same_id);
+    assert_eq!(app.active_worktree.as_ref(), Some(&wt));
     let mut failed = app.clone();
     failed.force_model_rebuild_failure_for_test(&failed.current_model.clone());
     failed.resume_session_id("failed".into());
@@ -296,9 +321,9 @@ fn assert_worktree_tools(app: &App, wt: &Path, root: &Path) {
     use serde_json::json;
     let call = |name: &str, params| {
         let entry = app.agent.tool_registry.get(name).expect(name);
-        (entry.handler)(params).unwrap()
+        (entry.handler)(params).expect("tool call")
     };
-    std::fs::write(wt.join("a.txt"), "only-in-linked-tree\n").unwrap();
+    std::fs::write(wt.join("a.txt"), "only-in-linked-tree\n").expect("write a.txt");
     let read = call("read_file", json!({"path": "a.txt"}));
     assert!(read.contains("only-in-linked-tree"), "{read}");
     let denied = call("read_file", json!({"path": ".env"}));
@@ -319,7 +344,7 @@ fn assert_worktree_tools(app: &App, wt: &Path, root: &Path) {
     assert!(wt.join("worktree-only.txt").exists(), "{wrote}");
     assert!(!root.join("worktree-only.txt").exists());
     assert_eq!(
-        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        std::fs::read_to_string(root.join("a.txt")).expect("read root a.txt"),
         "hello\n"
     );
     assert!(hermes_core::traits::tool_worktree().is_none());

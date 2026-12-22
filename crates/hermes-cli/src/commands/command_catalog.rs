@@ -87,7 +87,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/worktree",
-        "Show, list, create, or prune isolated git worktrees (`/worktree [new [name]|list|prune [--dry-run]]`)",
+        "Show, list, create or prune isolated git worktrees (`/worktree [new [name]|list|prune [--dry-run]]`)",
     ),
     (
         "/model",
