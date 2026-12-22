@@ -25,12 +25,14 @@ use hermes_config::managed_gateway::{
     resolve_managed_tool_gateway, resolve_openai_audio_api_key, ManagedToolGatewayConfig,
     ResolveOptions,
 };
-use hermes_core::{subprocess::CommandNoWindowExt, ToolError};
+use hermes_core::ToolError;
 
 mod http_guard;
+#[cfg(test)]
+mod http_security_tests;
 mod process_guard;
 #[cfg(test)]
-mod security_tests;
+mod process_security_tests;
 #[cfg(test)]
 mod tests;
 
@@ -550,8 +552,31 @@ async fn save_tts_audio_response(
     .await
 }
 
+struct TempOutputGuard {
+    path: PathBuf,
+    auto_remove: bool,
+}
+
+impl TempOutputGuard {
+    fn new(path: PathBuf, auto_remove: bool) -> Self {
+        Self { path, auto_remove }
+    }
+
+    fn disarm(&mut self) {
+        self.auto_remove = false;
+    }
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if self.auto_remove {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn resolve_piper_model(voice: Option<&str>) -> Result<String, ToolError> {
-    voice
+    let model = voice
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -567,7 +592,22 @@ fn resolve_piper_model(voice: Option<&str>) -> Result<String, ToolError> {
                  or set PIPER_MODEL."
                     .into(),
             )
-        })
+        })?;
+    if model.starts_with('-') || model.chars().any(char::is_control) {
+        return Err(ToolError::InvalidParams(
+            "Invalid piper model identifier: must not start with '-' or contain control characters"
+                .into(),
+        ));
+    }
+    Ok(model)
+}
+
+fn resolve_piper_binary() -> String {
+    std::env::var("PIPER_BINARY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "piper".to_string())
 }
 
 fn build_piper_command(binary: &str, model: &str, output_path: &Path) -> Command {
@@ -893,17 +933,14 @@ impl MultiTtsBackend {
         voice: Option<&str>,
         output_path: Option<&str>,
     ) -> Result<String, ToolError> {
-        let binary = std::env::var("PIPER_BINARY")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "piper".to_string());
+        let binary = resolve_piper_binary();
         let model = resolve_piper_model(voice)?;
+        let is_auto_temp = output_path.is_none();
         let output_path = output_path.map(PathBuf::from).unwrap_or_else(|| {
             std::env::temp_dir().join(format!("hermes_tts_{}.wav", uuid::Uuid::new_v4()))
         });
-        let mut cmd = build_piper_command(&binary, &model, &output_path);
-        cmd.suppress_windows_console();
+        let mut temp_guard = TempOutputGuard::new(output_path.clone(), is_auto_temp);
+        let cmd = build_piper_command(&binary, &model, &output_path);
         let payload = format!("{text}\n");
         let limits = process_guard::ProcessLimits {
             timeout: named_tts_provider_config(&self.tts_config, "piper")
@@ -921,18 +958,19 @@ impl MultiTtsBackend {
                 &stderr,
             ));
         }
-        let bytes = tokio::fs::read(&output_path).await.map_err(|e| {
+        let metadata = tokio::fs::metadata(&output_path).await.map_err(|e| {
             ToolError::ExecutionFailed(format!(
                 "piper completed but failed reading output {}: {e}",
                 output_path.display()
             ))
         })?;
+        temp_guard.disarm();
         Ok(json!({
             "provider": "piper",
             "transport": "local",
             "file": output_path.display().to_string(),
             "voice": model,
-            "bytes": bytes.len(),
+            "bytes": metadata.len(),
         })
         .to_string())
     }
@@ -946,10 +984,12 @@ impl MultiTtsBackend {
         speed: Option<f64>,
     ) -> Result<String, ToolError> {
         let output_hint = output_path.map(PathBuf::from);
+        let is_auto_temp = output_hint.is_none();
         let format = command_tts_output_format(&provider.config, output_hint.as_deref());
         let output_path = output_hint.unwrap_or_else(|| {
             std::env::temp_dir().join(format!("hermes_tts_{}.{}", uuid::Uuid::new_v4(), format))
         });
+        let mut temp_guard = TempOutputGuard::new(output_path.clone(), is_auto_temp);
         let input_path = write_command_tts_input(text.to_owned()).await?;
         let placeholders = build_command_placeholders(
             &input_path,
@@ -960,8 +1000,7 @@ impl MultiTtsBackend {
             &self.tts_config,
             speed,
         );
-        let mut cmd = command_tts_process(&provider.command, &placeholders)?;
-        cmd.suppress_windows_console();
+        let cmd = command_tts_process(&provider.command, &placeholders)?;
         let limits = process_guard::ProcessLimits {
             timeout: command_tts_timeout(&provider.config),
             ..self.process_limits
@@ -980,7 +1019,9 @@ impl MultiTtsBackend {
             );
             return Err(format_exit_detail(prefix, &stderr));
         }
-        Self::finish_command_tts_output(provider, &output_path, format, voice).await
+        let result = Self::finish_command_tts_output(provider, &output_path, format, voice).await?;
+        temp_guard.disarm();
+        Ok(result)
     }
 
     async fn finish_command_tts_output(

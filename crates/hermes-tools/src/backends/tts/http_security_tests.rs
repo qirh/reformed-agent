@@ -15,7 +15,7 @@ use super::*;
 
 const IO_WAIT: Duration = Duration::from_secs(5);
 
-fn proc_lim(ms: u64, cap: usize) -> ProcessLimits {
+pub(super) fn proc_lim(ms: u64, cap: usize) -> ProcessLimits {
     ProcessLimits {
         timeout: Duration::from_millis(ms),
         max_stderr_bytes: cap,
@@ -151,7 +151,7 @@ fn voice_segment_redaction_and_client_builder_errors_are_enforced() {
     );
 }
 
-fn run_rt<F: std::future::Future<Output = ()>>(fut: F) {
+pub(super) fn run_rt<F: std::future::Future<Output = ()>>(fut: F) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -241,8 +241,12 @@ async fn http_audio_caps_timeout_and_client_setup_errors_are_enforced() {
     assert!(b.select_http_client(false).is_err() && b.select_http_client(true).is_err());
     assert!(b.elevenlabs_tts("hi", "v", None).await.is_err());
     b.elevenlabs_key = Some("k".into());
+    b.elevenlabs_base_url = "ftp://api.elevenlabs.io/v1".into();
+    let bad_url = b.elevenlabs_tts("hi", "v", None).await.expect_err("ftp");
+    assert!(bad_url.to_string().contains("builder error"), "{bad_url}");
     b.elevenlabs_base_url = "http://api.elevenlabs.io/v1".into();
-    assert!(b.elevenlabs_tts("hi", "v", None).await.is_err());
+    let bad_cli = b.elevenlabs_tts("hi", "v", None).await.expect_err("client");
+    assert!(bad_cli.to_string().contains('r'), "{bad_cli}");
 }
 
 #[tokio::test]
@@ -311,6 +315,16 @@ async fn verify_openai_proxy_and_urls(out: &Path) {
 
     b.openai_base_url = "ftp://api.openai.com/v1".into();
     assert!(b.openai_tts("hi", "alloy", None, None).await.is_err());
+    b.openai_base_url = "https://api.openai.com/v1".into();
+    b.remote_client = OnceLock::from(Err("seeded-remote-err".into()));
+    let cli_err = b
+        .openai_tts("hi", "alloy", None, None)
+        .await
+        .expect_err("client");
+    assert!(
+        cli_err.to_string().contains("seeded-remote-err"),
+        "{cli_err}"
+    );
     std::env::set_var("HERMES_ENABLE_NOUS_MANAGED_TOOLS", "1");
     std::env::set_var("TOOL_GATEWAY_USER_TOKEN", "gw-tok");
     std::env::set_var("OPENAI_AUDIO_GATEWAY_URL", "ftp://remote.example.com/");
@@ -330,205 +344,41 @@ fn loopback_bypasses_proxy_and_openai_validates_endpoints() {
 }
 
 #[test]
-fn subprocess_env_timeouts_and_pipe_caps_work_end_to_end() {
-    if crate::test_env::run_isolated_test(
-        module_path!(),
-        "subprocess_env_timeouts_and_pipe_caps_work_end_to_end",
-    ) {
-        return;
+fn redaction_handles_json_quoted_headers_proxy_basic_delimiters_and_empty_tokens() {
+    let cases = [
+        (
+            r#"{"xi-api-key": "sk_live_123"}"#,
+            r#"{"xi-api-key": "[REDACTED]"}"#,
+        ),
+        (
+            r#"{"Authorization": "Basic dXNlcjpwYXNz"}"#,
+            r#"{"Authorization": "[REDACTED]"}"#,
+        ),
+        (
+            "Proxy-Authorization:\tBasic\tsecret1; ok",
+            "Proxy-Authorization:\t[REDACTED]; ok",
+        ),
+        ("xi-api-key=tok_eq) done", "xi-api-key=[REDACTED]) done"),
+        ("auth Basic raw_b64] end", "auth Basic [REDACTED]] end"),
+        ("Authorization: Bearer  ", "Authorization: Bearer  "),
+        ("Authorization: Basic  ", "Authorization: Basic  "),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(redact_tts_error_text(raw, Some("")), expected, "{raw}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_tts_audio_rejects_symlink_output_path() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    for kv in "OPENAI_API_KEY=secret-openai-999 GH_TOKEN=secret-gh-999 PIPER_SPEAKER=7 \
-        VIRTUAL_ENV=venv-7 PIPER_MODEL=env-model"
-        .split_whitespace()
-    {
-        let (k, v) = kv.split_once('=').expect("kv");
-        std::env::set_var(k, v);
-    }
-    std::env::set_var("PIPER_CONFIG", "   ");
-    run_rt(async {
-        verify_command_hardening(tmp.path()).await;
-        verify_piper_hardening(tmp.path()).await;
-    });
-}
-
-#[cfg(unix)]
-const CMD_TEMPLATES: [&str; 5] = [
-    "printf '%s:%s:%s:%s' \"$OPENAI_API_KEY\" \"$GH_TOKEN\" \"$PIPER_SPEAKER\" \"$VIRTUAL_ENV\" > {output_path}",
-    "head -c 256 /dev/zero | tr '\\0' 'e' >&2; exit 2",
-    "sleep 10",
-    ": > {output_path}",
-    ":",
-];
-
-#[cfg(windows)]
-const CMD_TEMPLATES: [&str; 5] = [
-    "powershell.exe -NoProfile -NonInteractive -Command \"[IO.File]::WriteAllText('{output_path}', ($env:OPENAI_API_KEY + ':' + $env:GH_TOKEN + ':' + $env:PIPER_SPEAKER + ':' + $env:VIRTUAL_ENV))\"",
-    "powershell.exe -NoProfile -NonInteractive -Command \"[Console]::Error.Write('e' * 256); exit 2\"",
-    "ping.exe -n 20 127.0.0.1",
-    "powershell.exe -NoProfile -NonInteractive -Command \"[IO.File]::WriteAllBytes('{output_path}', @())\"",
-    "powershell.exe -NoProfile -NonInteractive -Command \"exit 0\"",
-];
-
-async fn verify_command_hardening(dir: &Path) {
-    let [env_c, err_c, hang_c, empty_c, miss_c] = CMD_TEMPLATES;
-    let backend = MultiTtsBackend::with_tts_config(json!({ "providers": {
-        "env-c": {"command": env_c, "output_format": "ogg", "model": "demo"},
-        "err-c": {"command": err_c, "output_format": "ogg"},
-        "hang-c": {"command": hang_c, "timeout_seconds": 0.15},
-        "empty-c": {"command": empty_c, "output_format": "ogg"},
-        "miss-c": {"command": miss_c, "output_format": "ogg"}
-    }}))
-    .with_process_limits(proc_lim(5_000, 32));
-    let out = dir.join("env.ogg");
-    let ok = backend
-        .synthesize("hi", None, Some("env-c"), out.to_str(), None)
+    let target = tmp.path().join("target.mp3");
+    let link = tmp.path().join("link.mp3");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let resp = get_raw_reply("200 OK", "Content-Length: 3\r\n", b"mp3").await;
+    let err = save_tts_audio_response(resp, link.to_str(), "Direct")
         .await
-        .expect("env");
-    assert!(ok.contains("[[audio]]"));
-    // A user-configured command keeps the agent's full environment.
-    assert_eq!(
-        tokio::fs::read_to_string(&out).await.expect("out"),
-        "secret-openai-999:secret-gh-999:7:venv-7"
-    );
-    for (prov, path, needle) in [
-        ("err-c", None, "...[truncated]"),
-        ("hang-c", None, "timed out"),
-        ("empty-c", Some(dir.join("e.ogg")), "produced no output"),
-        ("miss-c", Some(dir.join("m.ogg")), "produced no output at"),
-    ] {
-        let p = path.as_deref().and_then(Path::to_str);
-        let err = backend
-            .synthesize("hi", None, Some(prov), p, None)
-            .await
-            .expect_err(prov);
-        assert!(err.to_string().contains(needle), "{prov}: {err}");
-    }
-}
-
-async fn assert_piper_cases(backend: &MultiTtsBackend, cases: &[(&str, Option<&str>, &str)]) {
-    for &(text, model, needle) in cases {
-        let err = backend
-            .piper_tts(text, model, None)
-            .await
-            .expect_err(needle);
-        assert!(err.to_string().contains(needle), "{needle}: {err}");
-    }
-}
-
-#[cfg(unix)]
-async fn verify_piper_hardening(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let script = dir.join("fake-piper.sh");
-    let body = "#!/bin/sh\ncase \"$2\" in\n\
-        env-model) cat >/dev/null; printf '%s:%s:%s:%s' \"$OPENAI_API_KEY\" \"$GH_TOKEN\" \"$PIPER_SPEAKER\" \"$VIRTUAL_ENV\" > \"$4\" ;;\n\
-        err) cat >/dev/null; head -c 128 /dev/zero | tr '\\0' 'z' >&2; exit 2 ;;\n\
-        silent) cat >/dev/null; exit 3 ;;\nnoout) cat >/dev/null ;;\nhang) sleep 10 ;;\nesac\n";
-    tokio::fs::write(&script, body).await.expect("write");
-    tokio::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-        .await
-        .expect("chmod");
-    std::env::set_var("PIPER_BINARY", &script);
-    let backend = MultiTtsBackend::new().with_process_limits(proc_lim(250, 24));
-    let wav = dir.join("p.wav");
-    assert!(backend
-        .piper_tts("hi", None, wav.to_str())
-        .await
-        .expect("ok")
-        .contains("\"piper\""));
-    // Piper keeps the agent's environment minus Hermes-known secrets.
-    assert_eq!(
-        tokio::fs::read_to_string(&wav).await.expect("wav"),
-        "::7:venv-7"
-    );
-    assert_piper_cases(
-        &backend,
-        &[
-            ("hi", Some("err"), "...[truncated]"),
-            ("hi", Some("silent"), "piper exited with status"),
-            ("hi", Some("noout"), "failed reading output"),
-            ("hi", Some("hang"), "piper timed out"),
-        ],
-    )
-    .await;
-    let configured = MultiTtsBackend::with_tts_config(json!({"piper": {"timeout_seconds": 0.2}}));
-    assert_piper_cases(&configured, &[("hi", Some("hang"), "timed out after 0.2s")]).await;
-}
-
-#[cfg(windows)]
-async fn verify_piper_hardening(dir: &Path) {
-    std::env::set_var("PIPER_BINARY", "cmd.exe");
-    let backend = MultiTtsBackend::new().with_process_limits(proc_lim(5_000, 24));
-    let wav = dir.join("p.wav");
-    let ok_cmd = format!(
-        "@echo off\r\nif defined OPENAI_API_KEY (echo LEAK>\"{}\") else (echo CLEAN:%PIPER_SPEAKER%:%VIRTUAL_ENV%>\"{}\")\r\nexit 0",
-        wav.display(),
-        wav.display()
-    );
-    assert!(backend
-        .piper_tts(&ok_cmd, None, wav.to_str())
-        .await
-        .expect("ok")
-        .contains("\"piper\""));
-    assert!(tokio::fs::read_to_string(&wav)
-        .await
-        .expect("wav")
-        .contains("CLEAN:7:venv-7"));
-    let flood = "@echo off\r\necho eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 1>&2\r\nexit 2";
-    assert_piper_cases(
-        &backend,
-        &[
-            (flood, Some("m"), "...[truncated]"),
-            ("@echo off\r\nexit 3", Some("m"), "piper exited with status"),
-            ("@echo off\r\nexit 0", Some("m"), "failed reading output"),
-        ],
-    )
-    .await;
-    let short = MultiTtsBackend::with_tts_config(json!({"piper": {"timeout_seconds": 0.2}}));
-    assert_piper_cases(
-        &short,
-        &[(
-            "@echo off\r\nping -n 20 127.0.0.1 >nul",
-            Some("m"),
-            "timed out after 0.2s",
-        )],
-    )
-    .await;
-    std::env::set_var("PIPER_BINARY", dir.join("missing-piper.exe"));
-    assert_piper_cases(&backend, &[("hi", Some("m"), "Failed to start piper")]).await;
-}
-
-/// Replaces this process's stdin with a pipe, so a child that inherited it
-/// would see a FIFO. Runs alone in its own process.
-#[cfg(unix)]
-#[test]
-fn command_provider_gets_no_stdin_from_the_agent() {
-    if crate::test_env::run_isolated_test(
-        module_path!(),
-        "command_provider_gets_no_stdin_from_the_agent",
-    ) {
-        return;
-    }
-    let mut fds = [0; 2];
-    // SAFETY: plain POSIX calls on descriptors this test owns; the isolated
-    // process runs no other test that uses stdin.
-    unsafe {
-        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-        assert_eq!(libc::close(fds[1]), 0);
-        assert_eq!(libc::dup2(fds[0], 0), 0);
-        assert_eq!(libc::close(fds[0]), 0);
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let out = tmp.path().join("stdin.ogg");
-    let backend = MultiTtsBackend::with_tts_config(json!({ "providers": {
-        "stdin-c": {"command": "[ -p /dev/stdin ] || printf x > {output_path}", "output_format": "ogg"}
-    }}));
-    run_rt(async {
-        backend
-            .synthesize("hi", None, Some("stdin-c"), out.to_str(), None)
-            .await
-            .expect("command saw a stdin pipe");
-    });
-    assert_eq!(std::fs::read_to_string(&out).expect("out"), "x");
+        .expect_err("symlink must fail");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(!target.exists());
 }

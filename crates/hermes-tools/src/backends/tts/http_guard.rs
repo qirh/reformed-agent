@@ -1,5 +1,6 @@
 //! HTTP URL, voice-segment, client, redaction, and bounded-body guards for TTS backends.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -98,7 +99,9 @@ fn scan_token_end(bytes: &[u8], idx: usize) -> usize {
 }
 
 fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
-    let name_len = if starts_with_ci(rest, "authorization") {
+    let name_len = if starts_with_ci(rest, "proxy-authorization") {
+        "proxy-authorization".len()
+    } else if starts_with_ci(rest, "authorization") {
         "authorization".len()
     } else if starts_with_ci(rest, "xi-api-key") {
         "xi-api-key".len()
@@ -106,7 +109,15 @@ fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
         return None;
     };
     let bytes = rest.as_bytes();
-    let sep = skip_ascii_hspace(bytes, name_len);
+    let after_name = if bytes
+        .get(name_len)
+        .is_some_and(|b| matches!(b, b'"' | b'\''))
+    {
+        name_len + 1
+    } else {
+        name_len
+    };
+    let sep = skip_ascii_hspace(bytes, after_name);
     if !bytes.get(sep).is_some_and(|b| matches!(b, b':' | b'=')) {
         return None;
     }
@@ -124,15 +135,19 @@ fn header_secret_span(rest: &str) -> Option<(usize, usize)> {
         token_pos = skip_ascii_hspace(bytes, val_start + 6);
     }
     let val_end = scan_token_end(bytes, token_pos);
-    (val_end > val_start).then_some((val_start, val_end))
+    (val_end > token_pos).then_some((val_start, val_end))
 }
 
 fn bearer_secret_span(rest: &str) -> Option<(usize, usize)> {
-    if !starts_with_ci(rest, "bearer ") {
+    let scheme_len = if starts_with_ci(rest, "bearer ") {
+        7
+    } else if starts_with_ci(rest, "basic ") {
+        6
+    } else {
         return None;
-    }
+    };
     let bytes = rest.as_bytes();
-    let val_start = skip_ascii_hspace(bytes, 7);
+    let val_start = skip_ascii_hspace(bytes, scheme_len);
     let val_end = scan_token_end(bytes, val_start);
     (val_end > val_start).then_some((val_start, val_end))
 }
@@ -211,7 +226,7 @@ pub(super) async fn read_bounded_audio_bytes(
 ) -> Result<Vec<u8>, ToolError> {
     if resp
         .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
+        .is_some_and(|len| !usize::try_from(len).is_ok_and(|n| n <= max_bytes))
     {
         return Err(ToolError::ExecutionFailed(format!(
             "Failed to read audio: response exceeded maximum size of {max_bytes} bytes"
@@ -229,6 +244,41 @@ pub(super) async fn read_bounded_audio_bytes(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn write_tts_audio_file_sync(
+    output_path: Option<PathBuf>,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    let Some(path) = output_path else {
+        let mut temp = tempfile::Builder::new()
+            .prefix("hermes_tts_")
+            .suffix(".mp3")
+            .tempfile()?;
+        temp.write_all(bytes)?;
+        temp.flush()?;
+        let (_, saved) = temp.keep().map_err(|e| e.error)?;
+        return Ok(saved);
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write TTS audio through a symlink",
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(path)
 }
 
 pub(super) async fn save_tts_audio_response_bounded(
@@ -252,13 +302,13 @@ pub(super) async fn save_tts_audio_response_bounded(
         )));
     }
     let bytes = read_bounded_audio_bytes(response, max_audio_bytes).await?;
-    let path = output_path.map(PathBuf::from).unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("hermes_tts_{}.mp3", uuid::Uuid::new_v4()))
-    });
-    tokio::fs::write(&path, &bytes)
+    let len = bytes.len();
+    let explicit = output_path.map(PathBuf::from);
+    let path = tokio::task::spawn_blocking(move || write_tts_audio_file_sync(explicit, &bytes))
         .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Failed to write audio: {e}")))?
         .map_err(|e| ToolError::ExecutionFailed(format!("Failed to write audio: {e}")))?;
-    Ok((path, bytes.len()))
+    Ok((path, len))
 }
 
 #[cfg(test)]

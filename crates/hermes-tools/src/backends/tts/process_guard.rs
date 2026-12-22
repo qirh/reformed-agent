@@ -104,6 +104,45 @@ pub(super) fn finalize_process_wait(
     })
 }
 
+fn kill_child_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+            if raw_pid > 0 {
+                // SAFETY: `raw_pid` is the process group leader created by `process_group(0)`.
+                unsafe {
+                    let _ = libc::kill(-raw_pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut kill_cmd = std::process::Command::new("taskkill");
+            kill_cmd
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .suppress_windows_console();
+            let _ = kill_cmd.status();
+        }
+    }
+    let _ = child.start_kill();
+}
+
+struct ChildTreeGuard {
+    child: tokio::process::Child,
+    armed: bool,
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_child_tree(&mut self.child);
+        }
+    }
+}
+
 /// Runs `cmd` with its inherited environment. The child gets a stdin pipe only
 /// when there is a payload to write; otherwise it gets no stdin, so it never
 /// reads the agent's terminal or protocol stream.
@@ -121,27 +160,34 @@ pub(super) async fn run_bounded_process(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.suppress_windows_console();
-    let mut child = cmd.spawn().map_err(ProcessRunError::Spawn)?;
-    let stdin = child.stdin.take();
-    let stderr = child.stderr.take();
+    let mut guard = ChildTreeGuard {
+        child: cmd.spawn().map_err(ProcessRunError::Spawn)?,
+        armed: true,
+    };
+    let stdin = guard.child.stdin.take();
+    let stderr = guard.child.stderr.take();
 
     let wait_result = timeout(limits.timeout, async {
         tokio::join!(
             write_optional_stdin(stdin, stdin_payload),
             read_bounded_stream(stderr, limits.max_stderr_bytes),
-            child.wait(),
+            guard.child.wait(),
         )
     })
     .await;
 
     match wait_result {
         Ok((stdin_res, stderr_res, wait_res)) => {
+            guard.armed = false;
             finalize_process_wait(stdin_res, stderr_res, wait_res)
         }
         Err(_) => {
-            let _ = child.start_kill();
-            let _ = timeout(KILL_REAP_GRACE, child.wait()).await;
+            kill_child_tree(&mut guard.child);
+            guard.armed = false;
+            let _ = timeout(KILL_REAP_GRACE, guard.child.wait()).await;
             Err(ProcessRunError::TimedOut(limits.timeout))
         }
     }
