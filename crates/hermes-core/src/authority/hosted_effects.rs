@@ -116,7 +116,7 @@ struct LeaseState {
 impl LeaseState {
     fn try_acquire_in_flight(&self) -> Result<(), usize> {
         self.flight_state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
                 if (state & !COUNT_MASK) != 0 || state == COUNT_MASK {
                     None
                 } else {
