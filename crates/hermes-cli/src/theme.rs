@@ -180,7 +180,7 @@ pub struct RatatuiColors {
 }
 
 impl RatatuiColors {
-    /// Preserve the chosen fill if either ink reaches 4.5:1 on it.
+    /// Keep a known fill when either ink reaches 4.5:1 on it.
     pub(crate) fn selection_style(&self) -> Style {
         let ink = match self.status_bar_strong {
             Color::Rgb(r, g, b) => selection_ink(luminance(r, g, b)),
@@ -197,14 +197,8 @@ impl RatatuiColors {
                 let grey = 8 + 10 * (index - 232);
                 selection_ink(luminance(grey, grey, grey))
             }
-            // The first 16 slots are remappable. Bright blue can fail with either ink.
-            Color::LightBlue | Color::Indexed(12) | Color::Reset => None,
-            Color::Black
-            | Color::Red
-            | Color::Blue
-            | Color::Magenta
-            | Color::Indexed(0 | 1 | 4 | 5) => Some(PLATINUM),
-            _ => Some(BLACK),
+            // The terminal controls named colours, the first 16 slots and Reset.
+            _ => None,
         };
         match ink {
             Some(text) => Style::default().fg(text).bg(self.status_bar_strong),

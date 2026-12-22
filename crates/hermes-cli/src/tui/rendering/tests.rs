@@ -112,7 +112,6 @@ fn palette_status_errors_stand_out_on_every_skin() {
 
 #[test]
 fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
-    let mut colors = crate::theme::light_theme().colors.to_ratatui_colors();
     let black = Color::Rgb(0, 0, 0);
     let platinum = Color::Rgb(229, 228, 226);
     for (fill, text) in [
@@ -120,13 +119,6 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
         (black, platinum),
         (Color::Rgb(0, 94, 184), platinum),
         (Color::Rgb(255, 211, 42), black),
-        (Color::Black, platinum),
-        (Color::Blue, platinum),
-        (Color::Red, platinum),
-        (Color::Magenta, platinum),
-        (Color::Yellow, black),
-        (Color::Indexed(0), platinum),
-        (Color::Indexed(7), black),
         (Color::Indexed(16), platinum),
         (Color::Indexed(21), platinum),
         (Color::Indexed(46), black),
@@ -138,49 +130,66 @@ fn palette_selected_commands_contrast_even_when_the_canvas_matches_the_fill() {
         (Color::Indexed(243), black),
         (Color::Indexed(255), black),
     ] {
-        colors.background = fill;
-        colors.status_bar_strong = fill;
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 23)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_completions_popup(
-                    frame,
-                    &["/help".into()],
-                    Some(0),
-                    Rect::new(0, 0, 92, 20),
-                    Rect::new(0, 19, 92, 3),
-                    &colors,
-                );
-            })
-            .unwrap();
-        let command = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .find(|cell| cell.symbol() == "/")
-            .expect("selected command");
-        assert_eq!((command.fg, command.bg), (text, fill));
+        assert_selected_command(fill, text, fill);
     }
+}
+
+fn assert_selected_command(fill: Color, text: Color, background: Color) {
+    let mut colors = crate::theme::light_theme().colors.to_ratatui_colors();
+    colors.background = fill;
+    colors.status_bar_strong = fill;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 23)).unwrap();
+    terminal
+        .draw(|frame| {
+            render_completions_popup(
+                frame,
+                &["/help".into()],
+                Some(0),
+                Rect::new(0, 0, 92, 20),
+                Rect::new(0, 19, 92, 3),
+                &colors,
+            );
+        })
+        .unwrap();
+    let command = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .find(|cell| cell.symbol() == "/")
+        .expect("selected command");
+    assert_eq!((command.fg, command.bg), (text, background), "{fill:?}");
 }
 
 #[test]
 fn palette_selection_uses_a_readable_fill_when_neither_ink_is_legible() {
-    let mut colors = crate::theme::light_theme().colors.to_ratatui_colors();
     for fill in [
         Color::Reset,
+        Color::Black,
+        Color::DarkGray,
+        Color::Red,
+        Color::Blue,
+        Color::Magenta,
+        Color::Yellow,
         Color::LightBlue,
-        Color::Indexed(12),
+        Color::Cyan,
+        Color::Green,
+        Color::Gray,
+        Color::LightCyan,
+        Color::LightGreen,
+        Color::LightMagenta,
+        Color::LightRed,
+        Color::LightYellow,
+        Color::White,
         Color::Indexed(242),
         Color::Rgb(85, 85, 255),
         Color::Rgb(103, 103, 103),
         Color::Rgb(116, 116, 116),
-    ] {
-        colors.status_bar_strong = fill;
-        let style = colors.selection_style();
-        assert_eq!(style.bg, Some(Color::Rgb(102, 2, 60)), "{fill:?}");
-        assert_eq!(style.fg, Some(Color::Rgb(229, 228, 226)), "{fill:?}");
+    ]
+    .into_iter()
+    .chain((0..16).map(Color::Indexed))
+    {
+        assert_selected_command(fill, Color::Rgb(229, 228, 226), Color::Rgb(102, 2, 60));
     }
 }
 
