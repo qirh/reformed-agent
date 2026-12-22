@@ -928,14 +928,17 @@ note the fixtures"));
     #[cfg(unix)]
     #[test]
     fn prompt_editor_walks_path_by_preference_and_preserves_arguments() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
         if !crate::isolated_test_profile::enter(
             "commands::tests::prompt_editor_walks_path_by_preference_and_preserves_arguments",
         ) {
             return;
         }
         let tmp = tempdir().expect("editor sandbox");
-        let first = tmp.path().join("first");
-        let second = tmp.path().join("other tools");
+        let tools = tmp.path().join("tools");
+        let first = tools.join("first");
+        let second = tools.join("other tools");
         let path = std::env::join_paths([&first, &second]).expect("PATH");
         let _path = EnvVarGuard::set("PATH", path);
         let _visual = EnvVarGuard::set("VISUAL", "  ");
@@ -967,6 +970,39 @@ note the fixtures"));
             assert_eq!(draft(), name);
         }
         let named = second.join("editor");
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(tmp.path(), 0o700);
+        mode(&tools, 0o1777);
+        assert_eq!(draft(), "editor");
+        mode(&second, 0o1777);
+        assert_eq!(draft(), "nano");
+        mode(&second, 0o777);
+        assert_eq!(draft(), "nano");
+        mode(&second, 0o755);
+        mode(&named, 0o775);
+        assert_eq!(draft(), "nano");
+        mode(&named, 0o755);
+        let actual = tmp.path().join("private/editor");
+        write_test_executable(&actual);
+        std::fs::remove_file(&named).unwrap();
+        symlink(&actual, &named).unwrap();
+        mode(actual.parent().unwrap(), 0o1777);
+        assert_eq!(draft(), "nano");
+        mode(actual.parent().unwrap(), 0o777);
+        assert_eq!(draft(), "nano");
+        mode(actual.parent().unwrap(), 0o755);
+        std::fs::write(&actual, "#!/bin/sh\nprintf trusted > \"$1\"\n").unwrap();
+        assert_eq!(draft(), "trusted");
+        {
+            let _relative = EnvVarGuard::set("PATH", "bin:.");
+            let command = prompt_editor_command().unwrap();
+            assert_eq!(command.get_program(), "vi");
+            assert!(command.get_envs().any(|(key, value)| {
+                key == "PATH" && value == Some(std::ffi::OsStr::new("/usr/bin:/bin"))
+            }));
+        }
         std::fs::write(&named, "#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\n").unwrap();
         let _editor = EnvVarGuard::set("EDITOR", "editor --wait");
         assert_eq!(draft(), "--wait");

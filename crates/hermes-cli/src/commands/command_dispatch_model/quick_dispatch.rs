@@ -436,24 +436,57 @@ fn prompt_editor_command() -> Result<Command, AgentError> {
     }
 
     #[cfg(unix)]
-    if let Some(path) = std::env::var_os("PATH") {
-        use rustix::fs::{access, Access};
-
-        // Rank editors before directories. Keep a discovered path as one argument.
-        for name in ["editor", "nano", "pico", "vi", "emacs"] {
-            for dir in std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()) {
-                let candidate = dir.join(name);
-                if candidate.is_file() && access(&candidate, Access::EXEC_OK).is_ok() {
-                    return Ok(Command::new(candidate));
+    {
+        if let Some(path) = std::env::var_os("PATH") {
+            for name in ["editor", "nano", "pico", "vi", "emacs"] {
+                for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+                    if let Some(command) = implicit_prompt_editor(&dir, name) {
+                        return Ok(command);
+                    }
                 }
             }
         }
+        let mut fallback = Command::new("vi");
+        fallback.env("PATH", "/usr/bin:/bin");
+        Ok(fallback)
     }
+    #[cfg(not(unix))]
     Ok(Command::new(if cfg!(windows) {
         "notepad.exe"
     } else {
         "vi"
     }))
+}
+
+#[cfg(unix)]
+fn implicit_prompt_editor(dir: &std::path::Path, name: &str) -> Option<Command> {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+
+    use rustix::fs::{access, Access};
+
+    let candidate = dir.join(name);
+    let binary = candidate.canonicalize().ok()?;
+    if !binary.is_file() || access(&binary, Access::EXEC_OK).is_err() {
+        return None;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    // Check both sides of a symlink. A sticky ancestor such as /tmp is fine
+    // above a private directory, never as the directory supplying the editor.
+    for path in dir.ancestors().chain(binary.ancestors()) {
+        let meta = path.metadata().ok()?;
+        let writable = meta.mode() & 0o022 != 0;
+        let sticky_parent = meta.is_dir()
+            && meta.mode() & 0o1000 != 0
+            && path != dir
+            && Some(path) != binary.parent();
+        if (meta.uid() != uid && meta.uid() != 0) || (writable && !sticky_parent) {
+            return None;
+        }
+    }
+    let mut command = Command::new(binary);
+    command.arg0(candidate);
+    Some(command)
 }
 
 fn strip_prompt_editor_header(raw: &str) -> String {
@@ -466,55 +499,36 @@ fn strip_prompt_editor_header(raw: &str) -> String {
 }
 
 fn compose_prompt_in_editor(initial_text: &str) -> Result<Option<String>, AgentError> {
-    let mut editor = prompt_editor_command()?;
+    use std::io::Write as _;
 
-    let path = std::env::temp_dir().join(format!(
-        "hermes_prompt_{}_{}.md",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut seed = PROMPT_EDITOR_HEADER.to_string();
-    if !initial_text.is_empty() {
-        seed.push_str(initial_text);
-    }
-    std::fs::write(&path, seed).map_err(|err| {
-        AgentError::Io(format!(
-            "Failed to create prompt draft {}: {}",
-            path.display(),
-            err
-        ))
-    })?;
+    let mut editor = prompt_editor_command()?;
+    let path = tempfile::Builder::new()
+        .prefix("hermes_prompt_")
+        .suffix(".md")
+        .tempfile()
+        .and_then(|mut file| {
+            write!(file, "{PROMPT_EDITOR_HEADER}{initial_text}")?;
+            Ok(file.into_temp_path())
+        })
+        .map_err(|err| AgentError::Io(format!("Failed to create prompt draft: {err}")))?;
 
     let result = editor.arg(&path).suppress_windows_console().status();
     let program = editor.get_program().to_string_lossy();
-    let status = match result {
-        Ok(status) => status,
-        Err(err) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(AgentError::Io(format!(
-                "Could not launch editor `{program}`: {err}"
-            )));
-        }
-    };
+    let status = result
+        .map_err(|err| AgentError::Io(format!("Could not launch editor `{program}`: {err}")))?;
     if !status.success() {
-        let _ = std::fs::remove_file(&path);
         return Err(AgentError::ToolExecution(format!(
             "Editor `{program}` exited with status {status}"
         )));
     }
 
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(err) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(AgentError::Io(format!(
-                "Failed to read prompt draft {}: {}",
-                path.display(),
-                err
-            )));
-        }
-    };
-    let _ = std::fs::remove_file(&path);
+    let raw = std::fs::read_to_string(&path).map_err(|err| {
+        AgentError::Io(format!(
+            "Failed to read prompt draft {}: {}",
+            path.display(),
+            err
+        ))
+    })?;
     let prompt = strip_prompt_editor_header(&raw);
     Ok((!prompt.is_empty()).then_some(prompt))
 }
