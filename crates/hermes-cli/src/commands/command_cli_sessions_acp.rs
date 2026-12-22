@@ -673,7 +673,7 @@ fn render_sessions_html(sessions: &[SessionExportSnapshot]) -> String {
 @media (prefers-color-scheme: dark) {{ :root {{ --bg:#000000; --fg:#e5e4e2; --muted:#a8a8b4; --accent:#e5e4e2; }} }}
 body {{ margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 ui-serif, Georgia, serif; }}
 ::selection {{ color:var(--bg); background:var(--fg); }}
-:focus-visible {{ outline:2px solid var(--border); outline-offset:2px; }}
+:focus-visible {{ outline:2px solid currentColor; outline-offset:2px; }}
 .layout {{ display:flex; min-height:100vh; }}
 .sidebar {{ width:18rem; padding:1.25rem; border-right:1px solid var(--border); background:var(--bg); position:sticky; top:0; height:100vh; overflow:auto; }}
 .sidebar ul {{ list-style:none; margin:0; padding:0; }}
