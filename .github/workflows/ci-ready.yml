@@ -1,4 +1,4 @@
-name: CI timing study
+name: CI archive timing study
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ jobs:
   coverage:
     if: github.ref == 'refs/heads/ryan/ci-timing-probes'
     runs-on: ubuntu-latest
-    timeout-minutes: 105
+    timeout-minutes: 55
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -57,216 +57,369 @@ jobs:
           retry_apt install -y -qq --no-install-recommends xvfb libegl1 libgl1-mesa-dri libxkbcommon-x11-0 mesa-vulkan-drivers mold clang
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Set up LLVM timers
+      - name: Build once and archive the full workspace
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = 992ea082294cbccc0d187e067ad221d5cc139e4b
           rustc -vV
           cargo llvm-cov --version
           cargo nextest --version
           nproc
-          df -h .
-          test "$(git rev-parse HEAD)" = 992ea082294cbccc0d187e067ad221d5cc139e4b
-          real="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
-          "$real/llvm-profdata" merge --help | grep -E 'num-threads|failure-mode'
-          "$real/llvm-cov" export --help | grep 'num-threads'
-          dir="$RUNNER_TEMP/report-timing"
-          mkdir "$dir"
-          cat > "$dir/llvm-profdata" <<'TIMER'
-          #!/usr/bin/env bash
-          set -eu
-          tool=${0##*/}
-          case "$tool:$1" in
-            llvm-profdata:merge|llvm-cov:export) ;;
-            *) exec "$REAL_LLVM/$tool" "$@" ;;
-          esac
-          printf '%s\0' "$@" > "$RUN_BASE.$tool.argv"
-          t0=$(date +%s%N)
-          rc=0
-          "$REAL_LLVM/$tool" "$@" || rc=$?
-          t1=$(date +%s%N)
-          printf '%s\t%d\t%d\n' "$tool" "$((t1-t0))" "$rc" >> "$RUN_BASE.times"
-          exit "$rc"
-          TIMER
-          chmod 700 "$dir/llvm-profdata"
-          install -m 700 "$dir/llvm-profdata" "$dir/llvm-cov"
-          {
-            echo "REAL_LLVM=$real"
-            echo "LLVM_PROFDATA=$dir/llvm-profdata"
-            echo "LLVM_COV=$dir/llvm-cov"
-            echo "RUN_BASE=$dir/original"
-          } >> "$GITHUB_ENV"
-      - name: Run the tests with line coverage
-        shell: bash
-        env:
-          REFORMED_TEST_REQUIRE_DISPLAY: '1'
-          REFORMED_TEST_REQUIRE_ENGINE: '1'
-        run: |
-          xvfb-run -a cargo llvm-cov nextest --locked --workspace --no-fail-fast --lcov --output-path coverage-rust.lcov \
-            2>&1 | tee "$RUNNER_TEMP/reformed-coverage.log"
-      - name: Verify every profile and replay the same report
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/report-timing"
+          cargo llvm-cov nextest-archive --locked --workspace --archive-file tests.tar.zst --zstd-level 1
+          stat -c 'ARCHIVE_BYTES %s' tests.tar.zst
+          sha256sum tests.tar.zst > tests.sha256
           target="$PWD/target/llvm-cov-target"
-          test -d "$target"
-          inventory() {
-            find "$target" -maxdepth 1 -name '*.profraw' -type f -printf '%p\t%s\t%T@\t%i\n' | LC_ALL=C sort > "$dir/current"
-          }
-          inventory
-          cp "$dir/current" "$dir/original.files"
-          awk -F '\t' '{s+=$2;if(!$2)empty++}END{print "INPUT",NR,"profiles",s,"bytes",empty+0,"empty"; if(NR<100)exit 1}' "$dir/current"
-          cut -f1 "$dir/current" > "$dir/all"
-          sha256sum "$dir/all" "$dir/original.files"
-          digest_inputs() {
-            xargs -d '\n' sha256sum < "$dir/all" | sha256sum | cut -d' ' -f1
-          }
-          input_hash=$(digest_inputs)
-          echo "RAW $input_hash"
-          test -s coverage-rust.lcov
-          test "$(tail -n 1 coverage-rust.lcov)" = end_of_record
-          grep -c '^SF:' coverage-rust.lcov
-          sha256sum coverage-rust.lcov
-          df -h .
-          verify() {
-            local tag="$1" file="$2" log="$3"
-            local lists=("$target"/*-profraw-list)
-            test "${#lists[@]}" -eq 1
-            LC_ALL=C sort < "${lists[0]}" > "$dir/merged"
-            cmp "$dir/all" "$dir/merged"
-            inventory
-            cmp "$dir/original.files" "$dir/current"
-            if grep -Ei 'invalid instrumentation|malformed instrumentation|LLVM Profile Error|corrupt.*prof(raw|ile)|dropping .*prof(raw|ile)|warning:.*profraw|error:.*profraw' "$log" | cut -c1-190; then return 5; fi
-            test -s "$file"
-            test "$(wc -l < "$dir/$tag.times")" -eq 2
-            awk -v tag="$tag" '{printf "PHASE %s %s %.6f %s\n",tag,$1,$2/1e9,$3; if($3!=0)exit 1; found[$1]++}END{if(found["llvm-profdata"]!=1||found["llvm-cov"]!=1)exit 1}' "$dir/$tag.times"
-            cmp coverage-rust.lcov "$file"
-            echo "EXACT $tag $(wc -l < "$dir/merged") $(sha256sum "$file" | cut -d' ' -f1)"
-          }
-          verify original coverage-rust.lcov "$RUNNER_TEMP/reformed-coverage.log"
-          trial() {
-            local tag="$1" merge="$2" export_threads="$3"
-            local out="$dir/trial.lcov" log="$dir/$tag.log"
-            export RUN_BASE="$dir/$tag"
-            unset LLVM_PROFDATA_FLAGS LLVM_COV_FLAGS
-            if [[ "$merge" != auto ]]; then export LLVM_PROFDATA_FLAGS="--num-threads=$merge"; fi
-            if [[ "$export_threads" != auto ]]; then export LLVM_COV_FLAGS="--num-threads=$export_threads"; fi
-            local start finish
+          llvm="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+          collect_profiles() {
+            local name="$1" list="$RUNNER_TEMP/profiles.list"
+            find "$target" -maxdepth 1 -name '*.profraw' -type f -print | LC_ALL=C sort > "$list"
+            local count
+            count=$(wc -l <"$list")
+            echo "RAW_INPUTS $name $count"
+            if [[ "$name" == build && "$count" == 0 ]]; then return; fi
+            test "$count" -gt 0
+            local start
             start=$(date +%s%N)
-            cargo llvm-cov report --failure-mode=any --lcov --output-path "$out" 2>&1 | tee "$log"
-            finish=$(date +%s%N)
-            echo "TOTAL $tag $merge $export_threads $((finish-start))"
-            verify "$tag" "$out" "$log"
+            "$llvm/llvm-profdata" merge -sparse --failure-mode=any -f "$list" -o "$name.profdata" 2>&1 | tee "$RUNNER_TEMP/merge.log"
+            echo "MERGE_NS $name $(($(date +%s%N)-start))"
+            if grep -Ei 'warning:|error:|invalid instrumentation|dropping .*prof' "$RUNNER_TEMP/merge.log"; then return 1; fi
+            find "$target" -maxdepth 1 -name '*.profraw' -type f -print | LC_ALL=C sort | cmp "$list" -
+            sha256sum "$name.profdata" > "$name.sha256"
           }
-          trial auto-a auto auto
-          for t in 1 2 4 8; do trial "a-$t" "$t" "$t"; done
-          for t in 8 4 2 1; do trial "b-$t" "$t" "$t"; done
-          trial auto-b auto auto
-          test "$(digest_inputs)" = "$input_hash"
-          echo "UNCHANGED $input_hash"
+          collect_profiles build
+      - name: Upload test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-binaries
+          path: |
+            tests.tar.zst
+            tests.sha256
+            build.profdata
+            build.sha256
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
-  macos-build:
+  test-shard:
     if: github.ref == 'refs/heads/ryan/ci-timing-probes'
-    runs-on: macos-latest
+    needs: coverage
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
+      HERMES_NO_BROWSER: "1"
+      LLVM_PROFILE_FILE_NAME: reformed-agent-%p-%b.profraw
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: 992ea082294cbccc0d187e067ad221d5cc139e4b
+      - name: Fetch upstream parity reference
+        run: |
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git || true
+          git fetch --no-tags --depth=1 upstream \
+            "+$(tr -d '[:space:]' < docs/parity/upstream-reference.txt):refs/remotes/upstream/parity-reference"
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install
-          rustup target add aarch64-apple-darwin
-      - name: Restore the current dependency cache
+          rustup component add llvm-tools
+      - name: Install cargo-llvm-cov and cargo-nextest
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.150
+          fallback: none
+      - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Time the release build
+      - name: Install a virtual display and mold linker
+        run: |
+          retry_apt() {
+            local attempt
+            for attempt in 1 2 3; do
+              if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 "$@"; then
+                return 0
+              fi
+              echo "::warning::apt-get $1 failed (attempt $attempt/3)" >&2
+              if (( attempt < 3 )); then sleep "$((attempt * 5))"; fi
+            done
+            return 1
+          }
+          retry_apt update -qq
+          retry_apt install -y -qq --no-install-recommends xvfb libegl1 libgl1-mesa-dri libxkbcommon-x11-0 mesa-vulkan-drivers mold clang
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - name: Fetch the exact archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-binaries
+      - name: Run complementary tests and merge every raw profile
+        shell: bash
+        env:
+          REFORMED_TEST_REQUIRE_DISPLAY: '1'
+          REFORMED_TEST_REQUIRE_ENGINE: '1'
+          SHARD: ${{ matrix.shard }}
+          FIRST: >-
+            binary_id(=hermes-agent::alignment_contracts) |
+            binary_id(=hermes-agent::bedrock_discovery_offline) |
+            binary_id(=hermes-agent::c2c1_resource_meter) |
+            binary_id(=hermes-agent::c2c2_explicit_state) |
+            binary_id(=hermes-agent::e2e_agent_loop) |
+            binary_id(=hermes-agent::prop_budget) |
+            binary_id(=hermes-agent::skill_catalog_contracts) |
+            binary_id(=hermes-auth::oauth_token_exchange) |
+            binary_id(=hermes-auth::timestamp_form) |
+            binary_id(=hermes-cli) |
+            binary_id(=hermes-cli-ui) |
+            binary_id(=hermes-cli::bin/reformed) |
+            binary_id(=hermes-cli::cli_audit_verify_ledger) |
+            binary_id(=hermes-cli::cli_auth_oneshot) |
+            binary_id(=hermes-cli::cli_auth_verify) |
+            binary_id(=hermes-cli::cli_bench) |
+            binary_id(=hermes-cli::cli_credential_store) |
+            binary_id(=hermes-cli::cli_local_diff) |
+            binary_id(=hermes-cli::cli_offline_dispatch) |
+            binary_id(=hermes-cli::cli_pair_cache_sec_w10) |
+            binary_id(=hermes-cli::cli_provider_sign_in) |
+            binary_id(=hermes-cli::cli_setup) |
+            binary_id(=hermes-cli::cli_skills_snapshot_import_sec) |
+            binary_id(=hermes-cli::desktop_gateway_private) |
+            binary_id(=hermes-cli::e2e_cli) |
+            binary_id(=hermes-cli::e2e_gateway_process) |
+            binary_id(=hermes-cli::e2e_gateway_turn) |
+            binary_id(=hermes-cli::e2e_mcp_serve) |
+            binary_id(=hermes-cli::e2e_sota_workflow_replay) |
+            binary_id(=hermes-cli::first_run_server) |
+            binary_id(=hermes-cli::gateway_lifecycle) |
+            binary_id(=hermes-config::c2c1_harness_profile) |
+            binary_id(=hermes-config::config_file_contract) |
+            binary_id(=hermes-config::env_file) |
+            binary_id(=hermes-config::gateway_config_contract) |
+            binary_id(=hermes-core::build_git) |
+            binary_id(=hermes-core::c2c_3_decision_ledger) |
+            binary_id(=hermes-core::prop_invalid_json_tool_call) |
+            binary_id(=hermes-core::prop_reasoning_content) |
+            binary_id(=hermes-core::prop_tool_call_parser) |
+            binary_id(=hermes-cron::cron_job_and_blueprint_contract) |
+            binary_id(=hermes-desktop-gateway) |
+            binary_id(=hermes-desktop-gateway::handshake) |
+            binary_id(=hermes-desktop-gateway::images_no_home) |
+            binary_id(=hermes-desktop-gateway::model_alias_routes) |
+            binary_id(=hermes-desktop-gateway::model_config_entries) |
+            binary_id(=hermes-desktop-gateway::model_managed) |
+            binary_id(=hermes-desktop-gateway::model_managed_keys) |
+            binary_id(=hermes-desktop-gateway::oneshot) |
+            binary_id(=hermes-desktop-gateway::private) |
+            binary_id(=hermes-desktop-gateway::profile_children) |
+            binary_id(=hermes-desktop-gateway::setup_status) |
+            binary_id(=hermes-desktop-gateway::slash) |
+            binary_id(=hermes-desktop-gateway::voice_updates) |
+            binary_id(=hermes-desktop-gateway::webapp_control_client) |
+            binary_id(=hermes-desktop-gateway::webapp_port_taken) |
+            binary_id(=hermes-desktop-gateway::webapp_routes_startup) |
+            binary_id(=hermes-entrypoint::bin/hermes-entrypoint) |
+            binary_id(=hermes-environments::foreground_stdin) |
+            binary_id(=hermes-environments::singularity_backend) |
+            binary_id(=hermes-environments::tool_guard) |
+            binary_id(=hermes-eval::bin/hermes-bench) |
+            binary_id(=hermes-eval::example/session_memory) |
+            binary_id(=hermes-eval::linked_home) |
+            binary_id(=hermes-eval::timestamp_form) |
+            binary_id(=hermes-gateway::contract_primary_platforms) |
+            binary_id(=hermes-gateway::media_default_checks) |
+            binary_id(=hermes-gateway::platform_media_default_checks) |
+            binary_id(=hermes-gateway::platform_media_download_checks) |
+            binary_id(=hermes-http) |
+            binary_id(=hermes-http::earlier_home) |
+            binary_id(=hermes-http::http_smoke) |
+            binary_id(=hermes-http::linked_home) |
+            binary_id(=hermes-intelligence) |
+            binary_id(=hermes-intelligence::timestamp_form) |
+            binary_id(=hermes-mcp) |
+            binary_id(=hermes-parity-tests::record_fixtures) |
+            binary_id(=hermes-parity-tools::bin/hermes-parity-tools) |
+            binary_id(=hermes-parity-tools::crate_layers) |
+            binary_id(=hermes-parity-tools::differential_parity_actions) |
+            binary_id(=hermes-parity-tools::elite_gate_parity) |
+            binary_id(=hermes-parity-tools::proof_gates) |
+            binary_id(=hermes-parity-tools::py_int_parity) |
+            binary_id(=hermes-parity-tools::release_secret_scan) |
+            binary_id(=hermes-parity-tools::rust_only_gate) |
+            binary_id(=hermes-parity-tools::upstream_sync_parity) |
+            binary_id(=hermes-parity-tools::wave3a_tools) |
+            binary_id(=hermes-parity-tools::website_generators) |
+            binary_id(=hermes-provider-runtime) |
+            binary_id(=hermes-provider-runtime::safety_hardening) |
+            binary_id(=hermes-skills::load_guard_mode) |
+            binary_id(=hermes-skills::proposals_review) |
+            binary_id(=hermes-source-parity-tests::installer_contract) |
+            binary_id(=hermes-source-parity-tests::mcp_registry_contract) |
+            binary_id(=hermes-source-parity-tests::poison_safe_locks_guard) |
+            binary_id(=hermes-source-parity-tests::python_test_suite_coverage_contract) |
+            binary_id(=hermes-source-parity-tests::readme_install_contract) |
+            binary_id(=hermes-source-parity-tests::repo_ci_contract) |
+            binary_id(=hermes-source-parity-tests::runtime_source_guards) |
+            binary_id(=hermes-source-parity-tests::ui_tui_source_coverage_contract) |
+            binary_id(=hermes-tools::b4_2_authority_adversarial_corpus) |
+            binary_id(=hermes-tools::circuit_breaker_hardening) |
+            binary_id(=hermes-tools::contract_process_registry_and_clarify) |
+            binary_id(=hermes-tools::file_staleness) |
+            binary_id(=hermes-tools::file_staleness_off) |
+            binary_id(=hermes-tools::memory_hardening_regression) |
+            binary_id(=hermes-tools::memory_provenance_scope) |
+            binary_id(=hermes-tools::project_workspace_contract) |
+            binary_id(=hermes-tools::prop_toolset_resolve) |
+            binary_id(=hermes-tools::timestamp_form) |
+            binary_id(=hermes-tools::todo_persistence) |
+            binary_id(=hermes-tools::tool_guard_patch) |
+            binary_id(=hermes-tools::v1_1b_authority_and_windows_floor) |
+            binary_id(=hermes-tools::v1_1b_authority_coverage) |
+            binary_id(=hermes-upstream-sync::bin/hermes-upstream-sync) |
+            binary_id(=reformed-desktop::bridge) |
+            binary_id(=reformed-desktop::chat) |
+            binary_id(=reformed-desktop::chat_patch_coverage) |
+            binary_id(=reformed-desktop::chat_review_fixes) |
+            binary_id(=reformed-desktop::chat_state_recovery) |
+            binary_id(=reformed-desktop::chat_ui) |
+            binary_id(=reformed-desktop::client) |
+            binary_id(=reformed-desktop::desktop_d3c) |
+            binary_id(=reformed-desktop::detachable_gateway) |
+            binary_id(=reformed-desktop::engine_job) |
+            binary_id(=reformed-desktop::engine_run) |
+            binary_id(=reformed-desktop::gateway) |
+            binary_id(=reformed-desktop::limits) |
+            binary_id(=reformed-desktop::palette) |
+            binary_id(=reformed-desktop::terminal_pane) |
+            binary_id(=reformed-desktop::ui)
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 992ea082294cbccc0d187e067ad221d5cc139e4b
+          sha256sum -c tests.sha256
+          nproc
+          mkdir -p target/llvm-cov-target
+          filter="$FIRST"
+          if [[ "$SHARD" == 1 ]]; then filter="!($FIRST)"; fi
+          log="$RUNNER_TEMP/nextest.log"
+          rc=0
+          xvfb-run -a cargo llvm-cov nextest --archive-file tests.tar.zst --no-report --no-fail-fast -E "$filter" >"$log" 2>&1 || rc=$?
+          sed -E 's/\x1B\[[0-9;]*[mK]//g' "$log" | grep -E 'Starting [0-9]+ test|Summary .*tests run:|^ *(FAIL|TIMEOUT|LEAK) +\[|^ *(error|warning):' | head -55 || true
+          if [[ $rc -ne 0 ]]; then exit "$rc"; fi
+          sed -E 's/\x1B\[[0-9;]*[mK]//g' "$log" | sed -nE 's/^ *(PASS|LEAK) +\[ *[0-9.]+s\] +\( *[0-9]+\/[0-9]+\) (.*)$/\2/p' | LC_ALL=C sort > "ran-$SHARD.txt"
+          wc -l "ran-$SHARD.txt"
+          target="$PWD/target/llvm-cov-target"
+          llvm="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+          collect_profiles() {
+            local name="$1" list="$RUNNER_TEMP/profiles.list"
+            find "$target" -maxdepth 1 -name '*.profraw' -type f -print | LC_ALL=C sort > "$list"
+            local count
+            count=$(wc -l <"$list")
+            echo "RAW_INPUTS $name $count"
+            if [[ "$name" == build && "$count" == 0 ]]; then return; fi
+            test "$count" -gt 0
+            local start
+            start=$(date +%s%N)
+            "$llvm/llvm-profdata" merge -sparse --failure-mode=any -f "$list" -o "$name.profdata" 2>&1 | tee "$RUNNER_TEMP/merge.log"
+            echo "MERGE_NS $name $(($(date +%s%N)-start))"
+            if grep -Ei 'warning:|error:|invalid instrumentation|dropping .*prof' "$RUNNER_TEMP/merge.log"; then return 1; fi
+            find "$target" -maxdepth 1 -name '*.profraw' -type f -print | LC_ALL=C sort | cmp "$list" -
+            sha256sum "$name.profdata" > "$name.sha256"
+          }
+          collect_profiles "part-$SHARD"
+      - name: Upload the profile and test identities
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-${{ matrix.shard }}
+          path: |
+            part-${{ matrix.shard }}.profdata
+            part-${{ matrix.shard }}.sha256
+            ran-${{ matrix.shard }}.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  final-report:
+    if: github.ref == 'refs/heads/ryan/ci-timing-probes'
+    needs: test-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      HERMES_NO_BROWSER: "1"
+      LLVM_PROFILE_FILE_NAME: reformed-agent-%p-%b.profraw
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 992ea082294cbccc0d187e067ad221d5cc139e4b
+      - name: Fetch upstream parity reference
+        run: |
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git || true
+          git fetch --no-tags --depth=1 upstream \
+            "+$(tr -d '[:space:]' < docs/parity/upstream-reference.txt):refs/remotes/upstream/parity-reference"
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools
+      - name: Install cargo-llvm-cov and cargo-nextest
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.150
+          fallback: none
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fetch binaries and merged profiles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - name: Merge the shards, export LCOV and verify every test
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 992ea082294cbccc0d187e067ad221d5cc139e4b
-          rustc -vV
-          xcodebuild -version
-          xcrun --show-sdk-version
-          shasum -a 256 Cargo.lock
-          REAL_CC="$(command -v cc)"
-          export REAL_CC
-          export CAPTURE="$RUNNER_TEMP/driver"
-          mkdir "$CAPTURE"
-          cat > "$CAPTURE/cc" <<'PY'
-          #!/usr/bin/env python3
-          import os, pathlib, subprocess, sys, time
-
-          args = sys.argv[1:]
-          out = pathlib.Path(args[args.index("-o") + 1]).name if "-o" in args else ""
-          t0 = time.monotonic_ns()
-          rc = subprocess.call([os.environ["REAL_CC"], *args])
-          t1 = time.monotonic_ns()
-          if out.startswith(("hermes", "reformed")):
-              with (pathlib.Path(os.environ["CAPTURE"]) / "timings").open("a") as f:
-                  print("DRIVER", out, t0, t1, (t1-t0)/1e9, rc, file=f)
-          sys.exit(rc if rc >= 0 else 128 - rc)
-          PY
-          chmod 700 "$CAPTURE/cc"
-          export PATH="$CAPTURE:$PATH"
-          python3 -u - <<'PY' 2>&1 | tee "$CAPTURE/build.log"
-          import os, pathlib, re, subprocess, sys, time
-
-          root = pathlib.Path(os.environ["CAPTURE"])
-          start = time.monotonic_ns()
-          print("BUILD_BEGIN", start)
-          build = subprocess.Popen(["cargo", "build", "--locked", "--release", "--target", "aarch64-apple-darwin", "-p", "hermes-cli", "--timings"])
-          while build.poll() is None:
-              query = subprocess.run(["pgrep", "-f", r"rustc .*--crate-name (hermes_cli|reformed) "], capture_output=True, text=True)
-              for pid in query.stdout.split():
-                  if not pid.isdigit():
-                      continue
-                  info = subprocess.run(["ps", "-p", pid, "-o", "args="], capture_output=True, text=True)
-                  unit = re.search(r"--crate-name (hermes_cli|reformed) ", info.stdout)
-                  if not unit or "rustc " not in info.stdout:
-                      continue
-                  t = time.monotonic_ns()
-                  sample = root / f"trace-{pid}.txt"
-                  try:
-                      result = subprocess.run(["/usr/bin/sample", pid, "1", "10", "-file", str(sample)], capture_output=True, timeout=10)
-                  except (OSError, subprocess.TimeoutExpired):
-                      print("SAMPLE_UNAVAILABLE", unit[1], t)
-                      continue
-                  if result.returncode or not sample.is_file():
-                      print("SAMPLE_FAILED", unit[1], t, result.returncode)
-                      continue
-                  trace = sample.read_text(errors="replace").partition("Binary Images:")[0]
-                  groups = {"lto": r"(?i)perform.?lto|run.?lto|lto::|linktime|fat_lto|thin_lto",
-                            "llvm": r"llvm::|rustc_codegen_llvm|LLVMRust",
-                            "codegen": r"codegen|rustc_codegen_ssa", "link": r"link_binary|link_natively|run_linker"}
-                  print("SAMPLE", unit[1], t, *(key for key, pattern in groups.items() if re.search(pattern, trace)))
-              try:
-                  build.wait(timeout=9)
-              except subprocess.TimeoutExpired:
-                  pass
-          stop = time.monotonic_ns()
-          print("BUILD_END", stop, (stop-start)/1e9, build.returncode)
-          sys.exit(build.returncode)
-          PY
-          binary=target/aarch64-apple-darwin/release/reformed
-          file "$binary"
-          lipo -verify_arch arm64 "$binary"
-          shasum -a 256 "$binary"
-          "$binary" --version
-          if [[ -f "$CAPTURE/timings" ]]; then cat "$CAPTURE/timings"; fi
-          grep -c 'Compiling ' "$CAPTURE/build.log"
-          test -s target/cargo-timings/cargo-timing.html
-      - name: Save the unit timing report
+          sha256sum -c tests.sha256
+          sha256sum -c part-0.sha256
+          sha256sum -c part-1.sha256
+          inputs=(part-0.profdata part-1.profdata)
+          if [[ -f build.sha256 ]]; then
+            sha256sum -c build.sha256
+            inputs+=(build.profdata)
+          fi
+          cat ran-0.txt ran-1.txt | LC_ALL=C sort > ran.txt
+          echo "NAMES $(wc -l < ran.txt) $(sha256sum ran.txt | cut -d' ' -f1)"
+          target="$PWD/target/llvm-cov-target"
+          mkdir -p "$target"
+          tar -I zstd -xf tests.tar.zst -C "$target"
+          llvm="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+          start=$(date +%s%N)
+          "$llvm/llvm-profdata" merge -sparse --failure-mode=any "${inputs[@]}" -o "$target/reformed-agent.profdata" 2>&1 | tee "$RUNNER_TEMP/merge.log"
+          echo "FINAL_MERGE_NS $(($(date +%s%N)-start))"
+          if grep -Ei 'warning:|error:|invalid instrumentation|dropping .*prof' "$RUNNER_TEMP/merge.log"; then exit 1; fi
+          start=$(date +%s%N)
+          cargo llvm-cov report --nextest-archive-file tests.tar.zst --lcov --output-path coverage-rust.lcov 2>&1 | tee "$RUNNER_TEMP/final.log"
+          echo "EXPORT_NS $(($(date +%s%N)-start))"
+          if grep -Ei 'invalid instrumentation|malformed instrumentation|dropping .*prof|error:|warning:.*profraw' "$RUNNER_TEMP/final.log"; then exit 1; fi
+          sha256sum coverage-rust.lcov
+          test "$(tail -n 1 coverage-rust.lcov)" = end_of_record
+          grep -c '^SF:' coverage-rust.lcov
+          test "$(wc -l <ran.txt)" = 14731
+          echo 'b61074de6cc646c65e8adbd22ee580fb4ba4a44cc61d352661d1a845de6fa90a  ran.txt' | sha256sum -c -
+      - name: Save test identities and coverage
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: arm64-unit-timings
-          path: target/cargo-timings/cargo-timing.html
+          name: merged-study
+          path: |
+            coverage-rust.lcov
+            ran.txt
           retention-days: 1
           if-no-files-found: error
