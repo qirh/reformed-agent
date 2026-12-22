@@ -26,6 +26,16 @@ pub(crate) fn terminal_elicitation_callback(
         .then(|| prompt_callback(LineReader::stdin(), terminal_output))
 }
 
+#[test]
+fn only_an_interactive_terminal_gets_a_callback() {
+    assert!(terminal_elicitation_callback(false, true, true, true).is_none());
+    assert!(terminal_elicitation_callback(true, false, true, true).is_none());
+    assert!(terminal_elicitation_callback(true, true, false, true).is_none());
+    assert!(terminal_elicitation_callback(true, true, true, false).is_none());
+    assert!(terminal_elicitation_callback(true, true, true, true).is_some());
+    drop(terminal_output());
+}
+
 /// Standard error, unlocked, so no lock on it is held while a prompt waits.
 fn terminal_output() -> Box<dyn Write> {
     Box::new(std::io::stderr())
